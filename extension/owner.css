@@ -1,0 +1,67 @@
+/* Inter, bundled under the SIL Open Font License 1.1 (inter-OFL.txt). */
+@font-face { font-family:"Inter"; src:url("inter.woff2") format("woff2"); font-weight:100 900; font-display:swap; }
+* { box-sizing:border-box; }
+:root { color-scheme:dark; --muted:#acb4c0; --line:#323741; --gold:#edd198; }
+body { margin:0; color:#f1f4f7; background:#0c1016; font:13px/1.45 Inter,"Segoe UI",system-ui,sans-serif; }
+main { background:radial-gradient(ellipse at 0 0,#e3c98f0e,transparent 63%),linear-gradient(#141920,#0c1016); display:grid; gap:14px; padding:18px; }
+.popup { width:342px; }
+header, .actions { display:flex; align-items:center; gap:10px; }
+header { padding-bottom:13px; border-bottom:1px solid var(--line); }
+header #orb, header .orb-icon { width:34px; height:34px; flex:none; filter:drop-shadow(0 2px 7px #e3c98f40); }
+.wordmark { display:block; height:26px; width:auto; flex:none; filter:drop-shadow(0 1px 7px #e3c98f30); }
+.brand-head { min-width:0; }
+h1, p { margin:0; }
+h1 { font-size:17px; font-weight:650; letter-spacing:-.4px; line-height:1.25; }
+h1.brand { display:flex; align-items:center; line-height:1; margin:0 0 3px; }
+h1.brand .wordmark { height:28px; }
+.brand-row { display:flex; align-items:center; gap:8px; margin-bottom:2px; }
+.brand-row .wordmark { height:21px; }
+.brand-row .tag { color:var(--muted); font-size:11px; white-space:nowrap; }
+header small { color:var(--muted); font-size:11px; }
+#link { font-weight:600; font-size:14px; }
+#control, .muted { color:var(--muted); font-size:12px; }
+#control { margin-top:3px; }
+#control[data-state=stopped] { color:#ffc6c3; }
+#last { display:grid; max-height:240px; overflow-y:auto; scrollbar-width:thin; }
+.agent { display:grid; gap:4px; padding:9px 0; border-top:1px solid #ffffff12; }
+.agent-row { display:flex; align-items:flex-start; gap:8px; min-width:0; }
+.dot { cursor:pointer; flex:none; width:22px; height:22px; min-height:0; margin:-1px 0 0 -6px; padding:0; border:0; border-radius:50%; background:none; box-shadow:none; display:grid; place-items:center; }
+.dot::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--dot,#808a96); opacity:.72; transition:box-shadow .12s, opacity .12s; }
+.dot:hover { filter:none; }
+.dot:hover::before, .dot[aria-expanded=true]::before { opacity:1; box-shadow:0 0 0 2px #0c1016, 0 0 0 3.5px #ffffff59; }
+.agent[data-pending=true] .dot::before { opacity:1; box-shadow:0 0 0 2px #0c1016, 0 0 9px var(--dot,var(--gold)); }
+.dot:focus-visible { outline:2px solid var(--gold); outline-offset:0; }
+.agent-info { display:flex; align-items:center; gap:10px; flex:1; min-width:0; flex-wrap:wrap; padding:0; margin:0; min-height:0; border:0; border-radius:4px; background:none; box-shadow:none; color:inherit; font:inherit; text-align:left; cursor:default; }
+button.agent-info { cursor:pointer; }
+button.agent-info:hover { filter:none; background:#ffffff08; }
+button.agent-info:focus-visible { outline:2px solid var(--gold); outline-offset:3px; }
+.agent b { font-size:13px; font-weight:600; color:#f1f4f7; min-width:0; max-width:45%; overflow-wrap:anywhere; unicode-bidi:isolate; }
+.agent em { font-style:normal; color:var(--muted); font-size:12px; }
+.agent small { flex-basis:100%; color:#8f98a5; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.agent small:empty { display:none; }
+.palette { display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:2px 0 0 24px; }
+.swatch { cursor:pointer; flex:none; width:20px; height:20px; min-height:0; padding:0; border-radius:50%; border:2px solid transparent; background:var(--swatch,#808a96); background-clip:padding-box; box-shadow:none; }
+.swatch:hover { filter:brightness(1.14); transform:scale(1.08); }
+.swatch[aria-pressed=true] { border-color:#f1f4f7; box-shadow:0 0 0 1px #0c1016; }
+.swatch:focus-visible, .auto:focus-visible { outline:2px solid var(--gold); outline-offset:2px; }
+.auto { cursor:pointer; flex:none; font:600 11px/1.2 Inter,"Segoe UI",system-ui,sans-serif; min-height:22px; margin-left:4px; padding:4px 8px; border-radius:6px; border:1px solid #ffffff26; background:#1e242c; color:var(--muted); box-shadow:none; }
+.auto:hover { filter:none; background:#2a323d; color:#f1f4f7; }
+.auto[aria-pressed=true] { color:#17130d; background:linear-gradient(#f8e7c1,#d3ae6d); border-color:#e3c98f; }
+#colorError { color:#ffc6c3; }
+#last:empty, [hidden] { display:none!important; }
+button { cursor:pointer; font:600 13px/1.2 Inter,"Segoe UI",system-ui; padding:10px 14px; min-height:37px; color:inherit; border:1px solid #ffffff20; border-radius:9px; background:linear-gradient(#292f38,#1b2028); box-shadow:inset 0 1px #ffffff0b,0 2px 4px #0003; transition:filter .15s, transform .12s; }
+button:hover { filter:brightness(1.13); }
+button:active { transform:scale(.98); }
+button:focus-visible, summary:focus-visible { outline:2px solid var(--gold); outline-offset:3px; }
+.primary, #allow { background:linear-gradient(#f8e7c1,#d3ae6d); color:#17130d; border-color:#e3c98f; }
+.danger { background:linear-gradient(#48272d,#351d23); color:#ffcecb; border-color:#784048; }
+.danger::before { content:''; display:inline-block; margin-right:8px; background:currentColor; border-radius:2px; width:9px; height:9px; }
+summary { cursor:pointer; color:var(--muted); font-size:12px; }
+details[open] button { margin:12px 0 6px; width:100%; }
+#what { font-size:15px; overflow-wrap:anywhere; unicode-bidi:plaintext; }
+.actions button { flex:1; }
+@media(prefers-reduced-motion:no-preference) {
+  header #orb, header .orb-icon { animation:breathe 3.2s ease-in-out infinite; }
+  @keyframes breathe { 50% { filter:drop-shadow(0 1px 10px #e3c98f66); transform:translateY(-1px); } }
+}
+@media(prefers-reduced-motion:reduce) { button { transition:none; } button:active { transform:none; } }

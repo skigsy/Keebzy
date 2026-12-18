@@ -1,0 +1,200 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+const LABELS = {
+  list_pages: 'Listing tabs', new_page: 'Opening a tab', navigate_page: 'Navigating', take_snapshot: 'Reading page',
+  click: 'Clicking', fill: 'Filling', close_page: 'Closing tab', hover: 'Hovering', scroll: 'Scrolling',
+  go_back: 'Going back', reload_page: 'Reloading', screenshot: 'Screenshot', press_key: 'Pressing a key',
+  list_windows: 'Listing windows', get_window_state: 'Reading window', desktop_action: 'Desktop action',
+  focus_window: 'Focusing window', desktop_handoff: 'Switching route', resume_control: 'Resuming',
+};
+
+// Chrome's dark-theme tab group colors, so each row matches its agent's tabs.
+const COLORS = {
+  blue: { name: 'Blue', hex: '#8ab4f8' },
+  purple: { name: 'Purple', hex: '#c58af9' },
+  cyan: { name: 'Cyan', hex: '#78d9ec' },
+  green: { name: 'Green', hex: '#81c995' },
+  orange: { name: 'Orange', hex: '#fcad70' },
+  pink: { name: 'Pink', hex: '#ff8bcb' },
+  yellow: { name: 'Yellow', hex: '#fdd663' },
+  red: { name: 'Red', hex: '#f28b82' },
+};
+const PALETTE = Object.keys(COLORS);
+const DOTS = Object.fromEntries(PALETTE.map((color) => [color, COLORS[color].hex]));
+let openPicker = null;
+let colorBusy = false;
+let lastStatus = null;
+
+function ago(ms) {
+  const s = Math.round((Date.now() - ms) / 1000);
+  return s < 60 ? `${s}s ago` : `${Math.round(s / 60)} min ago`;
+}
+
+function colorName(color) {
+  return COLORS[color]?.name || String(color || '');
+}
+
+function note(text) {
+  const el = $('colorError');
+  if (!el) return;
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+function render() {
+  const s = lastStatus;
+  if (!s) return;
+  const missing = /not found|not set up/i.test(s.error || '');
+  $('link').textContent = !s.connected
+    ? (missing ? 'The Keebzy app is not installed for this browser. Run keebzy install browser.' : 'Connecting to the Keebzy app…')
+    : s.paired === 'this' ? 'Connected to this profile'
+    : 'Another browser profile is paired with Keebzy.';
+  const ready = s.connected && s.paired === 'this';
+  $('control').textContent = !ready ? '' : s.control === 'stopped' ? 'Stopped. No agent can act until you enable new work.'
+    : s.peerBlock === 'peer_control' ? 'Another app is controlling this PC. Agents can only read.'
+    : s.peerBlock ? 'Controller status unavailable. Agents can only read.' : 'Agents can work in this profile.';
+  $('control').dataset.state = s.control;
+  const recent = ready && s.control === 'running' ? s.active : [];
+  const icon = !ready ? 'review' : s.control === 'stopped' ? 'paused' : recent.length ? 'solid' : 'idle';
+  if ($('orb').getAttribute('src') !== icon + '.png') $('orb').src = icon + '.png';
+  if (openPicker && !recent.some((a) => a.client === openPicker)) openPicker = null;
+  const prior = document.activeElement;
+  const focus = prior && prior !== document.body && $('last').contains(prior)
+    ? { client: prior.dataset.client || '', kind: prior.dataset.kind || '', color: prior.dataset.color || '' }
+    : null;
+  if (!recent.length) {
+    $('last').replaceChildren();
+    openPicker = null;
+  } else {
+    $('last').replaceChildren(...recent.map((a, index) => {
+      const row = document.createElement('div');
+      row.className = 'agent';
+      row.dataset.client = a.client;
+      row.dataset.pending = String(a.pending);
+      row.dataset.open = String(openPicker === a.client);
+      if (DOTS[a.color]) row.style.setProperty('--dot', DOTS[a.color]);
+
+      const line = document.createElement('div');
+      line.className = 'agent-row';
+      const dot = document.createElement('button');
+      dot.type = 'button';
+      dot.className = 'dot';
+      dot.dataset.client = a.client;
+      dot.dataset.kind = 'dot';
+      const name = colorName(a.color);
+      const source = a.custom === true ? 'custom' : 'automatic';
+      dot.title = `Change color for ${a.client} (${name}, ${source})`;
+      dot.setAttribute('aria-label', `Change color for ${a.client}. Current color: ${name}, ${source}.`);
+      dot.setAttribute('aria-expanded', String(openPicker === a.client));
+      if (openPicker === a.client) dot.setAttribute('aria-controls', 'color-' + index);
+      dot.addEventListener('click', () => {
+        openPicker = openPicker === a.client ? null : a.client;
+        render();
+      });
+
+      const info = document.createElement(a.pageId ? 'button' : 'div');
+      info.className = 'agent-info';
+      if (a.pageId) {
+        info.type = 'button';
+        info.dataset.client = a.client;
+        info.dataset.kind = 'tab';
+        info.title = 'Show this tab';
+        info.addEventListener('click', () => chrome.runtime.sendMessage({ type: 'focusTab', pageId: a.pageId }));
+      }
+      const label = document.createElement('b');
+      label.textContent = a.client;
+      const meta = document.createElement('em');
+      meta.textContent = (LABELS[a.method] || String(a.method || '').replace(/_/g, ' ')) + ' · ' + (a.pending ? 'in progress' : ago(a.at));
+      const detail = document.createElement('small');
+      detail.textContent = a.target || '';
+      info.append(label, meta, detail);
+      line.append(dot, info);
+      row.append(line);
+
+      if (openPicker === a.client) {
+        const palette = document.createElement('div');
+        palette.className = 'palette';
+        palette.id = 'color-' + index;
+        palette.setAttribute('role', 'group');
+        palette.setAttribute('aria-label', `Color for ${a.client}`);
+        for (const color of PALETTE) {
+          const swatch = document.createElement('button');
+          swatch.type = 'button';
+          swatch.className = 'swatch';
+          swatch.dataset.kind = 'swatch';
+          swatch.dataset.client = a.client;
+          swatch.dataset.color = color;
+          swatch.style.setProperty('--swatch', COLORS[color].hex);
+          swatch.title = COLORS[color].name;
+          swatch.setAttribute('aria-label', COLORS[color].name);
+          swatch.setAttribute('aria-pressed', String(a.custom === true && a.color === color));
+          swatch.addEventListener('click', () => chooseColor(a.client, color));
+          palette.append(swatch);
+        }
+        const auto = document.createElement('button');
+        auto.type = 'button';
+        auto.className = 'auto';
+        auto.dataset.kind = 'auto';
+        auto.dataset.client = a.client;
+        auto.textContent = 'Auto';
+        auto.title = 'Use this agent\'s automatic random color';
+        auto.setAttribute('aria-label', 'Automatic color');
+        auto.setAttribute('aria-pressed', String(a.custom !== true));
+        auto.addEventListener('click', () => chooseColor(a.client, null));
+        palette.append(auto);
+        row.append(palette);
+      }
+      return row;
+    }));
+    if (focus) {
+      const target = [...$('last').querySelectorAll('button')].find((button) =>
+        button.dataset.client === focus.client && button.dataset.kind === focus.kind &&
+        (button.dataset.color || '') === focus.color);
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+  $('stop').hidden = !ready || s.control !== 'running';
+  $('resume').hidden = !ready || s.control !== 'stopped';
+  $('pair').hidden = !s.connected || s.paired === 'this';
+  $('version').textContent = s.version ? 'v' + s.version : '';
+}
+
+async function refresh() {
+  const s = await chrome.runtime.sendMessage({ type: 'status' });
+  if (!s) return;
+  lastStatus = s;
+  render();
+}
+
+async function chooseColor(client, color) {
+  if (colorBusy) return;
+  colorBusy = true;
+  note('');
+  try {
+    const reply = await chrome.runtime.sendMessage(color
+      ? { type: 'setColor', client, color }
+      : { type: 'resetColor', client });
+    if (reply?.ok) {
+      openPicker = null;
+      await refresh();
+    } else {
+      note('Could not save that color. Try again.');
+    }
+  } catch {
+    note('Could not save that color. Try again.');
+  } finally {
+    colorBusy = false;
+  }
+}
+
+for (const [id, type] of [['stop', 'stop'], ['resume', 'resume'], ['pair', 'pair']]) {
+  $(id).addEventListener('click', async (event) => {
+    if (!event.isTrusted) return;
+    await chrome.runtime.sendMessage({ type });
+    setTimeout(refresh, 300);
+  });
+}
+$('remove').addEventListener('click', () => chrome.management.uninstallSelf({ showConfirmDialog: true }));
+
+refresh();
+setInterval(refresh, 1000);

@@ -1,0 +1,188 @@
+<div align="center">
+
+<img src="docs/media/keebzy-wordmark.png" width="100%" alt="Keebzy — Run any mix of AI agents in parallel. Browser and desktop control. Cursors for Claude, Codex, T3 Code, Orca, Antigravity and OpenCode.">
+
+# Many agents. One Stop.
+
+**Run agents from different AI apps side by side in your signed-in Chrome and your Windows apps. See who’s working where. Stop them all at once.**
+
+<a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
+
+Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.3.0
+
+[Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Install](#install-in-one-prompt) · [Questions](#questions) · [Manual](docs/reference.md)
+
+<a href="docs/media/keebzy.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/keebzy-opening.png">
+    <img src="docs/media/keebzy.webp" width="100%" alt="Keebzy demo. Choose an agent color, watch three agents update a project, a budget and a calendar, then click Stop all.">
+  </picture>
+</a>
+
+[Watch with sound · 15 seconds](docs/media/keebzy.mp4)
+
+</div>
+
+## Compare
+
+An empty browser means signing in again. A browser-only tool stops at the first Windows app. Put two agents on the same tab and one can click a page the other just changed.
+
+**Keebzy coordinates the work across both.** Claude can read an invoice in Chrome while Codex edits the expense report in Windows. If both try to click the same tab at once, Keebzy blocks the second click.
+
+<img src="docs/media/keebzy-compare.png" width="100%" alt="Keebzy combines Chrome and Windows control with per-tab locks, tab groups by agent and a shared Stop. Full feature comparison below.">
+
+<details>
+<summary><strong>Read the comparison as a table</strong></summary>
+
+| Feature | **Keebzy** | Playwright MCP | Chrome DevTools MCP | Windows MCP |
+| :--- | :--- | :--- | :--- | :--- |
+| Use open Chrome tabs | **Extension** | Extension | Attach to Chrome | Desktop UI |
+| Read web content | **Page controls** | Page snapshot | Page snapshot | DOM extraction |
+| Work in Windows apps | **Yes** | — | — | Yes |
+| Parallel work | **Per-tab locks** | Isolated profiles | Page ID routing | Desktop lease |
+| Group tabs by agent | **Yes** | — | — | — |
+| Shared Stop across tabs and apps | **Yes** | — | — | — |
+
+</details>
+
+Compare the guides for [Playwright MCP](https://github.com/microsoft/playwright-mcp#user-profile) (isolated browser tests), [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/advanced-usage.md#concurrent-sessions) (browser debugging), and [Windows MCP](https://github.com/CursorTouch/Windows-MCP) (desktop automation).
+
+<img src="docs/media/keebzy-opening.png" width="100%" alt="Claude reads an $84.20 invoice in Chrome while Codex edits an expense report in Windows.">
+
+## How it works
+
+<img src="docs/media/keebzy-icon-plug.png" width="26" align="absmiddle" alt=""> **Bring your AI app.** Keebzy gives each connected app the same browser and desktop tools through the Model Context Protocol (MCP). Switch apps without rebuilding your setup. Each app still has its own chat history.
+
+<img src="docs/media/keebzy-anyapp.png" width="100%" alt="Claude, Codex, Antigravity, T3 Code, Orca and OpenCode connect to the same local Keebzy tools through MCP.">
+
+<img src="docs/media/keebzy-icon-apps.png" width="26" align="absmiddle" alt=""> **Choose your Chrome profile.** Load the extension in your usual Chrome profile to keep your logins, tabs and extensions, or use a dedicated profile to limit access.
+
+<img src="docs/media/keebzy-chrome.png" width="100%" alt="An agent opens a quarterly report in an existing, signed-in Chrome profile.">
+
+### Running several agents
+
+<img src="docs/media/keebzy-icon-crew.png" width="26" align="absmiddle" alt=""> **Tell agents apart at a glance.** New tabs are grouped by agent. Each new name gets a random color, even for an app Keebzy has never seen. Keebzy remembers the color on this PC.
+
+To change it, click the colored dot in the Chrome popup or the agent’s row in the expanded desktop overlay. Pick one of eight colors or choose **Auto** to restore the original.
+
+<img src="docs/media/keebzy-swarm.png" width="100%" alt="Claude, Codex and T3 Code have separate tab groups. The color picker shows eight swatches and an Auto button for Codex.">
+
+<img src="docs/media/keebzy-icon-see.png" width="26" align="absmiddle" alt=""> **See the whole team.** Choose an agent in the Chrome popup to jump to its tab. On desktop and combined installs, one overlay lists each agent’s action and target across Chrome and Windows. It stays out of keyboard focus and hides after a minute of inactivity.
+
+<img src="docs/media/keebzy-presence.png" width="100%" alt="One overlay shows Claude reading an invoice, Codex editing an expense report and Orca checking a calendar, with Stop all in reach.">
+
+**Different tabs can run in parallel.** Keebzy accepts up to 16 browser connections. On a shared tab, a conflicting request gets `tab_busy` before the action is sent. If the page changed, the agent needs a fresh snapshot.
+
+<img src="docs/media/keebzy-crew.png" width="100%" alt="Claude has the invoice tab. Codex gets a busy response and its click never goes through.">
+
+### Windows apps
+
+On a combined install, use the same connection to enter data in a desktop app, even when there’s no web version. Keebzy reads controls through Windows UI Automation. The first change asks for approval, and Windows actions run one at a time.
+
+## Speed
+
+**A seven-field web form took 18.6 seconds with Keebzy and 71.1 seconds with native Codex.** Keebzy can fill the fields and press Apply in one call, then return the updated page. The Windows tasks were essentially tied.
+
+Median time from launch to verified result, five runs per task on the same Windows 11 PC with the same model and checks.
+
+| Task | Keebzy 0.3.0 | Native Codex | Result |
+| --- | ---: | ---: | --- |
+| Read a web page | **14.0 s** | 53.5 s | 3.8× faster |
+| Fill a web form and press Apply | **18.6 s** | 71.1 s | 3.8× faster |
+| Read a Windows app | 19.5 s | 19.5 s | Even |
+| Fill a Windows form and press Apply | 37.6 s | 38.1 s | Even |
+
+These were synthetic tasks on one machine. All 60 runs passed, including a third set with the previous preview. In that earlier preview, the web form took 21 calls and 33.0 seconds. The measured build used two calls, one to open the page and one to fill and submit.
+
+## Controls
+
+<img src="docs/media/keebzy-icon-stop.png" width="26" align="absmiddle" alt=""> **Stop every connected agent.** Click **Stop** or press **Esc** on the controlled page or while the desktop bar is visible. Keebzy blocks new actions across the installation, even after a restart or upgrade. An action already sent may finish. Check the result before choosing **Enable new work**.
+
+<img src="docs/media/keebzy-stop.png" width="100%" alt="Esc stops new Keebzy actions from Claude, Codex, Orca and T3 Code together.">
+
+<img src="docs/media/keebzy-icon-ask.png" width="26" align="absmiddle" alt=""> **Review purchases and desktop changes.** Recognized card fields and checkout buttons ask for approval. Check the amount yourself. Custom or translated checkouts can go unrecognized. The first Windows change asks too. **Allow 5 min** covers ordinary actions in that conversation while the bar is visible.
+
+<img src="docs/media/keebzy-approval.png" width="100%" alt="Codex requests permission to place an $84.20 order. Allow once, deny, or let the request expire after 45 seconds.">
+
+<img src="docs/media/keebzy-icon-yield.png" width="26" align="absmiddle" alt=""> **Share control with other apps.** By default Keebzy checks for Muse session events and a [Windows signal](docs/reference.md#external-controllers) other apps can use. During a detected session, agents can read, pending approvals close and new writes are refused. Unsignaled sessions can go undetected.
+
+<img src="docs/media/keebzy-yield.png" width="100%" alt="When another controller is detected, Keebzy switches to read only. Agents must check the target again afterwards. Refused actions never replay.">
+
+<img src="docs/media/keebzy-icon-local.png" width="26" align="absmiddle" alt=""> **Know what leaves your PC.** Keebzy runs locally without a Keebzy account. Your AI app can send page text, screenshots and tool results to its provider. Use a separate Chrome profile for sensitive work and enter credentials yourself.
+
+## Install in one prompt
+
+Use a **Windows x64** PC with stable Rust (MSVC), Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. Browser control also needs Chrome 116 or newer. Desktop control needs a non-elevated, interactive Windows session and the .NET Framework compiler. Your AI app must support local MCP servers over standard input and output.
+
+Paste this into an agent that can run commands on your PC. For manual setup, follow the [build and install guide](docs/reference.md).
+
+```text
+Install Keebzy on this Windows PC from https://github.com/skigsy/Keebzy.
+Read AGENTS.md and docs/reference.md first. Check the build requirements
+and tell me what's missing. Ask whether I want browser control, desktop
+control or both. Build it, show me the plan and install only what I choose.
+For browser control, guide me through loading the extension in the Chrome
+profile I choose. With my permission, connect this app, run verify and
+show me Stop, Esc, Enable new work, approvals and removal.
+```
+
+For browser control, you’ll click **Load unpacked** in Chrome. Your agent can show you which folder to select.
+
+## Questions
+
+<details>
+<summary><strong>Which AI apps can I connect?</strong></summary>
+
+Keebzy can add its configuration to Claude Code, Claude Desktop, Cursor, Windsurf, Cline, VS Code and Codex. It backs up the settings file first. For T3 Code, Antigravity or another compatible client, add the local server entry from the [manual](docs/reference.md).
+
+</details>
+
+<details>
+<summary><strong>What can agents see?</strong></summary>
+
+Agents can receive page text, URLs, screenshots, accessible desktop content and controls. Keebzy masks recognized sensitive fields and refuses automated browser fills of recognized secrets. Plain text, images and custom controls can still reveal private information. Only connect apps you trust.
+
+</details>
+
+<details>
+<summary><strong>What stays on my PC?</strong></summary>
+
+Each time Keebzy writes to its local activity log, it drops entries older than 30 days and keeps the newest 10,000 events at most. See [access and local data](docs/reference.md#access-and-local-data) for what’s recorded.
+
+</details>
+
+<details>
+<summary><strong>What happens after Stop?</strong></summary>
+
+Check whether the last action took effect. Click **Enable new work** in the extension or explicitly ask the agent to resume. It must observe the page or window again before acting.
+
+</details>
+
+<details>
+<summary><strong>Which Windows apps work?</strong></summary>
+
+Standard controls exposed through Windows UI Automation work best. Elevated windows are off limits, password managers are blocked by default and custom interfaces may hide their controls.
+
+</details>
+
+<details>
+<summary><strong>Can I use macOS, Linux, Edge or Brave?</strong></summary>
+
+This preview supports Windows x64 and Chrome. The [porting guide](docs/porting.md) explains how to add other systems, browsers and AI clients.
+
+</details>
+
+<details>
+<summary><strong>How do I upgrade or remove Keebzy?</strong></summary>
+
+Follow [upgrade or remove](docs/reference.md#upgrade-or-remove) to keep pairing, Stop state and activity history during an upgrade, or to uninstall the extension, local tools and client entry. Changes agents made in apps and websites remain.
+
+</details>
+
+## Tool reference
+
+The [full manual](docs/reference.md) covers browser and Windows actions, batch forms, MCP configuration, troubleshooting and local data. The [porting guide](docs/porting.md) covers development.
+
+## License
+
+[Apache License 2.0](LICENSE).

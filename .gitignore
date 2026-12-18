@@ -1,0 +1,47 @@
+# Build output
+/target/
+/node_modules/
+/test-results/
+/playwright-report/
+
+# Local install state, audit logs and receipts (keebzy install writes these under its --root, never here)
+state/
+/local/
+keebzy.exe
+KeebzyDesktop.exe
+keebzy.json
+host.json
+**/extension/config.json
+bridge.json
+control.json
+pairing.json
+*.log
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+receipt*.json
+
+# Machine-specific client and browser registrations
+/.mcp.json
+/.claude/
+/.codex/
+/.gemini/
+/.vscode/
+/.idea/
+com.*.json
+
+# Secrets and keys
+.env*
+*.pem
+*.key
+*.crx
+
+# Private work records
+/.handoff/
+/.handoff-note.md
+/runs/
+/ops/
+/audits/
+/e2e-receipt.json

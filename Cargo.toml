@@ -1,0 +1,21 @@
+[package]
+name = "keebzy"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Set up local browser and desktop control for an agent"
+
+[dependencies]
+getrandom = "0.3"
+hmac = "0.12"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[features]
+test-harness = []
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+winreg = "0.55"
