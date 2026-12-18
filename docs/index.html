@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keebzy · Many agents. One Stop.</title>
+  <meta name="description" content="Watch three agents work across Chrome and Windows in 15 seconds.">
+  <meta name="theme-color" content="#080a11">
+  <link rel="icon" href="media/keebzy-icon-crew.png">
+  <style>
+    * { box-sizing: border-box }
+    body {
+      margin: 0; min-height: 100vh; min-height: 100svh; padding: 16px;
+      display: grid; place-items: center; color: #fdf7e9;
+      font: 500 16px/1.4 system-ui, sans-serif;
+      background: radial-gradient(ellipse at 50% 40%, #18223e, #080a11 75%);
+    }
+    main { width: min(100%, 1440px, max(300px, (100svh - 130px) * 16 / 9)) }
+    video {
+      display: block; width: 100%; aspect-ratio: 16/9; border-radius: 16px;
+      background: #090b12; box-shadow: 0 0 0 1px #fee4ab33, 0 18px 72px #0008;
+    }
+    footer { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 20px 0 0 }
+    button, a { font: inherit; color: #ffe0a3; text-underline-offset: 4px }
+    button {
+      cursor: pointer; border: none; border-radius: 100px; padding: 12px 22px;
+      font-weight: 650; color: #281806; background: linear-gradient(#ffebba,#ecaf57);
+    }
+    button:hover { filter: brightness(1.08) }
+    a { margin-left: auto }
+    :focus-visible { outline: 3px solid white; outline-offset: 4px }
+    @media (max-height: 500px) { footer { padding-top: 10px; font-size: 13px; gap: 8px } button { padding: 9px 12px } }
+  </style>
+</head>
+<body>
+  <main>
+    <video aria-label="Keebzy demo" aria-describedby="description" playsinline controls loop
+           poster="media/keebzy-opening.png" src="media/keebzy.mp4"></video>
+    <p id="description" hidden>A user selects an agent color, watches three agents update a project, a budget and a calendar in parallel, then stops them all. Music and sound effects only.</p>
+    <footer>
+      <button type="button" hidden>Play with sound</button>
+      <a href="https://github.com/skigsy/Keebzy#install-in-one-prompt">Get Keebzy on GitHub ↗</a>
+    </footer>
+  </main>
+  <script>
+    const film = document.querySelector('video')
+    const button = document.querySelector('button')
+    function update() {
+      button.hidden = false
+      button.textContent = film.paused || film.muted || !film.volume ? 'Play with sound' : 'Mute'
+    }
+    for (const event of ['play', 'pause', 'volumechange']) film.addEventListener(event, update)
+    button.onclick = () => {
+      if (!film.paused && !film.muted && film.volume) {
+        film.muted = true
+        return
+      }
+      if (film.muted || !film.volume) film.currentTime = 0
+      if (!film.volume) film.volume = 0.5
+      film.muted = false
+      film.play().catch(update)
+    }
+    update()
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      film.play().catch(() => {
+        film.muted = true
+        film.play().catch(update)
+      })
+    }
+  </script>
+</body>
+</html>

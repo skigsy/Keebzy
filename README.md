@@ -12,14 +12,14 @@ Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.
 
 [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Install](#install-in-one-prompt) · [Questions](#questions) · [Manual](docs/reference.md)
 
-<a href="docs/media/keebzy.mp4">
+<a href="https://skigsy.github.io/Keebzy/">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/keebzy-opening.png">
     <img src="docs/media/keebzy.webp" width="100%" alt="Keebzy demo. Choose an agent color, watch three agents update a project, a budget and a calendar, then click Stop all.">
   </picture>
 </a>
 
-[Watch with sound · 15 seconds](docs/media/keebzy.mp4)
+[Watch with sound · 15 seconds](https://skigsy.github.io/Keebzy/)
 
 </div>
 
