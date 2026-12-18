@@ -4,13 +4,13 @@
 
 # Many agents. One Stop.
 
-**Run agents from different AI apps side by side in your signed-in Chrome and your Windows apps. See who’s working where. Stop them all at once.**
+**Run Claude Code, Codex and other AI agents side by side in Chrome and Windows.** See who’s working where and stop new actions with one click.
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
 Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.3.0
 
-[Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Install](#install-in-one-prompt) · [Questions](#questions) · [Manual](docs/reference.md)
+[**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 
 <a href="https://skigsy.github.io/Keebzy/">
   <picture>
@@ -189,6 +189,12 @@ Follow [upgrade or remove](docs/reference.md#upgrade-or-remove) to keep pairing,
 ## Tool reference
 
 The [full manual](docs/reference.md) covers browser and Windows actions, batch forms, MCP configuration, troubleshooting and local data. The [porting guide](docs/porting.md) covers development.
+
+## Keep Keebzy handy
+
+**Star this repo** to find it again when you set up your next AI app. For new versions, choose **Watch → Custom → Releases**.
+
+If your agents also edit the same codebase, [Veebzy](https://github.com/skigsy/Veebzy) coordinates file ownership and handoffs between them.
 
 ## License
 

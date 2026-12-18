@@ -3,70 +3,117 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Keebzy · Many agents. One Stop.</title>
-  <meta name="description" content="Watch three agents work across Chrome and Windows in 15 seconds.">
-  <meta name="theme-color" content="#080a11">
+  <title>Keebzy — Run Claude Code and Codex in parallel on Chrome and Windows</title>
+  <meta name="description" content="Control Chrome and Windows apps with Claude Code, Codex and other AI agents through one local MCP server. Try the interactive tab conflict demo without installing anything.">
+  <link rel="canonical" href="https://skigsy.github.io/Keebzy/">
+  <meta name="theme-color" content="#090b11">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Keebzy">
+  <meta property="og:url" content="https://skigsy.github.io/Keebzy/">
+  <meta property="og:title" content="Keebzy — Run AI agents in parallel">
+  <meta property="og:description" content="Claude in Chrome. Codex in Excel. See both in one bar and stop new actions with a click. Try the interactive demo.">
+  <meta property="og:image" content="https://skigsy.github.io/Keebzy/media/social.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Keebzy connects agents from Claude, Codex, T3 Code, Antigravity, Orca and OpenCode.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://skigsy.github.io/Keebzy/media/social.png">
   <link rel="icon" href="media/keebzy-icon-crew.png">
-  <style>
-    * { box-sizing: border-box }
-    body {
-      margin: 0; min-height: 100vh; min-height: 100svh; padding: 16px;
-      display: grid; place-items: center; color: #fdf7e9;
-      font: 500 16px/1.4 system-ui, sans-serif;
-      background: radial-gradient(ellipse at 50% 40%, #18223e, #080a11 75%);
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "VideoObject",
+    "name": "Keebzy — Three AI agents on one Windows desktop",
+    "description": "See three agents update a project, a spreadsheet and a calendar in Chrome and Windows. Change an agent color and stop new actions with one click.",
+    "thumbnailUrl": "https://skigsy.github.io/Keebzy/media/social.png",
+    "uploadDate": "2026-12-18",
+    "duration": "PT15S",
+    "contentUrl": "https://skigsy.github.io/Keebzy/media/keebzy.mp4",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "Keebzy",
+      "programmingLanguage": "Rust",
+      "codeRepository": "https://github.com/skigsy/Keebzy",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0"
     }
-    main { width: min(100%, 1440px, max(300px, (100svh - 130px) * 16 / 9)) }
-    video {
-      display: block; width: 100%; aspect-ratio: 16/9; border-radius: 16px;
-      background: #090b12; box-shadow: 0 0 0 1px #fee4ab33, 0 18px 72px #0008;
-    }
-    footer { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 20px 0 0 }
-    button, a { font: inherit; color: #ffe0a3; text-underline-offset: 4px }
-    button {
-      cursor: pointer; border: none; border-radius: 100px; padding: 12px 22px;
-      font-weight: 650; color: #281806; background: linear-gradient(#ffebba,#ecaf57);
-    }
-    button:hover { filter: brightness(1.08) }
-    a { margin-left: auto }
-    :focus-visible { outline: 3px solid white; outline-offset: 4px }
-    @media (max-height: 500px) { footer { padding-top: 10px; font-size: 13px; gap: 8px } button { padding: 9px 12px } }
-  </style>
+  }
+  </script>
+  <link rel="stylesheet" href="site.css">
 </head>
 <body>
+  <header>
+    <a href="#demo" class="brand"><i></i><img src="media/logo.svg" alt="Keebzy" width="123" height="44"></a>
+    <nav aria-label="Main">
+      <a href="#try" class="try-link">Try it</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/skigsy/Keebzy" class="pill"><span aria-hidden="true">☆</span> Star on GitHub</a>
+    </nav>
+  </header>
   <main>
-    <video aria-label="Keebzy demo" aria-describedby="description" playsinline controls loop
-           poster="media/keebzy-opening.png" src="media/keebzy.mp4"></video>
-    <p id="description" hidden>A user selects an agent color, watches three agents update a project, a budget and a calendar in parallel, then stops them all. Music and sound effects only.</p>
-    <footer>
-      <button type="button" hidden>Play with sound</button>
-      <a href="https://github.com/skigsy/Keebzy#install-in-one-prompt">Get Keebzy on GitHub ↗</a>
-    </footer>
+    <section id="demo" aria-label="Keebzy product film">
+      <video aria-label="Keebzy demo" aria-describedby="description" playsinline controls loop
+             poster="media/social.png" src="media/keebzy.mp4"></video>
+      <p id="description" hidden>A user selects an agent color, watches three agents update a project, a budget and a calendar in parallel, then stops them all. Music and sound effects only.</p>
+      <div class="controls">
+        <button id="sound" hidden>Play with sound</button>
+        <a href="#try" class="try-link">Try the demo ↓</a>
+      </div>
+    </section>
+
+    <section id="try">
+      <div class="intro">
+        <h1>Run AI agents <em>in parallel.</em></h1>
+        <p>Claude Code can check an invoice in Chrome while Codex updates Excel. Keebzy gives them one set of browser and Windows controls through a local MCP server.</p>
+        <p>What if both agents try to edit the same tab?</p>
+      </div>
+      <div class="sim" hidden>
+        <div class="bar">
+          <strong><i></i> 2 agents</strong>
+          <button id="stop">Stop all</button>
+        </div>
+        <div class="agent"><b>Claude</b><span id="claude">Reading invoice</span><small>Tab 1</small></div>
+        <div class="agent"><b>Codex</b><span id="codex">Ready</span><small id="target">No tab</small></div>
+        <div class="result">
+          <p role="status" id="status">Claude is using Tab 1. Send Codex there to see what happens.</p>
+          <button id="send" class="gold">Send Codex to Tab 1</button>
+        </div>
+        <small class="note">Simulation only · No access to your tabs or files</small>
+      </div>
+      <noscript>Keebzy blocks the second action. Enable JavaScript to try the simulation.</noscript>
+    </section>
+
+    <section id="install">
+      <div>
+        <h2>Try it on <em>Windows.</em></h2>
+        <p>Paste the setup prompt into an agent that can run commands on your PC. You choose browser control, desktop control or both.</p>
+        <div class="actions">
+          <button id="copy" class="gold" hidden>Copy setup prompt</button>
+          <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md">Manual setup ↗</a>
+        </div>
+        <details>
+          <summary>Read the prompt</summary>
+          <pre id="prompt">Install Keebzy on this Windows PC from https://github.com/skigsy/Keebzy.
+Read AGENTS.md and docs/reference.md first. Check the build requirements
+and tell me what's missing. Ask whether I want browser control, desktop
+control or both. Build it, show me the plan and install only what I choose.
+For browser control, guide me through loading the extension in the Chrome
+profile I choose. With my permission, connect this app, run verify and
+show me Stop, Esc, Enable new work, approvals and removal.</pre>
+        </details>
+      </div>
+      <aside>
+        <h3>What you’ll need</h3>
+        <p>Windows x64, Rust (MSVC), Visual Studio C++ Build Tools, a Windows SDK and an AI app with local MCP support.</p>
+        <p>Browser control uses Chrome 116+. Desktop control needs the .NET Framework compiler and an interactive, non-elevated session.</p>
+        <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md#access-and-local-data">What agents can access ↗</a>
+      </aside>
+    </section>
   </main>
-  <script>
-    const film = document.querySelector('video')
-    const button = document.querySelector('button')
-    function update() {
-      button.hidden = false
-      button.textContent = film.paused || film.muted || !film.volume ? 'Play with sound' : 'Mute'
-    }
-    for (const event of ['play', 'pause', 'volumechange']) film.addEventListener(event, update)
-    button.onclick = () => {
-      if (!film.paused && !film.muted && film.volume) {
-        film.muted = true
-        return
-      }
-      if (film.muted || !film.volume) film.currentTime = 0
-      if (!film.volume) film.volume = 0.5
-      film.muted = false
-      film.play().catch(update)
-    }
-    update()
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      film.play().catch(() => {
-        film.muted = true
-        film.play().catch(update)
-      })
-    }
-  </script>
+  <footer>
+    <a href="https://github.com/skigsy/Keebzy">View source on GitHub ↗</a>
+    <a href="https://github.com/skigsy/Keebzy#compare">Compare apps</a>
+    <a href="https://github.com/skigsy/Keebzy/blob/main/LICENSE">Apache 2.0</a>
+  </footer>
+  <script src="site.js"></script>
 </body>
 </html>
