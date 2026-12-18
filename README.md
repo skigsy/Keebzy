@@ -25,27 +25,34 @@ Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.
 
 ## Compare
 
-An empty browser means signing in again. A browser-only tool stops at the first Windows app. Put two agents on the same tab and one can click a page the other just changed.
+**Claude can read an invoice in Chrome while Codex updates the spreadsheet in Excel.** Connect both to Keebzy and you can see who’s doing what in one bar. If both try to click the same tab at once, Keebzy blocks the second click.
 
-**Keebzy coordinates the work across both.** Claude can read an invoice in Chrome while Codex edits the expense report in Windows. If both try to click the same tab at once, Keebzy blocks the second click.
+<img src="docs/media/keebzy-compare.png" width="100%" alt="Keebzy, Codex, Claude, Antigravity, T3 Code, Orca and OpenCode on Windows. Keebzy adds a shared agent bar, tab protection and one Stop across connected apps.">
 
-<img src="docs/media/keebzy-compare.png" width="100%" alt="Keebzy combines Chrome and Windows control with per-tab locks, tab groups by agent and a shared Stop. Full feature comparison below.">
+**Stop all** blocks new actions through Keebzy. Your chats keep running, and an action already sent can finish.
 
 <details>
-<summary><strong>Read the comparison as a table</strong></summary>
+<summary><strong>Read the comparison and check the sources</strong></summary>
 
-| Feature | **Keebzy** | Playwright MCP | Chrome DevTools MCP | Windows MCP |
-| :--- | :--- | :--- | :--- | :--- |
-| Use open Chrome tabs | **Extension** | Extension | Attach to Chrome | Desktop UI |
-| Read web content | **Page controls** | Page snapshot | Page snapshot | DOM extraction |
-| Work in Windows apps | **Yes** | — | — | Yes |
-| Parallel work | **Per-tab locks** | Isolated profiles | Page ID routing | Desktop lease |
-| Group tabs by agent | **Yes** | — | — | — |
-| Shared Stop across tabs and apps | **Yes** | — | — | — |
+| On Windows | **Keebzy** | Codex | Claude | Antigravity | T3 Code | Orca | OpenCode |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Click and type on websites | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Work directly in your Chrome profile | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| Control Windows desktop apps | ✓ | ✓ | ✓ | — | — | ✓ | — |
+| **Across separate AI apps** | | | | | | | |
+| Block conflicting clicks on the same tab | ✓ | — | — | — | — | — | — |
+| See all connected agents in one bar | ✓ | — | — | — | — | — | — |
+| Stop new actions across apps at once | ✓ | — | — | — | — | — | — |
+
+A ✓ means the app supports this on Windows, including through its own browser extension. A dash means the guides below don’t list it as a native feature. Availability varies by plan and setup. Keebzy uses the combined browser and desktop install here.
+
+- [Codex](https://help.openai.com/en/articles/20001277-using-the-built-in-browser-in-the-chatgpt-desktop-app) supports its own Chrome extension and [Windows desktop control](https://help.openai.com/en/articles/11391654-chatgpt-business-release-notes). [Claude Desktop](https://support.claude.com/en/articles/14128542-let-claude-use-your-computer-in-cowork) offers both through computer use and Claude in Chrome.
+- [Antigravity](https://antigravity.google/docs/separate-chrome-profile) can use your running Chrome profile in the IDE, CLI and eligible business accounts. Its personal app has a separate browser.
+- [T3 Code](https://t3.codes/docs/browser), [Orca](https://orca.dev/docs/browser/profiles) and [OpenCode](https://opencode.ai/changelog/v2.4.0) can import sign-ins into their own browsers. [Orca also controls desktop apps](https://orca.dev/docs/cli/computer-use). T3 Code can also enable Claude’s Chrome integration. OpenCode offers [Browse](https://opencode.ai/product/browse) as a separate tool for your regular browser.
+
+The last three rows cover agents working from separate apps on the same PC, such as Claude Desktop and Codex. Running several agents inside one app is a different setup.
 
 </details>
-
-Compare the guides for [Playwright MCP](https://github.com/microsoft/playwright-mcp#user-profile) (isolated browser tests), [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/advanced-usage.md#concurrent-sessions) (browser debugging), and [Windows MCP](https://github.com/CursorTouch/Windows-MCP) (desktop automation).
 
 <img src="docs/media/keebzy-opening.png" width="100%" alt="Claude reads an $84.20 invoice in Chrome while Codex edits an expense report in Windows.">
 
