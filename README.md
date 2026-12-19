@@ -19,8 +19,6 @@ Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.
   </picture>
 </a>
 
-[Watch with sound · 15 seconds](https://skigsy.github.io/Keebzy/)
-
 </div>
 
 ## Compare
