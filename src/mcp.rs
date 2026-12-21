@@ -56,6 +56,7 @@ pub fn validate_args(args: &Value, schema: &Value) -> Result<(), String> {
         };
         let kind = prop["type"].as_str().unwrap_or("");
         match kind {
+            "object" => validate_args(value, prop).map_err(|e| format!("{key}: {e}"))?,
             "string" => {
                 let Some(text) = value.as_str() else {
                     return Err(format!("{key} must be a string"));
@@ -132,6 +133,17 @@ pub fn validate_args(args: &Value, schema: &Value) -> Result<(), String> {
                     return Err(format!("{key} has too many items"));
                 }
                 for (i, item) in items.iter().enumerate() {
+                    if prop["items"]["type"] == "string" {
+                        let schema = &prop["items"];
+                        if item.as_str().is_none_or(|s| {
+                            s.trim().is_empty()
+                                || s.chars().count() as u64
+                                    > schema["maxLength"].as_u64().unwrap_or(u64::MAX)
+                        }) {
+                            return Err(format!("Invalid {key}[{i}]"));
+                        }
+                        continue;
+                    }
                     if prop["items"]["type"] == "integer" {
                         if !item
                             .as_i64()
@@ -174,14 +186,14 @@ pub fn tools(routes: &[String]) -> Vec<Value> {
         result.extend([
             json!({"name":"list_windows","description":"Observe windows on the interactive desktop. Use only returned window tokens. Denied windows are unavailable.","inputSchema":object(json!({}),&[])}),
             json!({"name":"get_window_state","description":"Observe accessible controls in one window, including text values and toggle/selection state. Returns fresh single-use element tokens.","inputSchema":object(json!({"window":token}),&["window"])}),
-            json!({"name":"desktop_action","description":"Act on one observed desktop element. Prefer invoke for a button or set_value for an ordinary field; scroll scrolls the element's scrollable area in the given direction. Ordinary actions run under a short owner lease once approved; Stop/Esc cancels. Returns the window afterwards in `after` with fresh element tokens; verify from it and use its tokens for the next action. Never retry uncertain input.","inputSchema":object(json!({"window":token,"element":token,"action":{"type":"string","enum":["invoke","set_value","click","scroll"]},"expectedName":{"type":"string","minLength":1,"maxLength":120},"deadlineMs":{"type":"integer","minimum":1},"expectedAbsent":{"type":"string","minLength":1,"maxLength":120},"value":{"type":"string","maxLength":2000}}),&["window","element","action"])}),
-            json!({"name":"desktop_fill","description":"Set several plain text fields from one observation in order, then optionally invoke one control (such as Save or Apply), under a single owner review. Returns the window afterwards in `after`. Stops at the first failure and says how many fields were set; never replay those.","inputSchema":object(json!({"window":token,"fields":{"type":"array","minItems":1,"maxItems":30,"items":object(json!({"element":token,"value":{"type":"string","maxLength":2000}}),&["element","value"])},"invoke":token}),&["window","fields"])}),
+            json!({"name":"desktop_action","description":"Act on one observed desktop element. Prefer invoke for a button or set_value for an ordinary field; scroll scrolls the element's scrollable area in the given direction. The active owner mode governs edits. Stop/Esc cancels. Returns the window afterwards in `after` with fresh element tokens; verify from it and use its tokens for the next action. Never retry uncertain input.","inputSchema":object(json!({"window":token,"element":token,"action":{"type":"string","enum":["invoke","set_value","click","scroll"]},"expectedName":{"type":"string","minLength":1,"maxLength":120},"deadlineMs":{"type":"integer","minimum":1},"expectedAbsent":{"type":"string","minLength":1,"maxLength":120},"value":{"type":"string","maxLength":2000}}),&["window","element","action"])}),
+            json!({"name":"desktop_fill","description":"Set several plain text fields from one observation in order, then optionally invoke one control (such as Save or Apply), in one operation under the current mode. Returns the window afterwards in `after`. Stops at the first failure and says how many fields were set; never replay those.","inputSchema":object(json!({"window":token,"fields":{"type":"array","minItems":1,"maxItems":30,"items":object(json!({"element":token,"value":{"type":"string","maxLength":2000}}),&["element","value"])},"invoke":token}),&["window","fields"])}),
             json!({"name":"clipboard_write","description":"Replace the Windows clipboard with agent-supplied plain text only. No prompt, even for sensitive text. Never returns contents. Does not paste or authorize any other action. Reads, images and files are unavailable through this tool.","inputSchema":object(json!({"text":{"type":"string","minLength":1,"maxLength":100000}}),&["text"])}),
             json!({"name":"focus_window","description":"Bring an observed window to the foreground. Observe it again if its contents may have changed.","inputSchema":object(json!({"window":token}),&["window"])}),
         ]);
         if !browser {
             result.push(json!({"name":"screenshot","description":"Capture a PNG screenshot of one observed window.","inputSchema":object(json!({"window":token}),&["window"])}));
-            result.push(json!({"name":"press_key","description":"Send a key or modifier combination to the foreground observed window. Requires the same fresh observation and owner approval or lease as other input.","inputSchema":object(json!({"window":token,"key":key_field()}),&["window","key"])}));
+            result.push(json!({"name":"press_key","description":"Send a key or modifier combination to the foreground observed window. Requires a fresh observation and the active mode must allow input.","inputSchema":object(json!({"window":token,"key":key_field()}),&["window","key"])}));
             result.push(json!({"name":"resume_control","description":"Clear Stop only when the owner explicitly asks in a new message. Start with list_windows again.","inputSchema":object(json!({}),&[])}));
         } else {
             result.push(json!({"name":"desktop_handoff","description":"Switch this conversation between desktop and browser. Observe the new route before acting. No permissions are granted by switching.","inputSchema":object(json!({"to":{"type":"string","enum":["desktop","browser"]}}),&["to"])}));
@@ -243,7 +255,7 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
     let mut result = vec![
         json!({"name":"wait_for","description":"Wait for one exact, enabled control name or visible text fragment on this page. Returns a fresh snapshot and new uids. Prefer over repeated snapshots.","inputSchema":object(json!({"pageId":page,"control":{"type":"string","minLength":1,"maxLength":240},"text":{"type":"string","minLength":1,"maxLength":500},"role":{"type":"string","minLength":1,"maxLength":64},"timeout":{"type":"integer","minimum":1,"maximum":20000}}),&["pageId"])}),
         json!({"name":"type_text","description":"Append text to a fresh ordinary input uid. Use fill for replacement. Verify after and never replay.","inputSchema":object(json!({"pageId":page,"uid":uid,"text":{"type":"string","minLength":1,"maxLength":10000}}),&["pageId","uid","text"])}),
-        json!({"name":"presence_finish","description":"Finish browser work. Keep resultPages and handoffPages open. Collapse only the project's own unchanged groups. Close only explicitly listed temporaryPages opened by this session. Verify the returned group and page IDs.","inputSchema":object(json!({"project":project,"resultPages":ids,"handoffPages":ids,"temporaryPages":ids}),&[])}),
+        json!({"name":"presence_finish","description":"Finish browser work. Include IDs ONLY for this session’s own new tabs (openedHere). For pre-existing tabs omit their IDs and pass empty lists. Keep resultPages and handoffPages open. Collapse only the project's own unchanged groups. Close only explicitly listed temporaryPages opened by this session. Verify the returned group and page IDs.","inputSchema":object(json!({"project":project,"resultPages":ids,"handoffPages":ids,"temporaryPages":ids}),&[])}),
         json!({"name": "list_pages", "description": "List regular tabs. openedHere marks this connection's tabs. Skip inUseByAnotherAgent tabs. Use query to search title, URL or group. An exact observeTitle includes a fresh snapshot for one ready, unambiguous match.",
             "inputSchema": object(json!({"query": {"type": "string", "maxLength": 200},"observeTitle":{"type":"string","minLength":1,"maxLength":300},"windowId":page}), &[])}),
         json!({"name": "new_page", "description": "Open a URL in a new background tab, grouped under project or the agent name. visualWindow opens a separate unfocused window for visual work. Returns its pageId and the loaded page in `after` (same shape as take_snapshot), so no separate snapshot is needed.",
@@ -256,11 +268,11 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 300},
                 "textOffset": {"type": "integer", "minimum": 0},
                 "textLimit": {"type": "integer", "minimum": 100, "maximum": 20000}}), &["pageId"])}),
-        json!({"name": "click", "description": "For predictable changing dialogs prefer run_verified. Activate one observed control by uid. Only for a known trusted-only control, explicitly set trusted=true for a scoped browser debugger click. Never retry uncertain input. Returns the page afterwards in `after`; verify from it. Submitting a payment form asks the owner first.",
-            "inputSchema": object(json!({"pageId": page, "uid": uid, "trusted":{"type":"boolean"}}), &["pageId", "uid"])}),
-        json!({"name": "fill", "description": "Replace ordinary text or select by exact label or value, and return the page afterwards in `after`. For several fields use fill_form. Payment fields ask the owner first. Have the owner enter passwords, codes and secrets directly.",
+        json!({"name": "click", "description": "For predictable changing dialogs prefer run_verified. Activate one observed control by uid. Only for a known trusted-only control, explicitly set trusted=true for a scoped browser debugger click. Never retry uncertain input. Returns the page afterwards in `after`; verify from it. For a named batch of deletes, exports, sends or archive moves supply task with the exact requested items on the first click. Use task.preflight for read-only resolution. Check the returned counts, destination and next dialog.",
+            "inputSchema": object(json!({"pageId": page, "uid": uid, "trusted":{"type":"boolean"},"task":object(json!({"operation":{"type":"string","enum":["delete","archive","export","send"]},"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":300}},"destination":{"type":"string","minLength":1,"maxLength":2048},"collection":{"type":"string","maxLength":256},"preflight":{"type":"boolean"}}),&["operation","items"])}), &["pageId", "uid"])}),
+        json!({"name": "fill", "description": "Replace ordinary text or select by exact label or value, and return the page afterwards in `after`. For several fields use fill_form. In Copilot, payment fields require review. Have the owner enter passwords, codes and secrets directly.",
             "inputSchema": object(json!({"pageId": page, "uid": uid, "value": {"type": "string", "maxLength": 10000}}), &["pageId", "uid", "value"])}),
-        json!({"name": "fill_form", "description": "Fill several fields in order in one call, then optionally click submit (a button uid). Returns what was filled and the page afterwards in `after`. Stops at the first field that fails and says which fields were already filled; never refill those. Payment fields still ask the owner.",
+        json!({"name": "fill_form", "description": "Fill several fields in order in one call, then optionally click submit (a button uid). Returns what was filled and the page afterwards in `after`. Stops at the first field that fails and says which fields were already filled; never refill those. Copilot reviews payment fields.",
             "inputSchema": object(json!({"pageId": page,
                 "fields": {"type": "array", "minItems": 1, "maxItems": 30, "items": object(json!({"uid": uid, "value": {"type": "string", "maxLength": 10000}}), &["uid", "value"])},
                 "submit": uid}), &["pageId", "fields"])}),
@@ -436,7 +448,7 @@ impl Bridge {
         if writeln!(self.writer, "{line}").is_err() {
             return Err(UNCERTAIN.into());
         }
-        let deadline = Instant::now() + wait;
+        let mut deadline = Instant::now() + wait;
         let verified = command["method"] == "verified";
         let mut completed = 0u64;
         let mut sending = false;
@@ -469,6 +481,10 @@ impl Bridge {
                     return Ok(partial(completed, sending, STOPPED));
                 }
                 return Err(STOPPED_DURING.into());
+            }
+            if msg["id"] == command["id"] && msg["reviewPending"] == true {
+                deadline = Instant::now() + wait;
+                continue;
             }
             if msg["id"] != command["id"] {
                 continue;
@@ -511,6 +527,7 @@ fn explain(error: &Value) -> String {
 }
 
 struct Server {
+    mode: Value,
     transfer: Option<crate::authority::Transfer>,
     desk: Option<crate::authority::Desk>,
     desk_client: String,
@@ -562,6 +579,27 @@ impl Server {
             return Err("deadline_before_input".into());
         }
         let client = self.label();
+        let policy = crate::policy::selected(&self.root, &self.desk_client);
+        if self.desk.is_none() {
+            self.mode = policy.clone();
+            if crate::policy::suspended(&self.root, &self.desk_client) {
+                return Err("session_suspended: No input sent.".into());
+            }
+            if policy["mode"] == "passenger"
+                && (!matches!(
+                    name,
+                    "list_pages"
+                        | "take_snapshot"
+                        | "wait_for"
+                        | "list_windows"
+                        | "get_window_state"
+                        | "screenshot"
+                        | "take_screenshot"
+                ) || args["allowDebugger"] == true)
+            {
+                return Err(crate::policy::READ_ONLY.into());
+            }
+        }
         if name == "resume_control" {
             if let Some(desk) = &self.desk {
                 desk.signal(&self.desk_client, "resume", self.thread_id.as_deref())?;
@@ -685,6 +723,11 @@ impl Server {
             self.root
                 .audit("mcp", &client, name, "requested")
                 .map_err(|_| "audit_unavailable")?;
+            if !matches!(name, "list_windows" | "get_window_state" | "screenshot")
+                && !crate::desktop::ready(&self.root)
+            {
+                return Err("controller_unavailable: no action sent. Check owner controls and observe again.".into());
+            }
             let response = self.desktop.as_mut().unwrap().call(
                 &self.root,
                 &self.closed,
@@ -692,6 +735,7 @@ impl Server {
                 name,
                 args,
                 control.changed_ms,
+                &policy,
                 cancel,
             );
             return match response {
@@ -742,6 +786,12 @@ impl Server {
         {
             return Err(OBSERVE_FIRST.into());
         }
+        if !observe && self.desk.is_none() && !crate::desktop::ready(&self.root) {
+            return Err(
+                "controller_unavailable: no action sent. Check owner controls and observe again."
+                    .into(),
+            );
+        }
         // Approvals can wait for the owner, so actions get longer than reads.
         let wait = Duration::from_secs(if observe { 30 } else { 60 });
         // A read may be repeated once on a fresh connection. A write never is.
@@ -788,11 +838,14 @@ impl Server {
                     )
                 })
                 .transpose()?;
+            if let Some(lease) = &lease {
+                self.mode = lease.policy().clone();
+            }
             let stamp = lease
                 .as_ref()
                 .map(crate::authority::Lease::stamp)
                 .unwrap_or(Value::Null);
-            if lease.is_some() && self.desk_epoch.as_ref() != Some(&stamp["epoch"]) {
+            if lease.is_some() && self.desk_epoch.as_ref() != Some(&stamp["authorizationEpoch"]) {
                 self.fresh_browser = true;
                 self.desk_epoch = None;
                 if !observe {
@@ -800,6 +853,7 @@ impl Server {
                 }
             }
             let command = json!({"op": "command", "id": state::random_hex(16), "method": method, "lease":stamp,
+                "modeKey":self.desk_client,"modeIntegration":crate::policy::integration(),"adapterVersion":env!("CARGO_PKG_VERSION"),
                 "params": args, "client": client, "reset_observations": self.fresh_browser});
             result = self
                 .bridge
@@ -847,7 +901,7 @@ impl Server {
                     self.transfer = Some(transfer);
                 }
                 if observe && result.is_ok() {
-                    self.desk_epoch = Some(stamp["epoch"].clone());
+                    self.desk_epoch = Some(stamp["authorizationEpoch"].clone());
                 }
             }
             if name == "run_verified"
@@ -1006,6 +1060,21 @@ impl Server {
         if self.desk.is_some() {
             info.push_str(" For a technical gap on an observed active tab only, use desktop_handoff. Keep its session on every enrolled desktop call.");
         }
+        info.push_str(crate::policy::GUIDE);
+        let current = match &self.desk {
+            Some(d) => d
+                .mode(&self.desk_client, self.thread_id.as_deref())
+                .unwrap_or_default(),
+            None => crate::policy::selected(&self.root, &self.desk_client),
+        };
+        if browser {
+            info.push_str(" For existing tabs do not include their IDs in presence_finish. It only manages this session's own new tabs. In Passenger skip presence_finish.");
+        }
+        if let Some(mode) = current["mode"].as_str() {
+            info.push_str(&format!(
+                " Initial mode {mode}. Check the mode on each response."
+            ));
+        }
         info
     }
     fn handle(&mut self, msg: &Value, cancel: &AtomicBool) -> Option<Value> {
@@ -1031,7 +1100,15 @@ impl Server {
                     "instructions": self.instructions()})
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools": installed_tools(&self.routes,self.desk.is_some())}),
+            "tools/list" => {
+                let selected = match &self.desk {
+                    Some(d) => d
+                        .mode(&self.desk_client, self.thread_id.as_deref())
+                        .unwrap_or_default(),
+                    None => crate::policy::selected(&self.root, &self.desk_client),
+                };
+                json!({"tools":installed_tools(&self.routes,self.desk.is_some()),"_meta":{"keebzy.dev/mode":selected["mode"],"keebzy.dev/source":selected["modeSource"]}})
+            }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -1107,6 +1184,10 @@ impl Server {
                     "error": {"code": -32601, "message": "Method not found"}}))
             }
         };
+        let mut result = result;
+        if msg["method"] == "tools/call" && self.mode["mode"].is_string() {
+            result["_meta"] = json!({"keebzy.dev/mode":self.mode["mode"],"keebzy.dev/source":self.mode["modeSource"]});
+        }
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }
 }
@@ -1200,6 +1281,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         .collect();
     let desk = crate::authority::Desk::configured(&root.config()?)?;
     let mut transport = Server {
+        mode: Value::Null,
         transfer: None,
         desk,
         desk_client: crate::authority::identifier(),
@@ -1217,10 +1299,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         metrics: Default::default(),
         board: None,
     };
-    let board = transport
-        .routes
-        .iter()
-        .any(|r| r == "desktop")
+    let board = (transport.desk.is_none() && transport.root.config()?["profile"] != "managed")
         .then(|| Arc::new(crate::activity::Board::new(&transport.root, true)));
     let pending: Pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let mut lanes = std::collections::HashMap::<String, Lane>::new();
@@ -1311,11 +1390,13 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         }
         let pending_for_lane = pending.clone();
         let lane = lanes.entry(key.to_owned()).or_insert_with(|| {
+            let lane_id = crate::authority::identifier();
             Lane::start(
                 Server {
+                    mode: Value::Null,
                     transfer: None,
                     desk: transport.desk.clone(),
-                    desk_client: crate::authority::identifier(),
+                    desk_client: lane_id.clone(),
                     desk_epoch: None,
                     // Session labels partition the transport. Only the launcher
                     // can bind a thread, never a tool argument or session label.
@@ -1335,7 +1416,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
                     bridge: None,
                     observed_epoch: None,
                     metrics: Default::default(),
-                    board: board.clone().map(|b| (b, key.to_owned())),
+                    board: board.clone().map(|b| (b, lane_id)),
                 },
                 pending_for_lane,
             )

@@ -32,7 +32,7 @@ sealed class ControllerChecks {
                 Assert(source.id=="test-node","unattributed fixture");
                 if(op=="poll"&&++polls==2)state.Hold("stopped");
                 var result=state.Handle(request,source);
-                var bytes=Encoding.UTF8.GetBytes(json.Serialize(new{result,source=source.id,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation})+"\n");
+                var bytes=Encoding.UTF8.GetBytes(json.Serialize(new{result,source=source.id,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation,authorizationEpoch=state.AuthorizationEpoch(request.client,request.route),mode="copilot",modeKey=request.modeKey??"client:"+request.client,modeIntegration=source.id,modeSource="default",modeRevision="",edgeColor="Gold",colorHex="#5CA1FF"})+"\n");
                 stream.Write(bytes,0,bytes.Length);
             }
         }
@@ -68,10 +68,185 @@ sealed class ControllerChecks {
                     Assert(source.id==(native?"fixture-node":"browser-test"),"unexpected fixture client");
                     var result=state.Handle(request,source);
                     Console.WriteLine(request.op+" "+result);
-                    var data=Encoding.UTF8.GetBytes(json.Serialize(new{source=source.id,result,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation,compact=true,mode="Gold",busy=false})+"\n");
+                    var data=Encoding.UTF8.GetBytes(json.Serialize(new{source=source.id,result,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation,authorizationEpoch=state.AuthorizationEpoch(request.client,request.route),compact=true,mode=request.policy==null?"passenger":request.policy.mode,modeSource=request.policy==null?"invalid":request.policy.source,modeRevision=request.policy==null?"":request.policy.revision,modeKey=request.modeKey,modeIntegration=request.modeIntegration,edgeColor="Gold",colorHex="#5CA1FF",busy=false})+"\n");
                     stream.Write(data,0,data.Length);
                 }
             }
+        }
+    }
+    static ControlRequest Enter(string client,string action,bool read=false){
+        return new ControlRequest{client=client,id=Guid.NewGuid().ToString("N"),op="enter",route="Cua",observe=read,input=!read,action=action};
+    }
+    static void ModesAndQueue(string root,Source fixture){
+        var desk=new ControlState(Path.Combine(root,"policy")){ownerQueue=true};
+        var one=Enter("one","list_windows",true);
+        var two=Enter("two","get_window_state",true);
+        Assert(desk.Handle(one,fixture)=="ok"&&one.modeKey=="client:one"&&one.policy.mode=="copilot"&&one.policy.source=="default","default policy");
+        Assert(ModePolicy.Set(desk.ModeFile,"integrations",fixture.id,"passenger"),"integration mode");
+        Assert(desk.Handle(two,fixture)=="ok"&&two.policy.mode=="passenger"&&two.policy.source=="integration","Passenger observation");
+        foreach(var op in new[]{"hotkey","run_steps","press_key","type_text","click","clipboard_write","set_value","navigate_page","focus_window","bring_to_front","desktop_handoff","future_method"}){
+            var spoof=Enter("two",op,true);
+            Assert(desk.Handle(spoof,fixture)=="passenger","Passenger spoofed "+op);
+        }
+        var readOnly=Enter("two","list_windows",true);
+        readOnly.op="resume";
+        Assert(desk.Handle(readOnly,fixture)=="passenger","Passenger cannot resume");
+        Assert(ModePolicy.Set(desk.ModeFile,"sessions",one.modeKey,"autopilot"),"session mode");
+        var action=Enter("one","click");action.risk="possible_submit";
+        Assert(desk.Handle(action,fixture)=="ok"&&action.policy.mode=="autopilot"&&action.policy.source=="session"&&!desk.Reviews.Any(),"authorized Autopilot");
+        Assert(desk.Handle(Enter("two","click"),fixture)=="passenger","same integration separate client");
+        var persisted=new ControlState(desk.root);
+        var gate=Enter("one","list_windows",true);gate.op="gate";
+        Assert(persisted.Handle(gate,fixture)=="ok"&&gate.policy.mode=="autopilot","owner mode survives restart");
+        Assert(ModePolicy.Set(desk.ModeFile,"default",null,"passenger"),"owner default");
+        action.op="poll";
+        Assert(desk.Handle(action,fixture)=="ok","unrelated change preserves session override");
+        Assert(ModePolicy.Set(desk.ModeFile,"sessions",one.modeKey,null),"use default");
+        desk.CheckModes();
+        Assert(desk.Handle(action,fixture)=="mode_changed","downgrade cancels outstanding input");
+        desk.settings.permissions["https://blocked.invalid"]="block";
+        Assert(ModePolicy.Set(desk.ModeFile,"integrations",fixture.id,"autopilot"),"Autopilot policy");
+        var browser=Enter("browser","list_pages",true);browser.route="Chrome";
+        Assert(desk.Handle(browser,fixture)=="ok","browser policy");
+        browser.op="witness";browser.sites=new[]{"https://blocked.invalid","https://permitted.invalid"};
+        desk.settings.ask=true;
+        Assert(desk.Handle(browser,fixture)=="ok"&&browser.inventory=="01","Autopilot preserves inventory blocks");
+        browser.sites=null;browser.site="https://blocked.invalid";browser.observe=false;
+        Assert(desk.Handle(browser,fixture)=="blocked_target","Autopilot hard block");
+        browser.site="https://permitted.invalid";
+        Assert(desk.Handle(browser,fixture)=="ok"&&!desk.Reviews.Any(),"Autopilot allowed access");
+        desk.Hold("stopped");
+        Assert(desk.Handle(Enter("one","click"),fixture)=="stopped","Autopilot honors Stop");
+        File.WriteAllText(desk.ModeFile,"{}");
+        Assert(!ModePolicy.Read(desk.ModeFile,null,null).valid,"malformed mode is closed");
+
+        var work=new ControlState(Path.Combine(root,"waiting")){ownerQueue=true};
+        var first=Enter("first","click");first.risk="possible_submit";
+        var second=Enter("second","hotkey");second.risk="paste";
+        Assert(work.Handle(first,fixture)=="owner_pending"&&work.seat==null,"pending does not take seat");
+        Assert(work.Handle(second,fixture)=="owner_pending"&&work.Reviews.Count()==2,"independent queue");
+        Assert(work.Handle(Enter("ordinary","list_windows",true),fixture)=="ok","unrelated work proceeds");
+        work.Expire(work.Now+60000);
+        Assert(work.Reviews.Count()==2,"no approval countdown");
+        Assert(work.Choose(second.review,"deny")&&work.Handle(second,fixture)=="owner_declined","decline");
+        Assert(work.Choose(first.review,"once")&&work.Handle(first,fixture)=="ok","approve one request");
+        Assert(!work.Choose(first.review,"once"),"single use");
+        first.op="leave";Assert(work.Handle(first,fixture)=="ok","drain");
+        var cancelled=Enter("third","click");cancelled.risk="possible_submit";
+        Assert(work.Handle(cancelled,fixture)=="owner_pending","revoke setup");
+        var cancel=Enter("third","click");cancel.id=cancelled.id;cancel.op="cancel";
+        Assert(work.Handle(cancel,fixture)=="ok"&&!work.Choose(cancelled.review,"once")&&work.Handle(cancelled,fixture)=="interrupted","cancel before decision");
+        var changed=Enter("fourth","click");changed.risk="possible_submit";
+        Assert(work.Handle(changed,fixture)=="owner_pending","change setup");
+        Assert(ModePolicy.Set(work.ModeFile,"default",null,"passenger"),"change owner mode");
+        work.CheckModes();
+        Assert(!work.Choose(changed.review,"once")&&work.Handle(changed,fixture)=="mode_changed","mode change invalidates pending");
+        Assert(ModePolicy.Set(work.ModeFile,"default",null,"copilot"),"restore Copilot");
+        var a=Enter("a","list_windows",true);var b=Enter("b","list_windows",true);
+        Assert(work.Handle(a,fixture)=="ok"&&work.Handle(b,fixture)=="ok","parallel sessions");
+        string epoch=work.generation;work.StopSession(a.client,a.route);
+        b.op="poll";a.op="poll";
+        Assert(work.Handle(a,fixture)=="stopped"&&work.Handle(b,fixture)=="ok"&&work.generation==epoch,"individual stop isolation");
+        Assert(work.ResumeUnit("a","owner")=="ok"&&work.Handle(b,fixture)=="ok"&&work.generation==epoch,"individual resume isolation");
+        Assert(work.Handle(Enter("a","click"),fixture)=="observe_first","scoped resume reobserve");
+        var stop=Enter("fifth","click");stop.risk="possible_submit";
+        Assert(work.Handle(stop,fixture)=="owner_pending","stop setup");
+        work.Hold("stopped");
+        Assert(!work.Choose(stop.review,"once")&&work.Handle(stop,fixture)=="stopped","Stop revokes pending");
+    }
+    static void ApprovalBindings(string root,Source fixture){
+        // Exercise the actual review, admission and poll paths without
+        // resolving or sending input to a real desktop window.
+        var desk=new ControlState(Path.Combine(root,"grant")){ownerQueue=true};
+        var policy=ModePolicy.Read(desk.ModeFile,null,null);
+        string task=Guid.NewGuid().ToString("N"),app="Fixture.exe";
+        Func<string,ControlRequest> request=scope=>new ControlRequest{op="enter",action="click",client="agent",route="Cua",
+            task=scope,hwnd=101,pid=17,modeKey="client:agent",modeIntegration=fixture.id,policy=policy,
+            risk="possible_submit",id=Guid.NewGuid().ToString("N"),input=true};
+        Func<ControlRequest,Work> job=r=>new Work{client=r.client,id=r.id,route=r.route,source=fixture,
+            policy=policy,modeKey=r.modeKey,modeIntegration=r.modeIntegration,action="Clicking",active=true,until=desk.Now+8000};
+        var first=request(task);var owner=job(first);
+        Assert(desk.Permit(app,first.risk,owner,first)=="owner_pending"&&first.review.task,"task review");
+        Assert(desk.Choose(first.review,"all")&&desk.Permit(app,first.risk,owner,first)=="ok","task grant");
+        desk.AdmitGrant(first,owner);desk.jobs[owner.Key]=owner;
+        var next=request(task);var admitted=job(next);
+        Assert(desk.Permit(app,next.risk,admitted,next)=="ok"&&next.review==null,"same action and target reuse grant");
+        desk.jobs[admitted.Key]=admitted;desk.seat=admitted.Key;
+        var other=request(Guid.NewGuid().ToString("N"));
+        Assert(desk.Permit(app,other.risk,job(other),other)=="owner_pending","different task requires review");
+        desk.Disconnect(other);
+        var changed=request(task);changed.hwnd++;
+        Assert(desk.Permit(app,changed.risk,job(changed),changed)=="owner_pending","different window requires review");
+        desk.Disconnect(changed);
+        first.op=next.op="poll";
+        Assert(desk.Handle(next,fixture)=="ok"&&desk.Handle(first,fixture)=="ok","admitted leases can poll");
+        Assert(desk.Choose(first.review,"revoke")&&!desk.Choose(first.review,"revoke"),"one revoke");
+        Assert(desk.Handle(first,fixture)=="permission_revoked"&&desk.Handle(next,fixture)=="permission_revoked"&&
+            desk.seat==admitted.Key,"revoke fences both leases while driver drains");
+        next.op="target";Assert(desk.Handle(next,fixture)=="permission_revoked","target recheck fenced");
+        next.op="leave";Assert(desk.Handle(next,fixture)=="permission_revoked"&&desk.seat==null,"completion withheld and seat released");
+        var again=request(task);
+        Assert(desk.Permit(app,again.risk,job(again),again)=="owner_pending","revoked permission cannot be reused");
+    }
+    static void ScopedEpochs(string root,Source fixture){
+        var desk=new ControlState(Path.Combine(root,"epochs")){ownerQueue=true};
+        var thread=Guid.NewGuid().ToString("D");
+        var a=Enter("first","list_pages",true);a.thread=thread;a.route="Chrome";
+        var twin=Enter("twin","list_pages",true);twin.thread=thread;twin.route="Chrome";
+        var other=Enter("other","list_pages",true);other.thread=Guid.NewGuid().ToString("D");other.route="Chrome";
+        var native=Enter("native","list_windows",true);native.thread=thread;
+        foreach(var r in new[]{a,twin,other,native})Assert(desk.Handle(r,fixture)=="ok","scoped observation");
+        var card=new Review{managedClient=a.client,modeKey=a.modeKey,modeIntegration=a.modeIntegration,
+            authorizationEpoch=desk.AuthorizationEpoch(a.client,a.route)};
+        Assert(desk.BrowserReview(card),"managed file bound to active agent");
+        card.managedClient=other.client;
+        Assert(!desk.BrowserReview(card),"other client cannot inherit browser file");
+        card.managedClient=a.client;card.granted=true;
+        string before=card.authorizationEpoch,otherEpoch=desk.AuthorizationEpoch(other.client,other.route),
+            nativeEpoch=desk.AuthorizationEpoch(native.client,native.route);
+        var waiting=Enter(twin.client,"new_page");waiting.thread=thread;waiting.route="Chrome";waiting.risk="upload";
+        Assert(desk.Handle(waiting,fixture)=="owner_pending","pending sibling");
+        desk.StopSession(a.client,a.route);
+        string stopped=desk.AuthorizationEpoch(a.client,a.route);
+        Assert(stopped!=before&&!desk.BrowserReview(card)&&!desk.Choose(waiting.review,"once"),"scoped stop fences files and sibling reviews");
+        Assert(desk.ResumeUnit(desk.UnitOf(a.client,a.route),"owner")=="ok","scoped resume");
+        string resumed=desk.AuthorizationEpoch(a.client,a.route);
+        Assert(resumed!=before&&resumed!=stopped&&resumed==desk.AuthorizationEpoch(twin.client,twin.route)&&
+            !desk.BrowserReview(card),"scoped resume cannot resurrect grant");
+        twin.op="witness";twin.thread=null;
+        Assert(desk.Handle(twin,fixture)=="expired","sibling witness cannot outlive stop");
+        twin.op="target";Assert(desk.Handle(twin,fixture)=="expired","sibling target cannot revive lease");
+        other.op=native.op="poll";
+        Assert(desk.Handle(other,fixture)=="ok"&&desk.Handle(native,fixture)=="ok"&&
+            desk.AuthorizationEpoch(other.client,other.route)==otherEpoch&&desk.AuthorizationEpoch(native.client,native.route)==nativeEpoch,
+            "unrelated threads and other family keep their epochs");
+        Assert(desk.Handle(a,fixture)=="ok"&&!desk.BrowserReview(card),"fresh observation cannot revive old approval");
+        desk.PolicyChanged();
+        Assert(desk.AuthorizationEpoch(a.client,a.route)!=resumed&&desk.AuthorizationEpoch(other.client,other.route)!=otherEpoch,
+            "global change resets scoped and unscoped epochs");
+    }
+    static void FileQueue(string root){
+        var queue=new ReviewQueue(root);
+        var dir=Directory.CreateDirectory(Path.Combine(root,"reviews")).FullName;
+        var json=new JavaScriptSerializer();
+        Func<int,string> id=n=>n.ToString("x32");
+        Func<int,string> file=n=>Path.Combine(dir,id(n));
+        Action<int,string> add=(n,name)=>File.WriteAllText(file(n)+".json",json.Serialize(new {id=id(n),modeKey="client:"+n,modeIntegration="test",
+            action="Delete",destination=name,items=new[]{"Alpha","Beta"}}));
+        using(var bmp=new System.Drawing.Bitmap(376,444))
+        using(var g=System.Drawing.Graphics.FromImage(bmp)){
+            for(int i=1;i<=5;i++)add(i,"original");
+            Assert(queue.Refresh()&&queue.items.Count==5,"files read");
+            queue.Open();queue.Draw(g,null,444,0,false);
+            add(6,"late");queue.Refresh();
+            Assert(queue.Decide("batch"),"bulk decision");
+            Assert(Enumerable.Range(1,5).All(n=>File.ReadAllText(file(n)+".decision")=="once")&&!File.Exists(file(6)+".decision"),"frozen five exclude sixth");
+            queue.Open();queue.Draw(g,id(6),444,0,false);
+            add(6,"different");
+            Assert(!queue.Decide("all:"+id(6))&&!File.Exists(file(6)+".decision"),"changed target invalidates choice");
+            queue.Open();queue.Draw(g,id(6),444,0,false);
+            Assert(queue.Decide("all:"+id(6))&&File.ReadAllText(file(6)+".decision")=="all","named task only");
+            Assert(!queue.Decide("deny:"+id(6)),"no second decision");
         }
     }
     static int Main(string[] args){
@@ -82,6 +257,7 @@ sealed class ControllerChecks {
             var s=new ControlState(root);
             var fixture=Sources.LocalTest;
             Assert(fixture!=Sources.Unknown,"Invalid fallback");
+            ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
             Assert(Sources.Channels.Count==0,"A public build cannot carry local channels");
             Assert(!OwnerInput.Hardware(),"No message must not confer approval");
             var sites=new ControlState(Path.Combine(root,"sites"));

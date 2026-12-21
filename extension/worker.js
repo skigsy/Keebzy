@@ -1,12 +1,11 @@
 // Keebzy service worker. A tab is identified by its browser tab ID, never by
-// URL or position. Page text goes back to the agent as data and never becomes
-// a command here. Owner surfaces (popup, page notice, Esc) can only stop or
-// resume. Agents reach this worker only through the paired native host.
+// URL or position. Only the paired native channel may supply policy and
+// command data. The toolbar and native controller share one pending review.
 'use strict';
 
 const VERSION = chrome.runtime.getManifest().version;
 const POPUP = chrome.runtime.getURL('popup.html');
-const APPROVE = chrome.runtime.getURL('approve.html');
+const MODES = ['copilot','autopilot','passenger'];
 const WORKING_MS = 15000;
 const OWNER_TTL_MS = 10 * 60 * 1000;
 
@@ -20,19 +19,18 @@ const peers = new Map();
 const owners = new Map();
 const busy = new Map();
 const approvals = new Map();
+const grants = new Map();
+// A pending write is independent of a grant. Revoking the latter must never
+// erase evidence needed to avoid a second dispatch after reconnection.
+const uncertain = new Map();
+// The per-tab busy lock cannot protect the same resource in two tabs.
+const reserving = new Set();
 const checks = new Map();
 
 // One shared color record per agent lives under the install's state/colors.
 // The host resolves and persists random defaults and the owner's choices;
 // this worker caches the snapshot for the popup, badges and tab groups.
 const agentInk = { blue:'#5ca1ff', purple:'#b689ff', cyan:'#2bd8ee', green:'#3fe0a3', orange:'#ff9855', pink:'#ff78bb', yellow:'#ffd25c', red:'#ff6c72' };
-const activityText = {
-  open:'opening a tab', navigate:'navigating', snapshot:'reading', pages:'reading', click:'clicking',
-  fill:'filling', fill_form:'filling', append:'typing', key:'typing', back:'going back', reload:'reloading',
-  hover:'hovering', scroll:'scrolling', screenshot:'capturing', wait:'waiting', verified:'checking progress',
-};
-const activeOrb = fetch(chrome.runtime.getURL('solid.png')).then(r => r.arrayBuffer())
-  .then(bytes => 'data:image/png;base64,' + btoa(String.fromCharCode(...new Uint8Array(bytes)))).catch(() => null);
 const GROUP_COLORS = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
 const capturing = new Set();
 const colors = new Map();
@@ -69,6 +67,10 @@ function hostColor(message, timeoutMs = 5000) {
 }
 
 function applyColors(snapshot) {
+  for (const session of peers.values()) {
+    const key=colorKey(session.preference);
+    if (snapshot?.[key]?.color!==colors.get(key)?.color) delete session.colorHex;
+  }
   colors.clear();
   for (const [key, value] of Object.entries(snapshot || {})) {
     if (!GROUP_COLORS.includes(value?.color)) continue;
@@ -91,7 +93,7 @@ async function recolorGroups() {
         const group = await chrome.tabGroups.get(id);
         if (group.color === color || key !== group.windowId + '|' + group.title) return;
         const tabs = await chrome.tabs.query({ groupId:id });
-        if (link.control !== 'running' || session.groups.get(key) !== id ||
+        if (session.mode === 'passenger' || link.control !== 'running' || session.groups.get(key) !== id ||
             color !== agentColor(session.preference) || !tabs.length ||
             tabs.some(t => !owns(t.id, session))) return;
         await chrome.tabGroups.update(id, { color });
@@ -143,12 +145,18 @@ function forgetTab(id) {
     }
   }
   owners.delete(id);
-  for (const session of peers.values()) session.snapshots.delete(id);
+  for (const session of peers.values()) {
+    session.snapshots.delete(id);
+    if (session.pageId===id) session.pageId=null;
+    session.catalog?.delete(id);
+    clearGrants(session,id);
+  }
 }
 chrome.tabs.onRemoved.addListener(forgetTab);
 chrome.permissions.onRemoved.addListener(()=>{
   // A tab query may already contain title/URL data. Withhold it on revocation.
   for (const session of peers.values()) {
+    resetAuthority(session,'site_permission_required');
     session.snapshots.clear();
     session.refresh=true;
     if(session.call){
@@ -173,6 +181,7 @@ function revoke(peer, disconnected) {
     session.notice = null;
     page(tabId, { kind:'dismiss', token }).catch(() => {});
   }
+  resetAuthority(session,'stopped');
   clearTimeout(session.timer);
   session.snapshots.clear();
   session.at = 0;
@@ -203,9 +212,34 @@ function sessionFor(peer, name) {
     for (let i = 2; used.has(client); i++) client = name + ' #' + i;
     // Number same-name sessions for tab ownership only. Preferences use
     // the same stable label the host, desktop and controller hash.
-    peers.set(peer, { client, preference:name, snapshots: new Map(), groups: new Map(), at: 0, target: '', pageId: null, colorResolved: false });
+    peers.set(peer, { peer, catalog:new Map(), client, preference:name, snapshots: new Map(), groups: new Map(), at: 0, target: '', pageId: null, colorResolved: false });
   }
   return peers.get(peer);
+}
+
+function updatePolicy(session, data) {
+  if (!MODES.includes(data.mode)) return false;
+  const {mode, modeKey, modeRevision, modeSource, modeIntegration, colorHex} = data;
+  if (session.mode && (mode !== session.mode || modeKey !== session.modeKey || modeSource !== session.modeSource)) {
+    const call = session.call;
+    if (call) {
+      call.peerError = 'policy_changed';
+      call.cancelCheck?.();
+    }
+    session.refresh = true;
+    session.snapshots.clear();
+    resetAuthority(session,'policy_changed');
+  }
+  Object.assign(session, {mode, modeKey, modeRevision, modeSource, modeIntegration});
+  if (/^#[0-9a-f]{6}$/i.test(colorHex)) session.colorHex = colorHex;
+  return true;
+}
+function ink(session) {
+  const palette=agentInk[agentColor(session.preference)];
+  // A toolbar edit reaches the native palette before its next face refresh.
+  // Never show the old automatic hue in place of a newly selected swatch.
+  if (agentCustom(session.preference) && !link.managed) return palette;
+  return session.colorHex || palette;
 }
 
 function current(call) {
@@ -220,9 +254,13 @@ async function hostCheck(call, request, timeoutMs) {
   let timer;
   try {
     const reply = await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(fail('peer_unavailable')), timeoutMs);
+      const refresh=()=>{
+        clearTimeout(timer);
+        timer=setTimeout(()=>reject(fail('peer_unavailable')),timeoutMs);
+      };
+      refresh();
       call.cancelCheck = () => reject(fail(call.peerError || 'stopped'));
-      checks.set(id, resolve);
+      checks.set(id, {resolve,refresh});
       call.port.postMessage({ ...request, id, peer:call.peer, call:call.id });
     });
     current(call);
@@ -316,7 +354,13 @@ async function connect() {
 }
 
 async function fromHost(msg) {
-  if (msg.checked) return checks.get(msg.checked)?.(msg);
+  if (msg.reviewReply) {
+    const {id,decision} = msg.reviewReply;
+    if (decision === 'revoke') return revokeReview(id);
+    return settleApproval(id,decision);
+  }
+  if (msg.checking) return checks.get(msg.checking)?.refresh();
+  if (msg.checked) return checks.get(msg.checked)?.resolve(msg);
   if (msg.colorReply) {
     const finish = colorRequests.get(msg.colorReply.id);
     if (finish) { colorRequests.delete(msg.colorReply.id); finish(msg.colorReply); }
@@ -345,6 +389,11 @@ async function fromHost(msg) {
     return badge();
   }
   if (typeof msg.peer !== 'string') return;
+  if (msg.policy) {
+    const session = peers.get(msg.peer);
+    if (session) updatePolicy(session,msg.policy);
+    return badge();
+  }
   if (msg.op === 'disconnect') {
     revoke(msg.peer, true);
     return badge();
@@ -360,9 +409,18 @@ async function stop(via) {
   badge();
 }
 
-function activity() {
-  return [...peers.values()].filter(s => s.call || Date.now() - s.at < WORKING_MS)
-    .map(({ client, preference, method, at, call, target, pageId }) => ({ client, color: agentColor(preference), custom: agentCustom(preference), method, at, pending: !!call, target: target || '', pageId: pageId || null }));
+function activity(includeIdle=false) {
+  const open=new Map();
+  if (includeIdle) for (const [id,owner] of owners)
+    if (owner.session) open.set(owner.session,id);
+  return [...peers.values()].filter(s=>s.call || Date.now()-s.at<WORKING_MS ||
+    includeIdle && (open.has(s) || s.snapshots.size))
+    .map(session=>{
+      const {client,preference,method,at,call,target,pageId,peer,mode,modeKey,modeSource,modeIntegration}=session;
+      return {client,peer,mode,modeKey,modeSource,modeIntegration,colorHex:ink(session),
+        color:agentColor(preference),custom:agentCustom(preference),method,at,pending:!!call,
+        target:target||'',pageId:pageId||open.get(session)||null};
+    });
 }
 
 function badge() {
@@ -397,6 +455,11 @@ async function handle(peer, data) {
   const session = sessionFor(peer, data.client || 'AI agent');
   purgeOwners();
   const read = ['pages', 'snapshot', 'screenshot','wait'].includes(data.method);
+  const validPolicy = updatePolicy(session,data);
+  if (!validPolicy && (!read || data.params?.allowDebugger))
+    return reply({error:{code:'stale_host',message:'Reconnect the matching Keebzy host. Nothing sent.'}});
+  if (session.mode === 'passenger' && (!read || data.params?.allowDebugger))
+    return reply({error:{code:'passenger',message:'Read only. Inspect existing tabs and report findings without input.'}});
   const revision = link.peerRevision;
   if (!read && (link.peerBlock || session.refresh)) {
     return reply({ error: { code: link.peerBlock || 'observe_first' } });
@@ -405,7 +468,10 @@ async function handle(peer, data) {
   const tab = !['open', 'pages','finish'].includes(data.method);
   const id = params.pageId;
   if (session.call) return reply({ error: { code: 'client_busy' } });
-  if (data.reset_observations) session.snapshots.clear();
+  if (data.reset_observations) {
+    session.snapshots.clear();
+    resetAuthority(session,'observe_first');
+  }
   if (tab && (!Number.isSafeInteger(id) || id < 1)) return reply({ error: { code: 'no_page' } });
   const owner = tab ? owners.get(id) : null;
   if (tab && (busy.has(id) || (owner && owner.session && owner.session !== session))) {
@@ -422,6 +488,14 @@ async function handle(peer, data) {
     current(call);
     badge();
     const result = await method(params, call);
+    if (call.taskProgress) {
+      result.progress=call.taskProgress;
+      if (result.progress.uncertain) {
+        result.ok=false;
+        result.uncertain=true;
+        result.next='Verify the latest state. Do not repeat the action.';
+      }
+    }
     if(data.method==='verified' && result.ok===false) return reply({result});
     if(link.managed && call.site)await recheck(call);
     current(call);
@@ -466,7 +540,7 @@ async function requireSite(href) {
 }
 async function checkSite(call,url) {
   call.site=new URL(url).origin;
-  if(link.managed)await recheck(call);
+  if(link.checkPeer || link.managed)await recheck(call);
 }
 async function target(pageId,call) {
   const tab = await chrome.tabs.get(pageId).catch(() => null);
@@ -552,7 +626,7 @@ async function page(tabId, action) {
     action={...action,approvedOrigin};
   }
   const [frame] = await chrome.scripting.executeScript({ target: { tabId }, injectImmediately:true, world: 'ISOLATED', func: pageAction, args: [action] });
-  if (frame?.result?.originChanged) throw fail('target_changed');
+  if (frame?.result?.originChanged) throw Object.assign(fail('target_changed'),{beforeInput:true});
   if (!frame || frame.result == null) throw fail('page_unavailable', 'The page did not answer. Observe it again.');
   if (["snapshot","capture"].includes(action.kind) || action.trusted) Object.defineProperty(frame.result,"documentId",{value:frame.documentId});
   return frame.result;
@@ -566,9 +640,7 @@ async function notice(tabId, call, method = call.session.method) {
   }
   const token = crypto.randomUUID();
   call.session.notice = {tabId, token};
-  const orb = await activeOrb;
-  current(call);
-  await page(tabId, { kind: 'notice', label: call.client, activity:activityText[method], color:agentInk[agentColor(call.session.preference)], orb, state: link.control, token });
+  await page(tabId, { kind: 'notice', label: call.client, color:ink(call.session), state:link.control, token });
   current(call);
 }
 
@@ -637,13 +709,14 @@ function remember(view) {
 
 async function act(pageId, call, action, glide = 160) {
   const snapshots = call.session.snapshots.get(pageId);
+  call.uid=action.uid;
   if (action.uid ? !snapshots?.has(action.uid) : !snapshots) throw fail('stale_uid', 'Take a fresh snapshot of this tab before acting.');
   if (action.trusted && action.kind==="key") action.focus=snapshots.focus||null;
   const tab = await target(pageId,call);
   await notice(pageId, call, action.append ? 'append' : action.kind);
   if (link.checkPeer) await recheck(call);
   invalidateOthers(pageId, call.session);
-  if (action.kind === 'click' || action.kind === 'fill') {
+  if (!call.task && (action.kind === 'click' || action.kind === 'fill')) {
     // Glide the owner-visible pointer to the target before dispatching.
     const point = await page(pageId, { kind: 'point', uid: action.uid });
     if (point.error) throw fail(point.error, point.message);
@@ -658,22 +731,31 @@ async function act(pageId, call, action, glide = 160) {
     call.dispatching=true;
     call.progress({completed:call.done,uncertain:true});
   }
-  let result = await page(pageId, action);
+  let result = await page(pageId, call.task ? {...action,inspect:true} : action);
   if(action.expectedName && result.error && result.beforeInput)call.dispatching=false;
   if (result.approval) {
     current(call);
-    // Keep the edge and Escape live for the whole review, even on slow decisions.
-    const token = call.session.notice.token;
-    const pulse = setInterval(() => page(pageId, {kind:'extend',token}).catch(() => {}), 5000);
+    if (result.origin !== new URL(tab.url).origin) throw fail('target_changed');
+    const pending=await authorize(call,pageId,result,call.task);
+    if (pending) return pending;
+    let reservation;
+    let attempted=false;
     try {
-      if (result.origin !== new URL(tab.url).origin) throw fail('target_changed','Observe the page again before approval.');
-      await approve(call.session, { client:call.client, color:agentInk[agentColor(call.session.preference)], origin:result.origin,
-        destination:result.destination, kind:result.approval });
-    } finally { clearInterval(pulse); }
-    if (link.checkPeer) await recheck(call);
-    current(call);
-    action = { ...action, approved: result.review };
-    result = await page(pageId, action);
+      if (call.grant) reservation=await reserve(call,call.grant,call.subject);
+      const latest=await target(pageId,call);
+      if (latest.url!==tab.url || latest.windowId!==tab.windowId) throw fail('target_changed');
+      if (link.checkPeer) await recheck(call);
+      current(call);
+      action = { ...action, approved: result.review };
+      attempted=true;
+      result = await page(pageId, action);
+      // Only the click handler's explicit pre-input failures can relinquish
+      // a receipt. A missing reply or a failed release is always uncertain.
+      if (reservation && result.error && result.beforeInput) await releaseUnsent(reservation);
+    } catch(error) {
+      if (reservation && (!attempted || error.beforeInput)) await releaseUnsent(reservation);
+      throw error;
+    }
   }
   if (result.error) throw fail(result.error, result.message);
   if (action.trusted) return scopedFallback(tab,call,action,result.intent);
@@ -786,6 +868,11 @@ const methods = {
     current(call);
     if(!currentTab.active||currentTab.pendingUrl||currentTab.windowId!==tab.windowId||currentTab.url!==tab.url)
       throw fail('target_changed');
+    if (call.session.notice) {
+      const {tabId,token}=call.session.notice;
+      await page(tabId,{kind:'dismiss',token}).catch(()=>{});
+      call.session.notice=null;
+    }
     return {ready:true};
   },
   async pages({query,windowId,observeTitle}, call) {
@@ -827,6 +914,8 @@ const methods = {
       if(tab.url!==initial.url||tab.pendingUrl)throw fail('target_changed');
       const view=await page(pageId,{kind:'snapshot',limit:300,textLimit:20000});
       current(call);
+      catalogView(view,call.session,pageId);
+      await reconcile(call,pageId);
       const hits=control?view.controls.filter(c=>c.name===control&&(!role||c.role===role)):[];
       if(hits.length>1)throw fail('ambiguous_target');
       if(text?view.text.includes(text):hits.length===1&&!hits[0].disabled&&!view.controlsTruncated){
@@ -842,6 +931,7 @@ const methods = {
     return after(pageId,call,await act(pageId,call,{kind:'fill',uid,append:true,value:text}));
   },
   async finish({project,resultPages=[],handoffPages=[],temporaryPages=[]},call){
+    resetAuthority(call.session,'task_finished');
     const keep=[...resultPages,...handoffPages],all=[...keep,...temporaryPages];
     if(all.length!==new Set(all).size)throw fail('duplicate_page');
     const groups=new Set(),closed=[],collapsed=[];
@@ -935,11 +1025,16 @@ const methods = {
     await notice(pageId, call);
     const snapshot = await page(pageId, { kind: 'snapshot', offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
     current(call);
+    catalogView(snapshot,call.session,pageId);
+    await reconcile(call,pageId);
     call.session.snapshots.set(pageId, remember(snapshot));
     return { ...(await info(tab, call.session)), ...snapshot };
   },
-  async click({ pageId, uid, trusted }, call) {
-    return after(pageId, call, await act(pageId, call, { kind: 'click', uid: String(uid), trusted:trusted===true }));
+  async click({ pageId, uid, trusted, task }, call) {
+    call.task=task;
+    const result=await act(pageId,call,{kind:'click',uid:String(uid),trusted:trusted===true});
+    if (result.preflight) return result;
+    return after(pageId,call,result);
   },
   async fill({ pageId, uid, value }, call) {
     return after(pageId, call, await act(pageId, call, { kind: 'fill', uid: String(uid), value: String(value ?? '') }));
@@ -1066,49 +1161,344 @@ const methods = {
   },
 };
 
-// ---- Owner approval for sensitive actions. Anything but Allow fails closed. ----
-
-function approve(session, details) {
-  const id = crypto.randomUUID();
-  return new Promise((resolve, reject) => {
-    const timeout = config?.approvalTimeoutMs || 45000;
-    const entry = {
-      session, details, expiresAt:Date.now() + timeout, windowId: null,
-      settle(decision) { decision === 'allow' ? resolve() : reject(fail(decision)); },
-    };
-    approvals.set(id, entry);
-    entry.timer = setTimeout(() => settleApproval(id, 'approval_timeout'), timeout);
-    chrome.windows.create({ url: APPROVE + '#' + id, type: 'popup', width: 480, height: 424, focused: true })
-      .then(async (win) => {
-        entry.windowId = win.id;
-        if (!approvals.has(id)) { chrome.windows.remove(win.id).catch(() => {}); return; }
-        try { await chrome.windows.get(win.id); }
-        catch { settleApproval(id, 'approval_dismissed'); }
-      })
-      .catch(() => settleApproval(id, 'approval_unavailable'));
-  });
+// The native desk and toolbar review the same request. Closing a view does
+// not decide it. Only a user decision or a change of authority settles it.
+function postReview(entry, op, args={}) {
+  if (entry.port === port) port?.postMessage({op,id:entry.id,peer:entry.session.peer,...args});
 }
-
-function settleApproval(id, decision) {
-  const entry = approvals.get(id);
+function approvalId() {
+  return crypto.randomUUID().replaceAll('-','');
+}
+function reviewList() {
+  return [...approvals.values(),...grants.values()].filter(e=>e.show).map(e=>({
+    id:e.id,...e.details,active:grants.has(e.id),...counts(e)
+  }));
+}
+function counts(entry) {
+  return {
+    completed:entry.completed || 0,missing:entry.missing || 0,
+    remaining:entry.items?.size ?? entry.details.remaining,
+    uncertain:entry.pending?.uncertain ? 1 : 0,
+  };
+}
+function withdraw(entry) {
+  grants.delete(entry.id);
+  postReview(entry,'withdrawReview');
+}
+function clearGrants(session,pageId) {
+  for (const entry of grants.values()) if (entry.session===session &&
+    (pageId==null || entry.pageId===pageId)) withdraw(entry);
+}
+function resetAuthority(session,reason) {
+  session.catalog.clear();
+  clearGrants(session);
+  for (const entry of approvals.values()) if (entry.session===session) settleApproval(entry.id,reason);
+}
+function revokeReview(id) {
+  const entry=grants.get(id);
+  if (!entry) return;
+  const call=entry.session.call;
+  if (call?.grant===entry) {
+    call.peerError='permission_revoked';
+    call.cancelCheck?.();
+  }
+  withdraw(entry);
+}
+function settleApproval(id,decision) {
+  const entry=approvals.get(id);
   if (!entry) return;
   approvals.delete(id);
   clearTimeout(entry.timer);
-  if (entry.windowId != null && decision !== 'approval_dismissed') chrome.windows.remove(entry.windowId).catch(() => {});
-  entry.settle(decision);
+  if (decision==='once' || decision==='all' && entry.items?.size) {
+    if (entry.items?.size) {
+      if (decision==='once') {
+        entry.items=new Map([[entry.first.id,entry.first]]);
+        if (entry.first.operation!=='send') entry.details.items=[entry.first.name];
+      }
+      grants.set(id,entry);
+      postReview(entry,'reviewProgress',{...counts(entry),items:entry.details.items});
+    } else withdraw(entry);
+    entry.resolve();
+  } else {
+    withdraw(entry);
+    if (decision==='deny' && entry.items) entry.session.declined=entry.signature;
+    entry.reject(fail(decision==='deny'?'owner_declined':decision || 'approval_dismissed'));
+  }
+  badge();
+}
+function approve(entry) {
+  if (entry.items && entry.session.declined===entry.signature) throw fail('owner_declined','This request was declined. Nothing sent.');
+  return new Promise((resolve,reject)=>{
+    Object.assign(entry,{resolve,reject});
+    approvals.set(entry.id,entry);
+    postReview(entry,'review',{call:entry.session.call.id,details:entry.details});
+    // Production reviews have no countdown. An isolated failure fixture may
+    // deliberately configure an early expiry to exercise cancellation.
+    if (config?.approvalTimeoutMs>0) entry.timer=setTimeout(()=>settleApproval(entry.id,'approval_timeout'),config.approvalTimeoutMs);
+    badge();
+  });
 }
 
-chrome.windows.onRemoved.addListener((windowId) => {
-  for (const [id, entry] of approvals) if (entry.windowId === windowId) settleApproval(id, 'approval_dismissed');
-});
+function catalogView(view,session,pageId) {
+  const {inventory=[],context,partial,proofs=[],total,notices=[],route}=view;
+  delete view.notices;
+  delete view.route;
+  delete view.proofs;
+  delete view.total;
+  delete view.inventory;
+  delete view.context;
+  delete view.partial;
+  if (!context) return;
+  const last=session.catalog.get(pageId);
+  const records=(partial || last?.partial) && last?.scope===context.scope ? last.records : new Map();
+  for (const item of inventory) {
+    if (!item.confirm && item.id && item.name)
+      records.set(JSON.stringify([item.scope,item.operation,item.id]),item);
+  }
+  session.catalog.set(pageId,{...context,records,inventory,partial,proofs,total,notices,route,documentId:view.documentId});
+}
+const identityOf=({scope,operation,id,name,destination,receiver,attachments})=>
+  JSON.stringify([scope,operation,id,name,destination,receiver,attachments]);
+function matchItem(item,subject) {
+  if (!item || !subject) return false;
+  const actual=subject.operation==='confirm' && subject.confirm ? {...subject,operation:item.operation} : subject;
+  return identityOf(item)===identityOf(actual);
+}
+function progress(grant) {
+  if (!grant) return;
+  const info=counts(grant);
+  if (!info.remaining) withdraw(grant);
+  else if (grant.show) postReview(grant,'reviewProgress',info);
+  return info;
+}
+function observedGrant(session,pageId,subject) {
+  if (!subject) return null;
+  return [...grants.values()].find(g=>g.session===session && g.pageId===pageId &&
+    matchItem(g.items.get(subject.id),subject));
+}
+
+// Persist only opaque, installation-local receipts for possibly sent input.
+// A new session can prove an effect from fresh observations but can never
+// inherit an unconsumed grant, even when its display name is identical.
+async function operationKey(pageId,subject) {
+  const raw=new TextEncoder().encode(JSON.stringify([await secret(),identityOf(subject)]));
+  const digest=await crypto.subtle.digest('SHA-256',raw);
+  return 'action-'+[...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function reserve(call,grant,subject) {
+  const identity=identityOf(subject);
+  if (reserving.has(identity)) throw fail('item_busy','Another tab is verifying this item. Nothing sent.');
+  reserving.add(identity);
+  try {
+    const key=await operationKey(grant.pageId,subject);
+    const prior=(await chrome.storage.local.get(key))[key];
+    current(call);
+    if (!grants.has(grant.id)) throw fail('permission_revoked');
+    const previous=grant.pending;
+    const confirm=subject.confirm && previous?.key===key && previous.confirm &&
+      prior==='confirm' && uncertain.get(key)===grant;
+    if ((prior || uncertain.has(key)) && !confirm)
+      throw fail('uncertain_input','An earlier action may have been sent. Verify its effect. Never repeat it.');
+    const before=call.session.catalog.get(grant.pageId);
+    const token={key,subject,uncertain:true,before:previous?.before||before};
+    if (effect(before,subject) || subject.proof)
+      throw fail('already_complete','A matching receipt already exists. Verify it without replay.');
+    await chrome.storage.local.set({[key]:'pending'});
+    grant.pending=token;
+    uncertain.set(key,grant);
+    return {grant,token,previous};
+  } finally {
+    reserving.delete(identity);
+  }
+}
+async function releaseUnsent({grant,token,previous}) {
+  if (grant.pending!==token || uncertain.get(token.key)!==grant) return;
+  if (previous) await chrome.storage.local.set({[token.key]:'confirm'});
+  else await chrome.storage.local.remove(token.key);
+  grant.pending=previous;
+  if (!previous) uncertain.delete(token.key);
+}
+// A filtered, collapsed or virtualized row is not a deletion receipt.
+// Only a positive identity-bound receipt or an explicit count decrement
+// with an otherwise unchanged complete collection can prove removal.
+function effect(view,item,before) {
+  if (!view || view.scope!==item.scope) return false;
+  const row=view.inventory.find(i=>!i.confirm && matchItem(i,item));
+  if (item.operation==='export' || item.operation==='send') return row?.proof===true;
+  if (item.operation==='delete' && (row || view.inventory.some(i=>i.id===item.id || i.name===item.name))) return false;
+  if (view.proofs.some(proof=>proof.scope===item.scope && proof.operation===item.operation &&
+      proof.id===item.id && proof.name===item.name &&
+      (item.operation==='delete' || proof.destination===item.destination))) return true;
+  if (!before || !item.name) return false;
+  const messages=view.notices.filter(n=>!before.notices.includes(n));
+  const exact=name=>messages.includes(name.toLowerCase());
+  const labels=[item.name,'"'+item.name+'"','“'+item.name+'”'];
+  if (item.operation==='archive') return labels.some(name=>
+    exact(name+' archived to '+item.destination) || exact('Moved '+name+' to '+item.destination) ||
+    exact(name+' was moved to '+item.destination));
+  if (item.operation!=='delete') return false;
+  if (labels.some(name=>['removed','deleted'].some(verb=>
+    exact(verb+' '+name) || exact(name+' '+verb) || exact(name+' was '+verb) ||
+    exact(name+' has been '+verb) || exact('Successfully '+verb+' '+name)))) return true;
+  // For a generic success message the item must be the only difference
+  // between two complete reads of this exact document and collection.
+  if (before.partial || view.partial || before.documentId!==view.documentId || before.route!==view.route) return false;
+  const entries=catalog=>catalog.inventory.filter(i=>i.operation==='delete' && !i.confirm && i.scope===item.scope);
+  const old=entries(before),now=entries(view);
+  const count=Number.isSafeInteger(before.total) && view.total===before.total-1 &&
+    old.length===before.total && now.length===view.total;
+  const acknowledged=messages.some(n=>/^(?:successfully )?(?:(?:item|skill|entry) )?(?:deleted|removed)(?: successfully)?$/.test(n));
+  return (count || acknowledged && now.length>0) && old.length===now.length+1 &&
+    old.some(i=>matchItem(item,i)) && old.filter(i=>i.id!==item.id).every(i=>now.some(j=>matchItem(i,j)));
+}
+async function reconcile(call,pageId) {
+  const view=call.session.catalog.get(pageId);
+  if (!view) return;
+  for (const [key,g] of uncertain) {
+    if (g.pageId!==pageId || !g.pending || g.pending.key!==key) continue;
+    const {subject}=g.pending;
+    if (view.scope!==subject.scope) continue;
+    const row=view.inventory.find(i=>!i.confirm && matchItem(i,subject));
+    const confirm=view.inventory.find(i=>i.confirm && matchItem(i,subject));
+    if (confirm && !subject.confirm && row && g.session===call.session && grants.has(g.id)) {
+      g.pending.confirm=true;
+      g.pending.uncertain=false;
+      await chrome.storage.local.set({[key]:'confirm'});
+    } else if (!confirm && effect(view,subject,g.pending.before)) {
+      g.items.delete(subject.id);
+      g.completed++;
+      g.pending=null;
+      uncertain.delete(key);
+      await chrome.storage.local.remove(key);
+    }
+    if (g.session===call.session && grants.has(g.id)) call.taskProgress=progress(g);
+  }
+}
+function preflight(total,missing,reason) {
+  return {ok:false,preflight:true,dispatched:false,reason,progress:{completed:0,missing,remaining:total-missing,uncertain:0},
+    next:'Observe unresolved pages and supply exact remaining item names. Recheck the target before dispatch.'};
+}
+function resolveTask(task,subject,view) {
+  if (!task || !Array.isArray(task.items) || !task.items.length || task.items.length>200 ||
+      task.items.some(n=>typeof n!=='string' || !n.trim() || n.length>300) ||
+      new Set(task.items).size!==task.items.length)
+    return preflight(0,0,'exact_items_required');
+  const total=task.items.length;
+  if (!view || !subject?.id || !subject.profile || subject.confirm || !subject.collection ||
+      subject.scope!==view.scope || task.operation!==subject.operation ||
+      task.collection && task.collection!==subject.collection ||
+      task.destination && task.destination!==subject.destination)
+    return preflight(total,0,'scope_changed');
+  if (subject.operation==='send') {
+    if (!task.destination || !subject.destination || subject.attachments.length!==total ||
+        new Set(subject.attachments).size!==total || !task.items.every(n=>subject.attachments.includes(n)))
+      return preflight(total,0,'recipient_or_attachments_changed');
+    return {items:new Map([[subject.id,subject]]),names:subject.attachments,missing:0};
+  }
+  if (!task.items.includes(subject.name) || subject.operation==='archive' && !task.destination)
+    return preflight(total,0,'wrong_item_or_destination');
+  const items=new Map();
+  let missing=0;
+  for (const name of task.items) {
+    const matches=[...view.records.values()].filter(i=>i.operation===subject.operation && i.scope===subject.scope && i.name===name);
+    if (!matches.length) {
+      if (view.partial) return preflight(total,missing,'more_observations_required');
+      missing++;
+      continue;
+    }
+    const [item]=matches;
+    if (matches.length!==1 || items.has(item.id) || item.destination!==subject.destination || item.receiver!==subject.receiver ||
+        view.inventory.filter(i=>!i.confirm && i.id===item.id && i.operation===item.operation).length>1)
+      return preflight(total,missing,'ambiguous_item_or_destination');
+    if (item.proof) missing++;
+    else items.set(item.id,item);
+  }
+  if (!matchItem(items.get(subject.id),subject)) return preflight(total,missing,'unresolved_target');
+  return {items,names:[...items.values()].map(i=>i.name),missing};
+}
+async function authorize(call,pageId,result,task) {
+  current(call);
+  const {session}=call;
+  let {subject}=result;
+  const view=session.catalog.get(pageId);
+  const existing=observedGrant(session,pageId,subject);
+  if (subject?.operation==='confirm') {
+    if (!existing?.pending?.confirm) throw fail('target_changed','No matching observed confirmation. Nothing sent.');
+    subject={...subject,operation:existing.pending.subject.operation};
+  }
+  const related=[...grants.values()].filter(g=>g.session===session && g.pageId===pageId);
+  if (subject?.id && subject.profile && subject.collection) {
+    // A bare follow-up or a second client must not bypass a pending receipt.
+    // Check before showing a review, including after a worker restart.
+    const key=await operationKey(pageId,subject);
+    const receipt=(await chrome.storage.local.get(key))[key];
+    current(call);
+    if (receipt && !(subject.confirm && existing?.pending?.key===key && existing.pending.confirm && receipt==='confirm'))
+      throw fail('uncertain_input','An earlier action is unresolved. Verify the result without repeating it.');
+    // The first bare click cannot tell us which rows the owner asked for.
+    // Resolve the full task before opening a review, even for a single agent.
+    if (!task && !related.length && !subject.confirm && subject.name &&
+        ['delete','archive','export'].includes(subject.operation) &&
+        (view?.partial || view?.inventory.some(i=>!i.confirm && i.scope===subject.scope &&
+          i.operation===subject.operation && i.id && i.id!==subject.id))) {
+      return {...preflight(0,0,'exact_items_required'),
+        next:'No input sent. Use the same click uid with task.operation = '+subject.operation+
+          ' and task.items = the exact names requested for this task, even for one item.'+
+          (subject.destination?' Include the exact requested task.destination.':'')+
+          ' Never add other visible names. Review progress before continuing.'};
+    }
+    if (!task && !related.length && !subject.confirm && subject.operation==='delete' && subject.name)
+      task={operation:'delete',items:[subject.name]};
+  }
+  if (subject?.confirm && !existing && [...uncertain.values()].some(g=>g.pageId===pageId && g.pending))
+    throw fail('target_changed','The confirmation does not match an active grant. Nothing sent.');
+  let grant=existing, plan;
+  if (subject && (task || existing || related.length)) {
+    const seen=view?.inventory.find(i=>i.uid===call.uid);
+    if (!matchItem(subject,seen) || seen.confirm!==subject.confirm) throw fail('target_changed');
+    if (subject.confirm && (!grant?.pending?.confirm || grant.pending.subject.id!==subject.id))
+      throw fail('target_changed','Confirmation does not match the reserved item. Nothing sent.');
+    if (grant?.pending && !subject.confirm) throw fail('uncertain_input','Reconcile the previous action before continuing. Never repeat it.');
+    if (!grant && !task && related.length)
+      throw fail('scope_changed','This item is outside the reviewed set. Observe and propose the changed scope. Nothing sent.');
+    if (task?.preflight && subject.confirm) return preflight(0,0,'confirmation_required');
+    if (task && !subject.confirm) {
+      plan=resolveTask(task,subject,view);
+      if (plan.preflight) return plan;
+      if (task.preflight===true) return {...preflight(task.items.length,plan.missing,'ready'),ok:true};
+      if (!existing) {
+        for (const [id,item] of plan.items) if (observedGrant(session,pageId,item)) plan.items.delete(id);
+        if (subject.operation!=='send') plan.names=[...plan.items.values()].map(i=>i.name);
+      }
+    }
+  } else if (task) return preflight(task.items?.length||0,0,'unresolved_target');
+  if (!grant) {
+    const details={client:call.client,color:ink(session),origin:result.origin,
+      destination:subject?.destination || result.destination,kind:result.approval,operation:subject?.operation||'',
+      action:result.action,profile:subject?.profile||'',collection:subject?.collection||'',
+      item:subject?.name||'',items:plan?.names||[],completed:0,remaining:plan?.items.size||1};
+    if (subject?.receiver && subject.receiver!==result.origin && subject.receiver!==details.destination)
+      details.destination+=' · '+subject.receiver;
+    const auto=session.mode==='autopilot';
+    grant={session,port:port,id:approvalId(),pageId,details,show:!auto,signature:result.review,
+      items:plan?.items,first:subject,missing:plan?.missing||0,completed:0};
+    if (!auto) await approve(grant);
+    else if (grant.items) grants.set(grant.id,grant);
+    current(call);
+  }
+  if (grant.items) {
+    call.grant=grant;
+    if (!grants.has(grant.id)) throw fail('permission_revoked');
+    call.subject=subject;
+  }
+}
 
 // ---- Owner surfaces ----
 
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
   const url = sender.url || '';
-  const fromPopup = url.startsWith(POPUP);
-  const fromApprove = url.startsWith(APPROVE);
+  const fromPopup = url === POPUP && (!sender.frameId || sender.frameId === 0);
   const fromPage = !!sender.tab && /^https?:/.test(url);
   switch (msg?.type) {
     case 'stop':
@@ -1141,7 +1531,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       return true;
     case 'status':
       if (!fromPopup) return;
-      connect().then(() => respond({ ...link, active: activity(), version: VERSION }));
+      connect().then(() => respond({ ...link, active: activity(true), reviews:reviewList(), version: VERSION }));
       return true;
     case 'focusTab':
       if (!fromPopup || !Number.isSafeInteger(msg.pageId)) return;
@@ -1169,6 +1559,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
           respond({ ok: false, code: reply?.code || 'unavailable' });
           return;
         }
+        for (const peer of peers.values()) if (peer.preference===agent) delete peer.colorHex;
         colors.set(colorKey(agent), { color: reply.color, custom: reply.custom === true });
         await recolorGroups();
         badge();
@@ -1176,16 +1567,25 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       })();
       return true;
     }
-    case 'approval':
-      if (fromApprove) {
-        const entry = approvals.get(msg.id);
-        respond(entry ? { ...entry.details, expiresAt:entry.expiresAt } : null);
+    case 'ownerMode': {
+      if (!fromPopup || link.paired !== 'this' || !port || !['default','integration','session'].includes(msg.scope)) return;
+      if (!MODES.includes(msg.mode) && !(msg.scope !== 'default' && msg.mode === 'inherit')) return;
+      const target = msg.scope === 'default' ? null : peers.get(msg.peer);
+      if (msg.scope !== 'default' && (!target || msg.modeKey !== target.modeKey)) return;
+      port.postMessage({op:'ownerMode',mode:msg.mode,scope:msg.scope,peer:target?.peer});
+      respond({ok:true});
+      return;
+    }
+    case 'decide': {
+      if (!fromPopup || !Array.isArray(msg.ids) || !['once','all','deny','revoke'].includes(msg.decision)) return;
+      if (msg.ids.length !== 1 && msg.decision !== 'once') return;
+      for (const id of msg.ids) {
+        if (msg.decision === 'revoke') revokeReview(id);
+        else settleApproval(id,msg.decision);
       }
+      respond({ok:true});
       return;
-    case 'decide':
-      if (fromApprove) settleApproval(msg.id, msg.allow === true ? 'allow' : 'owner_declined');
-      respond({ ok: true });
-      return;
+    }
   }
 });
 
@@ -1270,14 +1670,66 @@ function pageAction(a) {
     /(?:^|\s)(?:one-time-code|current-password|new-password)(?:\s|$)/i.test(autocomplete(el)) ||
     (field(el) && /\b(?:pass ?(?:word|code|phrase)|otp|two factor code|one time (?:code|pin)|(?:verification|authentication|login|2fa|mfa|sms|security|backup|recovery) code|api ?key|access token|secret key|recovery phrase|seed phrase|private key|security answer|security question|social security|ssn|pin)\b/.test(hints(el)));
   const hidden = el => secret(el) || payment(el);
+  // Extract reviewable identities independently of the caller. Never use
+  // array position, a generic button caption or an agent-provided selector.
+  const operation = button => {
+    const text = label(button).normalize('NFKC');
+    if (/\b(delete|remove)\b/i.test(text)) return 'delete';
+    if (/\barchive\b/i.test(text)) return 'archive';
+    if (/\bexport\b/i.test(text)) return 'export';
+    if (/\bsend\b/i.test(text)) return 'send';
+    if (button.closest(dialogSelector) && /^(yes|ok|okay|confirm|proceed|agree|accept|continue)\b/i.test(text)) return 'confirm';
+    return '';
+  };
+  const rowSelector='[data-item-id],[data-urn],[data-id],li,tr,article,[role=row],[role=listitem]';
+  const dialogSelector='dialog[open],[role=dialog],[role=alertdialog]';
+  const buttons='button,[role=button],input[type=button],input[type=submit]';
+  const named=node=>node && visible(node) ? clean(safeText(node)) : '';
+  const contextFor=node=>{
+    const owner=node.closest('[data-profile],[data-account]') || document.querySelector('[data-profile],[data-account]');
+    const group=node.closest('[data-collection]') || document.querySelector('[data-collection]');
+    const profile=clean(owner?.dataset.profile || owner?.dataset.account || named(document.querySelector('main h1,h1')));
+    const collection=clean(group?.dataset.collection || node.closest('table,ul,ol,[role=list]')?.getAttribute('aria-label') ||
+      named(document.querySelector('main h2,h2,caption')));
+    const route=location.pathname.match(/^\/in\/[^/]+\//)?.[0] || location.pathname;
+    const name=collection.replace(/\s+\(\d+\)$/,'');
+    return {profile,collection:name,scope:JSON.stringify([location.origin,route,profile,name])};
+  };
+  function subjectFor(button) {
+    const op=operation(button);
+    if (!op || button.ownerDocument!==document) return null;
+    const dialog=button.closest(dialogSelector);
+    const row=dialog || (op==='send' ? button.closest('form,[data-item-id]') : button.closest(rowSelector));
+    const root=row||button;
+    const ctx=contextFor(root);
+    const link=row?.querySelector('a[href]:not([role=button])');
+    const id=clean(row?.dataset.itemId || row?.dataset.urn || row?.dataset.id || row?.id || link?.href);
+    const heading=row?.querySelector('[data-item-name],[role=heading],h1,h2,h3,h4,th,td,strong');
+    const name=named(heading) || clean(row?.getAttribute('aria-label')) || named(link) ||
+      (row && !dialog ? clean([...row.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join(' ')) : '');
+    const href=button.href || (button.hasAttribute('formaction') ? button.formAction : button.form?.action);
+    const receiver=href ? new URL(href,location.href).origin : location.origin;
+    let destination=clean(button.dataset.destination || row?.dataset.destination || row?.closest('[data-destination]')?.dataset.destination || receiver);
+    const attachments=[];
+    if (op==='send') {
+      const targets=[...(row||document).querySelectorAll('[data-recipient],input[type=email],input[name=to],input[name=cc],input[name=bcc]')];
+      destination=targets.map(el=>clean(el.value || named(el))).filter(Boolean).join(', ');
+      for (const el of (row||document).querySelectorAll('[data-attachment]')) {
+        if (named(el)) attachments.push(named(el));
+      }
+    }
+    return {...ctx,operation:op,id,name,destination,receiver,attachments,confirm:!!dialog,
+      proof:row?.dataset.exported==='true' && op==='export' || row?.dataset.sent==='true' && op==='send'};
+  }
   const review = (el, kind) => {
-    const identity = JSON.stringify([location.href, kind, el.localName, el.type, label(el), el.form?.action, el.formAction, el.href, el.target, el.form?.method, el.formMethod, el.formTarget]);
+    const subject=kind==='commitment'?subjectFor(el):null;
+    const identity = JSON.stringify([location.href, subject, kind, el.localName, el.type, label(el), el.form?.action, el.formAction, el.href, el.target, el.form?.method, el.formMethod, el.formTarget]);
     if (!a.approved) {
       // Show the receiving origin separately for cross-site links and forms.
       // Keep paths, queries and field contents out of the review.
       const href = el.href || (el.hasAttribute('formaction') ? el.formAction : el.form?.action);
       const destination = href ? new URL(href, location.href).origin : location.origin;
-      return { approval:kind, review:identity, origin:location.origin, destination };
+      return { approval:kind, action:label(el), subject, review:identity, origin:location.origin, destination };
     }
     if (a.approved !== identity) return { error: 'target_changed', message: 'The reviewed control changed. Observe again.' };
   };
@@ -1298,19 +1750,14 @@ function pageAction(a) {
     const el = S.ids.get(uid)?.deref();
     return el?.isConnected ? el : null;
   };
-  const stale = { error: 'stale_uid', message: 'That control is gone or the page changed. Take a new snapshot.' };
+  const stale = { beforeInput:true,error: 'stale_uid', message: 'That control is gone or the page changed. Take a new snapshot.' };
   const stopNow = (via) => chrome.runtime.sendMessage({ type: 'stop', via }).catch(() => {});
 
   function clearMark() {
     S.host?.shadowRoot?.querySelector('svg.pointer')?.style.setProperty('display','none');
-    S.orb?.remove();
-    S.orb = null;
     S.host?.shadowRoot?.querySelector('.agent-tag')?.style.setProperty('display','none');
+    S.target = null;
   }
-  const arm = () => {
-    clearTimeout(S.timer);
-    S.timer = setTimeout(() => { clearMark(); S.host.style.setProperty('display', 'none', 'important'); }, 15000);
-  };
   // Translate viewport coordinates inside same-origin frames to the top viewport.
   const frameOffset = (doc) => {
     let x = 0, y = 0;
@@ -1332,15 +1779,13 @@ function pageAction(a) {
     const pointer = root.querySelector('svg.pointer');
     if (!pointer) return null;
     const el = find(uid);
+    S.target=uid;
     const r = el?.getBoundingClientRect();
     const offset = el ? frameOffset(el.ownerDocument) : { x: 0, y: 0 };
     const left = (r?.left ?? 0) + offset.x, top = (r?.top ?? 0) + offset.y;
-    if (r && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) {
+    if (r && visible(el) && top+r.height>0 && top<innerHeight && left+r.width>0 && left<innerWidth) {
       const x = Math.max(0, Math.min(innerWidth - 25, left + r.width / 2));
       const y = Math.max(0, Math.min(innerHeight - 28, top + r.height / 2));
-      const bar = root.querySelector('.bar');
-      bar.style.top = y < 76 ? 'auto' : '12px';
-      bar.style.bottom = y < 76 ? '12px' : 'auto';
       const tag = root.querySelector('.agent-tag');
       if (tag) {
         tag.style.display = 'block';
@@ -1366,26 +1811,27 @@ function pageAction(a) {
     root.append(d);
     setTimeout(() => d.remove(), 520);
   };
-  if (a.kind === 'extend' || a.kind === 'dismiss') {
-    if (S.host && S.token === a.token) {
-      if (a.kind === 'extend') arm();
-      else {
-        clearTimeout(S.timer);
-        S.host.style.setProperty('display', 'none', 'important');
-        clearMark();
-        S.token = null;
-      }
+  if (a.kind === 'dismiss') {
+    if (S.token === a.token) {
+      clearMark();
+      S.host?.hidePopover?.();
+      S.token=null;
     }
-    return { ok: true };
+    return {ok:true};
   }
   if (a.kind === 'notice') {
     if (S.agent !== a.label) clearMark();
-    S.agent = a.label;
-    S.token = a.token;
+    S.agent=a.label;
+    S.token=a.token;
     if (!S.host) {
-      const host = document.createElement('keebzy-notice');
-      host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;inset:0!important;pointer-events:none!important;';
-      const root = host.attachShadow({ mode: 'open' });
+      // A zero-area manual popover joins the tab's top layer without closing
+      // an automatic popover, taking focus, or intercepting pointer events.
+      const host=document.createElement('keebzy-cursor');
+      host.popover='manual';
+      host.inert=true;
+      host.setAttribute('aria-hidden','true');
+      host.style.cssText='all:initial!important;position:fixed!important;inset:0 auto auto 0!important;width:0!important;height:0!important;margin:0!important;padding:0!important;border:none!important;overflow:visible!important;pointer-events:none!important;background:transparent!important;';
+      const root=host.attachShadow({mode:'open'});
       chrome.runtime.sendMessage({type:'noticeFont'}).then(async encoded => {
         if (!encoded) return;
         const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
@@ -1394,21 +1840,8 @@ function pageAction(a) {
       }).catch(() => {});
       const style = document.createElement('style');
       style.textContent = `
-        .edge { position:fixed; inset:0; box-shadow:inset 0 0 0 2px #e6c385,inset 0 0 14px #ebb75436; }
-        .bar { position:fixed; top:12px; left:50%; transform:translateX(-50%); max-width:calc(100vw - 24px);
-          display:flex; box-sizing:border-box; gap:9px; align-items:center; font:500 13px/1.35 "Keebzy Inter",Inter,"Segoe UI",system-ui,sans-serif;
-          color:#f5f7ff; background:linear-gradient(#202534,#0b0f19); border-radius:28px; padding:7px 8px 7px 11px;
-          border:1px solid #454b5c; box-shadow:0 7px 22px #0104094d,inset 0 1px #ffffff0c; white-space:nowrap; }
-        .orb { width:25px; height:25px; flex:none; filter:drop-shadow(0 0 5px #f4cc7855); }
-        .brand { display:flex; align-items:center; flex:none; }
-        .brand svg { display:block; width:auto; height:21px; overflow:visible; }
-        .who { border-left:1px solid #ffffff25; padding:1px 3px 1px 10px; text-overflow:ellipsis; overflow:hidden; unicode-bidi:isolate; }
-        .who::before { content:""; display:inline-block; vertical-align:1px; width:8px; height:8px; background:var(--ink);
-          border-radius:50%; margin-right:7px; box-shadow:0 0 8px color-mix(in srgb,var(--ink) 45%,transparent); }
-        button { flex:none; pointer-events:auto; font:600 12px/1.25 "Keebzy Inter",Inter,"Segoe UI",system-ui;
-          border:1px solid #bc5e64; border-radius:18px; padding:7px 12px; color:#ffb6b1; background:#49242d; cursor:pointer; }
-        button:hover { background:#602c35; }
-        kbd { margin-left:6px; font:11px "Keebzy Inter",system-ui; color:#ffceca }
+        :host::backdrop { background:transparent!important; pointer-events:none!important; }
+        * { pointer-events:none!important; }
         svg.pointer { position:fixed; left:0; top:0; overflow:visible; display:none;
           filter:drop-shadow(0 1px 2px #0006) drop-shadow(0 0 6px color-mix(in srgb,var(--ink) 75%,transparent)); }
         .agent-tag { position:fixed; display:none; max-width:min(160px,43vw); pointer-events:none;
@@ -1418,20 +1851,12 @@ function pageAction(a) {
         .ripple { position:fixed; box-sizing:border-box; width:28px; height:28px; margin:-14px 0 0 -14px; border-radius:50%;
           border:2px solid var(--ink); box-shadow:0 0 9px var(--ink); pointer-events:none; }
         @media(prefers-reduced-motion:no-preference) {
-          .bar { animation:slide .17s ease-out both; }
-          .edge { animation:edge .17s ease-out both; }
           .ripple { animation:ripple .48s cubic-bezier(.2,.7,.3,1) forwards; }
           svg.pointer { transition:transform .1s ease-out; }
           .agent-tag { transition:left .1s ease-out,top .1s ease-out; }
         }
-        @keyframes slide { from { transform:translate(-50%,-5px); opacity:0 } }
-        @keyframes edge { from { opacity:0 } }
         @keyframes ripple { from { transform:scale(.35); opacity:.95 } to { transform:scale(2.1); opacity:0 } }
-        @media(max-width:440px) { .brand,kbd { display:none } .bar {gap:5px} }
-        @media(max-width:250px) { .orb { display:none } .who {padding:0;border:0} }
         @media print { :host{display:none!important} }`;
-      const edge = document.createElement('div');
-      edge.className = 'edge';
       const pointer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       pointer.setAttribute('class', 'pointer');
       pointer.setAttribute('viewBox', '0 0 20 22');
@@ -1439,70 +1864,47 @@ function pageAction(a) {
       pointer.setAttribute('height', '28');
       pointer.setAttribute('aria-hidden', 'true');
       pointer.innerHTML = '<path fill="var(--ink)" stroke="white" stroke-linejoin="round" stroke-width="1.45" d="M1 1 L18.8 10.9 L10.2 12.6 L5.2 20.8 Z"/>';
-      addEventListener('scroll', () => { pointer.style.display = 'none'; }, true);
-      addEventListener('resize', () => { pointer.style.display = 'none'; });
-      const tag = document.createElement('span');
-      tag.className = 'agent-tag';
-      for (const event of ['scroll','resize']) addEventListener(event, () => { tag.style.display = 'none'; }, true);
-      root.append(edge, pointer, tag);
-      const bar = document.createElement('div');
-      bar.className = 'bar';
-      bar.setAttribute('role', 'status');
-      const brand = document.createElement('span');
-      brand.className = 'brand';
-      brand.setAttribute('role', 'img');
-      brand.setAttribute('aria-label', 'Keebzy');
-      brand.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 2 700 252" width="700" height="252" aria-hidden="true" focusable="false">' +
-        '<defs><linearGradient id="keebzy-gilt" gradientUnits="userSpaceOnUse" x1="10" y1="40" x2="624" y2="205"><stop stop-color="#fbeacb"/><stop offset=".24" stop-color="#f0d19f"/><stop offset=".48" stop-color="#e6c086"/><stop offset=".72" stop-color="#f9e2b5"/><stop offset="1" stop-color="#dcb275"/></linearGradient>' +
-        '<filter id="keebzy-glow" x="-15%" y="-25%" width="130%" height="150%"><feGaussianBlur stdDeviation="10"/></filter>' +
-        '<g id="keebzy-lettering" transform="translate(38 0) skewX(-11)" fill="url(#keebzy-gilt)">' +
-        '<path d="M0 184V35Q0 31 4 30L22 23Q24 22 24 25L23 137L84 79Q86 77 89 77H101Q104 77 102 80L54 124C74 129 76 176 97 176Q102 176 106 174L108 179Q101 187 89 187C60 187 57 136 42 135L23 153V181Q23 184 20 184L2 186Q0 186 0 184Z"/>' +
-        '<path fill-rule="evenodd" d="M135 141C135 164 144 176 163 176C181 176 198 165 217 143L220 151C204 172 182 188 157 188C127 188 111 170 111 142C111 105 138 74 174 74C195 74 207 84 207 100C207 124 178 136 135 141Z M135 133C165 129 186 118 186 98C186 88 181 82 172 82C154 82 139 104 135 133Z"/>' +
-        '<path fill-rule="evenodd" d="M239 141C239 164 248 176 267 176C283 176 296 168 307 156L312 161C300 177 281 188 261 188C231 188 215 170 215 142C215 105 242 74 278 74C299 74 311 84 311 100C311 124 282 136 239 141Z M239 133C269 129 290 118 290 98C290 88 285 82 276 82C258 82 243 104 239 133Z"/>' +
-        '<path fill-rule="evenodd" d="M325 137V35Q325 31 329 30L347 23Q349 22 349 25L348 98C358 82 372 74 389 74C414 74 429 93 429 121C429 162 401 188 367 188C340 188 325 171 325 137Z M348 145C348 166 355 180 371 180C392 180 405 151 405 119C405 98 398 86 383 86C364 86 348 109 348 137Z"/>' +
-        '<path d="M449 79Q450 77 453 77H529Q535 77 531 82L460 173C486 170 507 184 524 160L529 163Q519 187 501 187C482 187 463 181 435 186Q429 187 432 181L503 89C479 91 461 81 446 100L441 98Z"/>' +
-        '<path d="M544 86Q544 82 548 81L566 75Q568 74 568 77L567 149C567 165 572 175 585 175C605 175 620 152 620 128V86Q620 82 624 81L642 75Q644 74 644 77L643 175C643 216 622 237 583 237C565 237 549 231 541 223L551 209Q564 228 585 228C607 228 620 211 620 182V161C609 179 594 188 576 188C554 188 544 175 544 151Z"/>' +
-        '</g></defs><use href="#keebzy-lettering" opacity=".22" filter="url(#keebzy-glow)"/>' +
-        '<use href="#keebzy-lettering" style="filter:drop-shadow(0 0 12px rgba(242,199,127,.18))"/></svg>';
-      const who = document.createElement('span');
-      who.className = 'who';
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = 'Stop all';
-      const kbd = document.createElement('kbd');
-      kbd.textContent = 'Esc';
-      button.append(kbd);
-      // Only a real click or key from the owner counts. Page scripts can't fake isTrusted.
-      button.addEventListener('click', (e) => { if (e.isTrusted) stopNow('page'); });
-      addEventListener('keydown', (e) => {
-        if (e.isTrusted && e.key === 'Escape' && S.host?.isConnected && S.host.style.display !== 'none' && !S.stopped) stopNow('esc');
-      }, true);
-      const orb = document.createElement('img');
-      orb.alt = '';
-      orb.className = 'orb';
-      if (a.orb) orb.src = a.orb;
-      orb.onerror = () => orb.remove();
-      bar.append(orb, brand, who, button);
-      root.append(style, bar);
-      S.host = host;
+      const tag=document.createElement('span');
+      tag.className='agent-tag';
+      root.append(style,pointer,tag);
+      S.host=host;
+      const redraw=()=>{
+        if (!S.token || !S.target) return;
+        if (document.visibilityState === 'hidden') {
+          pointer.style.display=tag.style.display='none';
+          return;
+        }
+        pointAt(S.target);
+      };
+      // A later dialog, nested popover or fullscreen change wins top-layer
+      // order. Re-promote only our own manual popover, never touch the site's.
+      const lift=()=>{
+        if (!host.isConnected || !S.token) return;
+        if (host.matches(':popover-open')) host.hidePopover();
+        if (host.isConnected && S.token) host.showPopover();
+        redraw();
+      };
+      S.lift=lift;
+      addEventListener('beforetoggle',event=>{
+        if (event.target!==host && event.newState==='open') queueMicrotask(lift);
+      },true);
+      const dialogs=new MutationObserver(records=>{
+        if (records.some(({target})=>target.localName==='dialog' && target.open)) lift();
+      });
+      dialogs.observe(document,{subtree:true,attributes:true,attributeFilter:['open']});
+      for (const event of ['scroll','resize','visibilitychange']) addEventListener(event,redraw,true);
+      document.addEventListener('fullscreenchange',lift);
+      addEventListener('keydown',event=>{
+        if (event.isTrusted && event.key==='Escape' && S.token && !S.stopped) stopNow('esc');
+      },true);
     }
     if (!S.host.isConnected) document.documentElement.append(S.host);
-    S.stopped = a.state === 'stopped';
-    const root = S.host.shadowRoot;
-    if (a.orb && !S.stopped && !S.orb?.isConnected && document.head) {
-      S.orb = document.createElement('link');
-      S.orb.rel = 'icon';
-      S.orb.href = a.orb;
-      document.head.append(S.orb);
-    }
+    S.stopped=a.state==='stopped';
     if (S.stopped) clearMark();
-    S.host.style.setProperty('--ink', a.color || '#ffd25c', 'important');
-    root.querySelector('.agent-tag').textContent = a.label;
-    root.querySelector('.who').textContent = S.stopped ? 'Stopped' : a.label + ' is ' + (a.activity || 'reading');
-    root.querySelector('button').style.display = S.stopped ? 'none' : '';
-    S.host.style.setProperty('display', 'block', 'important');
-    arm();
-    return { ok: true };
+    S.host.style.setProperty('--ink',a.color||'#ffd25c','important');
+    S.host.shadowRoot.querySelector('.agent-tag').textContent=a.label;
+    if (!S.host.matches(':popover-open')) S.lift();
+    return {ok:true};
   }
 
   if (a.kind === 'wake') {
@@ -1525,7 +1927,7 @@ function pageAction(a) {
       try { nodes = scope.querySelectorAll('*'); } catch {}
       if (nodes.length > 4000) {incomplete=true;continue;}
       for (const node of nodes) {
-        if (node.shadowRoot && node.localName !== 'keebzy-notice') scopes.push(node.shadowRoot);
+        if (node.shadowRoot && node.localName !== 'keebzy-cursor') scopes.push(node.shadowRoot);
         if (node.localName === 'iframe') {
           try { if (node.contentDocument) scopes.push(node.contentDocument); } catch {}
         }
@@ -1533,7 +1935,7 @@ function pageAction(a) {
     }
     const offset = Math.max(0, Number(a.offset) || 0);
     const limit = Math.max(1, Math.min(300, Number(a.limit) || 300));
-    const controls = [];
+    const controls = [], inventory=[];
     let index = 0, more = false;
     outer: for (const scope of scopes) {
       let matches = [];
@@ -1556,6 +1958,14 @@ function pageAction(a) {
           else if (el.matches('input,textarea')) control.value = hidden(el) ? (el.value ? '(hidden)' : '') : clean(el.value);
           if (payment(el)) control.sensitive = 'payment';
           else if (secret(el)) control.sensitive = 'private';
+          if (!a.verified && el.matches(buttons)) {
+            const subject=subjectFor(el);
+            if (subject) {
+              inventory.push({uid,...subject});
+              if (subject.name) control.item=subject.name;
+              if (subject.operation==='send' && subject.destination) control.destination=subject.destination;
+            }
+          }
           controls.push(control);
         }
         index++;
@@ -1575,7 +1985,32 @@ function pageAction(a) {
     const text = combined.replace(/\s+/g, ' ').trim();
     const slice = text.slice(textOffset, textOffset + textLimit);
     const textTruncated = text.length > textOffset + textLimit;
-    return { ...(a.verified?{doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated}:{}),text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
+    const context=contextFor(document.body || document.documentElement);
+    const proofs=[],notices=[];
+    if (!a.verified) for (const el of document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')) {
+      if (contextFor(el).scope!==context.scope || !visible(el)) continue;
+      const text=named(el).replace(/[.!]$/,'').trim().toLowerCase();
+      if (text && text.length<300) notices.push(text);
+      if (notices.length>=40) break;
+    }
+    const count=document.querySelector('[data-collection-count]');
+    let total=count && visible(count) && /^\d+$/.test(count.dataset.collectionCount) &&
+      contextFor(count).scope===context.scope ? Number(count.dataset.collectionCount) : null;
+    if (total===null) {
+      const title=named(document.querySelector('main h2,h2,caption'));
+      const match=title.match(/\s*\((\d+)\)$/);
+      if (match) total=Number(match[1]);
+    }
+    if (!a.verified) for (const node of document.querySelectorAll('[data-deleted-id],[data-archive] [data-item-id]')) {
+      if (!visible(node)) continue;
+      const archived=node.closest('[data-archive]');
+      const id=clean(node.dataset.deletedId || node.dataset.itemId);
+      const name=named(node.querySelector('[data-item-name]'));
+      if (id && name) proofs.push({scope:contextFor(node).scope,id,name,
+        operation:archived?'archive':'delete',destination:clean(archived?.dataset.archive)});
+    }
+    const partial=!!offset || more || incomplete || !!document.querySelector('[aria-busy=true],a[rel=next],[aria-label="Next page"]:not([disabled]),[aria-rowcount],[data-virtualized=true],[role=searchbox]:not(:placeholder-shown),input[type=search]:not(:placeholder-shown)');
+    return { ...(a.verified?{}:{inventory,context,partial,proofs,total,notices,route:location.href}), ...(a.verified?{doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated}:{}),text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
   }
 
   if (a.kind === 'point') {
@@ -1598,7 +2033,7 @@ function pageAction(a) {
       let timer = 0, finished = false;
       const done = () => { if (finished) return; finished = true; clearTimeout(timer); observer.disconnect(); resolve({ ok: true, ms: Date.now() - started }); };
       const observer = new MutationObserver((records) => {
-        if (records.every(r => r.target === S.host || r.target?.localName === 'keebzy-notice')) return;
+        if (records.every(r => r.target === S.host || r.target?.localName === 'keebzy-cursor')) return;
         clearTimeout(timer);
         timer = setTimeout(done, a.quiet || 200);
       });
@@ -1632,8 +2067,8 @@ function pageAction(a) {
     if(!el||!visible(el)||location.href!==a.expectedUrl||label(el)!==a.expectedName||
        hidden(el)||el.ownerDocument!==document||el.disabled||el.getAttribute('aria-disabled')==='true')
       return stale;
-    if(a.kind==='click'&&(el.localName!=='button'||(el.form&&el.type!=='button')||
-       /\b(pay|purchase|confirm|transfer|delete|submit|send|buy|publish|authorize|approve|install|order|remove)\b/i.test(a.expectedName)))
+    if(a.kind==='click'&&(operation(el)==='confirm'||el.localName!=='button'||(el.form&&el.type!=='button')||
+       /\b(pay|purchase|confirm|transfer|delete|archive|export|submit|send|buy|publish|authorize|approve|install|order|remove)\b/i.test(a.expectedName)))
       return {error:'single_action_required',beforeInput:true};
     if(a.kind==='fill'&&!el.matches('textarea,input[type=text],input:not([type])'))return {error:'single_action_required',beforeInput:true};
     const box=el.getBoundingClientRect();
@@ -1642,13 +2077,13 @@ function pageAction(a) {
   if (a.kind === 'click') {
     const el = find(a.uid);
     if (!el) return stale;
-    if (!visible(el)) return { error: 'not_visible', message: 'That control is not visible. Take a new snapshot.' };
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { error: 'disabled', message: 'That control is disabled.' };
+    if (!visible(el)) return { beforeInput:true,error: 'not_visible', message: 'That control is not visible. Take a new snapshot.' };
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { beforeInput:true,error: 'disabled', message: 'That control is disabled.' };
     const button = el.closest('button,input,[role=button]') || el;
     const anchor=el.closest('a[href],area[href]');
     if(anchor && anchor!==button)return {error:'ambiguous_activation',message:'Use the enclosing link from a fresh snapshot.',beforeInput:true};
     const form = button.form || button.closest('form');
-    const commitment = node => /\b(?:pay|checkout|place (?:order|bid)|buy|purchase|transfer|subscribe|publish|delete|send|submit|approve|authorize|(?:confirm|complete) (?:payment|purchase|order))\b/i.test(
+    const commitment = node => operation(node)==='confirm' || /\b(?:pay|checkout|place (?:order|bid)|buy|purchase|transfer|subscribe|publish|delete|remove|archive|export|send|submit|approve|authorize|(?:confirm|complete) (?:payment|purchase|order))\b/i.test(
       label(node).normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu,' ').trim());
     const checkout = commitment(button);
     const identity = node => JSON.stringify([location.href,label(node),node.localName,node.type,node.form?.action,node.formAction,node.href]);
@@ -1656,14 +2091,14 @@ function pageAction(a) {
     const submit = ['submit', 'image'].includes(button.type) && form &&
       ([...form.elements].some(payment) || [...form.querySelectorAll('[contenteditable],[role=textbox]')].some(payment));
     const reviewKind=submit||/\b(pay|payment|checkout|purchase|buy|order)\b/i.test(label(button))?'payment_submit':'commitment';
+    if (a.inspect && !submit && !checkout) return {error:'unresolved_target',beforeInput:true};
     if (submit || checkout) {
       const pending = review(button,reviewKind);
-      if (pending) return pending;
+      if (pending) return pending.error ? {...pending,beforeInput:true} : pending;
     } else if (a.approved) return stale;
     el.scrollIntoView({ block: 'center', inline: 'center' });
     if (!a.expectedName) el.focus?.({ preventScroll: true });
     const pt = pointAt(a.uid);
-    ripple(pt);
     if(a.expectedName&&!verifiedTarget())return refused;
     if(find(a.uid)!==el||!visible(el)||el.disabled||el.getAttribute('aria-disabled')==='true'||
        (el.closest('button,input,[role=button]')||el)!==button||identity(button)!==observed||
@@ -1679,6 +2114,10 @@ function pageAction(a) {
           (hit.closest('button,input,a,[role=button]') && hit.closest('button,input,a,[role=button]')!==button) ||
           hidden(el) || hidden(hit)) return refused;
       return {intent:{uid:a.uid,observed,params:{x,y,button:'left',clickCount:1}}};
+    }
+    if (pt && el.ownerDocument===document) {
+      const hit=document.elementFromPoint(pt.x,pt.y);
+      if (hit && (hit===el || el.contains(hit))) ripple(pt);
     }
     el.click();
     return { ok: true };
@@ -1804,6 +2243,8 @@ function pageAction(a) {
         return {error:'use_click',message:'Use the exact button uid so its approval checks run.'};
       return {intent:{uid:a.focus,params:{key:spec.key,code:spec.code,windowsVirtualKeyCode:spec.keyCode}}};
     }
+    if (['Enter',' ','Delete'].includes(spec.key) && (target.closest?.('button,[role=button],form,dialog,[role=dialog],[role=alertdialog]') || spec.key==='Delete' && !field(target)))
+      return {error:'use_click',message:'Use an observed control so its approval and target checks run.'};
     const down = new KeyboardEvent('keydown', init);
     const allowed = target.dispatchEvent(down);
     if (allowed && spec.key.length === 1) target.dispatchEvent(new KeyboardEvent('keypress', init));

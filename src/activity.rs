@@ -56,13 +56,20 @@ impl Board {
         let _ = fs::create_dir_all(&dir);
         let name = fs::canonicalize(&root.0).unwrap_or_else(|_| root.0.clone());
         let id = state::sha256_hex(name.to_string_lossy().to_lowercase().as_bytes());
-        Self {
+        let board = Self {
             root: root.clone(),
             file: dir.join(format!("{}.json", std::process::id())),
             overlay: overlay
                 .then(|| (root.clone(), format!("Local\\Keebzy.Overlay.{}", &id[..16]))),
             inner: Mutex::new((BTreeMap::new(), None)),
+        };
+        if let Some((root, mutex)) = &board.overlay {
+            // The MCP process holds a shared installation lock. No exclusive upgrade can be in progress.
+            let _ = fs::remove_file(root.state("overlay.shutdown"));
+            board.publish(&BTreeMap::new());
+            show_overlay(root, mutex);
         }
+        board
     }
 
     /// Colors already in use by other conversations here or in another
@@ -170,12 +177,12 @@ impl Board {
 
     fn publish(&self, agents: &BTreeMap<String, Entry>) {
         let agents: Vec<Value> = agents
-            .values()
-            .map(|e| {
+            .iter()
+            .map(|(key,e)| {
                 let color = crate::colors::effective_color(&self.root, &e.label)
                     .filter(|c| crate::colors::usable(c))
                     .unwrap_or_else(|| e.color.clone());
-                json!({"label": e.label, "agentKey": crate::colors::key(&e.label), "color": color,
+                json!({"modeKey":key,"modeIntegration":crate::policy::integration(),"label": e.label, "agentKey": crate::colors::key(&e.label), "color": color,
                     "route": if e.desktop {"desktop"} else {"browser"}, "action": e.action,
                     "target": e.target, "busy": e.busy, "changed_ms": e.changed_ms})
             })
@@ -194,7 +201,11 @@ impl Drop for Board {
 
 #[cfg(windows)]
 fn show_overlay(root: &Root, mutex: &str) {
-    use std::os::windows::process::CommandExt;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
     use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::OpenMutexW};
     let name: Vec<u16> = mutex.encode_utf16().chain(Some(0)).collect();
     // SAFETY: NUL-terminated name, SYNCHRONIZE only; the handle is closed at once.
@@ -208,15 +219,36 @@ fn show_overlay(root: &Root, mutex: &str) {
     if running || !crate::desktop::verified(root) {
         return;
     }
-    // Detached and outside the install folder, so it never holds the root open.
-    let _ = std::process::Command::new(root.file(crate::desktop::HELPER))
-        .args(["--overlay", mutex])
-        .current_dir(std::env::temp_dir())
-        .creation_flags(0x0000_0008 | 0x0000_0200)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // The resident overlay must never inherit the stdio client's pipe handles.
+    let encode = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let app = encode(root.file(crate::desktop::HELPER).as_os_str());
+    let cwd = encode(std::env::temp_dir().as_os_str());
+    let mut command = encode(std::ffi::OsStr::new(&format!(
+        "KeebzyDesktop.exe --overlay {mutex}"
+    )));
+    // SAFETY: owned NUL-terminated buffers live throughout CreateProcessW, which
+    // has a mutable command line, no inherited handles and zeroed output structs.
+    unsafe {
+        let mut info: PROCESS_INFORMATION = std::mem::zeroed();
+        let mut startup: STARTUPINFOW = std::mem::zeroed();
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        if CreateProcessW(
+            app.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null(),
+            cwd.as_ptr(),
+            &startup,
+            &mut info,
+        ) != 0
+        {
+            CloseHandle(info.hProcess);
+            CloseHandle(info.hThread);
+        }
+    }
 }
 
 #[cfg(not(windows))]

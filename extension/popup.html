@@ -16,10 +16,18 @@
     <p id="link">Checking…</p>
     <p id="control"></p>
   </section>
+  <div class="safety">
+    <button id="stop" class="danger" hidden>Stop all</button>
+    <button id="resume" class="primary" hidden>Resume</button>
+  </div>
+  <div id="reviews" hidden></div>
+  <div id="currentSite" hidden><div><strong id="site"></strong><p class="muted" id="siteGrant"></p></div>
+    <button id="toggleSite" role="switch" aria-checked="false" aria-label="Allow this site"></button>
+  </div>
+  <div class="section-title">Browser agents <small id="count"></small></div>
   <div id="last" class="muted" aria-label="Recent agents"></div>
   <p id="colorError" class="muted" role="alert" hidden></p>
-  <button id="stop" class="danger" hidden>Stop all</button>
-  <button id="resume" class="primary" hidden>Resume</button>
+  <label id="default" hidden>Default mode <select id="mode" aria-label="Default mode"></select></label>
   <button id="pair" hidden>Use this profile instead</button>
   <details id="access">
     <summary>Site access</summary>
@@ -36,6 +44,7 @@
     <p class="muted">Then run <code>keebzy remove</code> to remove the app.</p>
   </details>
 </main>
+<script src="approve.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>

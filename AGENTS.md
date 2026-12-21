@@ -10,7 +10,7 @@ Read [README.md](README.md), [the manual](docs/reference.md) and [the architectu
 4. Run the built executable with `install <mode>` only for the agreed scope. For browser routes, walk the owner through `chrome://extensions`, Developer mode, **Load unpacked** with the printed `extension` folder, and pinning (or help them directly if you have computer-use access to the browser). Chrome does not permit silent unpacked installation; wait until the popup says **Connected to this profile**. Let the owner grant the chosen sites under **Site access**. A single-site grant does not permit tab screenshots. Use normal extension actions by default. Only for a known technical gap on one freshly observed tab, use trusted=true on click or a focused navigation key, or allowDebugger=true on take_screenshot. Never bypass access rules or retry uncertain input. Use list_pages with observeTitle for one known unique tab, wait_for for delayed controls and presence_finish for your own task tabs. Desktop routes show the native owner bar. Plain-text clipboard replacement skips review. Reads, files and images are outside this tool. Pasting requires separate approval. Use fresh observations, prefer after results, use fill_form or desktop_fill for static forms and run_verified only for ordinary dynamic tasks. Never repeat uncertain actions.
 5. Add the printed MCP entry to the owner's client only with their permission, using the client's own supported method — prefer `keebzy clients` and `keebzy connect <client>` (add `--allow` for `claude-code` only if the owner wants its tools pre-allowed), which backs up and verifies the file. Tell the owner their client may need a reconnect or restart before Keebzy tools appear. If the agent installing Keebzy is itself the client, do not claim it works inside the current session until it can call the tools.
 6. Run `keebzy verify` (or `keebzy doctor` if anything fails) and show the result. A successful install check can still say **Browser connected: no** until the paired Chrome profile is open; walk the owner through that instead of reporting success.
-7. Explain Stop, Esc, Enable new work, approvals/lease, removal and upgrade in plain words.
+7. Explain Stop, Esc, Resume, Copilot task decisions, Autopilot, Passenger, removal and upgrade in plain words.
 
 ## Developing an adapter
 
@@ -19,7 +19,7 @@ Read [README.md](README.md), [the manual](docs/reference.md) and [the architectu
 - A browser adapter binds to one paired profile, pins the extension origin and publishes the rendezvous file only for that profile.
 - A desktop adapter must bind input to an observed window, report denied access by name and ship a native owner surface with a working Stop before any real input.
 - An unsupported target names the missing capability in `plan`.
-- Every route keeps the core rules: visible attribution, a Stop that survives reconnects, explicit resume followed by fresh observation, owner approval for sensitive actions, and no repeated write after an uncertain result.
+- Every route keeps the core rules: visible attribution, a Stop that survives reconnects, explicit resume followed by fresh observation, owner-selected mode enforcement for sensitive actions, and no repeated write after an uncertain result.
 
 ## Checks before handing off
 

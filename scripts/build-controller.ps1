@@ -13,6 +13,10 @@ $shared=@('PresenceOverlay','ControlState','ControlDesk','DeskStyle','DesktopFra
     ForEach-Object {Join-Path $native "$_.cs"}
 $shared+=(Join-Path $base "src/Protection.cs")
 $shared+=(Join-Path $base "src/Fonts.cs")
+foreach($unit in 'ModePolicy','Drift','Reviews'){
+    $file=Join-Path $base "src/$unit.cs"
+    $shared+=$file
+}
 $res=@("/resource:$native/defaults.json,sources.json","/resource:$base/extension/solid.png,orb.png",
     "/resource:$base/extension/idle.png,orb-idle.png","/resource:$base/extension/paused.png,orb-paused.png",
     "/resource:$base/assets/fonts/Inter-Regular.ttf,Inter-Regular.ttf","/resource:$base/assets/fonts/Inter-SemiBold.ttf,Inter-SemiBold.ttf",

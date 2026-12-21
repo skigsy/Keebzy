@@ -40,6 +40,19 @@ function note(text) {
   el.hidden = !text;
 }
 
+function selectMode(select,scope,agent,value) {
+  select.replaceChildren();
+  const choices=['Copilot','Autopilot','Passenger'];
+  if (scope!=='default') choices.unshift('Use default');
+  for (const choice of choices) select.add(new Option(choice,choice==='Use default'?'inherit':choice.toLowerCase()));
+  select.value=value;
+  select.onchange=async event=>{
+    if (!event.isTrusted) return;
+    const res=await chrome.runtime.sendMessage({type:'ownerMode',scope,peer:agent?.peer,modeKey:agent?.modeKey,mode:select.value});
+    if (!res?.ok) note('Mode unchanged. Reconnect to the controller.');
+    setTimeout(refresh,200);
+  };
+}
 function render() {
   const s = lastStatus;
   if (!s) return;
@@ -63,7 +76,11 @@ function render() {
   $('control').textContent = restrictions.join(' ');
   $('link').parentElement.dataset.state = !ready ? 'waiting' : stopped ? 'stopped' :
     mixed || s.peerBlock ? 'limited' : 'running';
+  renderReviews(ready && !stopped ? s.reviews : []);
+  $('default').hidden=!ready || !s.defaultMode;
+  if (s.defaultMode && document.activeElement!==$('mode')) selectMode($('mode'),'default',null,s.defaultMode);
   const recent = ready && s.control === 'running' ? s.active : [];
+  $('count').textContent=recent.length;
   const icon = !ready ? 'review' : s.control === 'stopped' ? 'paused' : recent.length ? 'solid' : 'idle';
   if ($('orb').getAttribute('src') !== icon + '.png') $('orb').src = icon + '.png';
   if (openPicker && !recent.some((a) => a.client === openPicker)) openPicker = null;
@@ -81,7 +98,7 @@ function render() {
       row.dataset.client = a.client;
       row.dataset.pending = String(a.pending);
       row.dataset.open = String(openPicker === a.client);
-      if (DOTS[a.color]) row.style.setProperty('--dot', DOTS[a.color]);
+      if (DOTS[a.color]) row.style.setProperty('--dot', a.colorHex || DOTS[a.color]);
 
       const line = document.createElement('div');
       line.className = 'agent-row';
@@ -113,7 +130,7 @@ function render() {
       const label = document.createElement('b');
       label.textContent = a.client;
       const meta = document.createElement('em');
-      meta.textContent = a.pending ? 'In progress' : ago(a.at);
+      meta.textContent = a.mode ? a.mode+' · '+a.modeSource : a.pending ? 'In progress' : ago(a.at);
       const detail = document.createElement('small');
       detail.textContent = (LABELS[a.method] || 'Chrome') + (a.target ? ' · ' + a.target : '');
       detail.title = detail.textContent;
@@ -153,6 +170,16 @@ function render() {
         auto.addEventListener('click', () => chooseColor(a.client, null));
         palette.append(auto);
         row.append(palette);
+        if (a.mode && a.peer) {
+          for (const scope of ['session','integration']) {
+            if (scope==='integration' && !a.modeIntegration) continue;
+            const field=node('label',scope==='session'?'This session':a.modeIntegration,'mode-row');
+            const select=node('select');
+            selectMode(select,scope,a,a.modeSource===scope?a.mode:'inherit');
+            field.append(select);
+            row.append(field);
+          }
+        }
       }
       return row;
     }));
@@ -177,7 +204,7 @@ async function refresh() {
   // Keep swatches and focused controls stable while the owner is choosing.
   if (previous && JSON.stringify(previous) === JSON.stringify(s)) {
     const ages = $('last').querySelectorAll('.agent em');
-    ages.forEach((el, i) => { if (s.active[i] && !s.active[i].pending) el.textContent = ago(s.active[i].at); });
+    ages.forEach((el, i) => { if (s.active[i] && !s.active[i].mode && !s.active[i].pending) el.textContent = ago(s.active[i].at); });
     return;
   }
   render();
@@ -220,6 +247,7 @@ refresh();
 setInterval(refresh, 1000);
 
 async function grants(){
+  await currentSite();
   const origins=(await chrome.permissions.getAll()).origins||[];
   $('grants').textContent=origins.includes('<all_urls>')?'All sites. The site blocklist still applies.':
     origins.length?origins.join(', '):'No sites allowed. Add a site before asking an agent to use it.';
@@ -247,3 +275,26 @@ for(const name of ['allowSite','allowAll','clearAccess']){
   });
 }
 grants();
+
+async function currentSite() {
+  if (!chrome.tabs?.query) return;
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if (!/^https?:/.test(tab?.url || '')) return;
+  const url=new URL(tab.url);
+  const origin=url.protocol+'//'+url.hostname+'/*';
+  $('currentSite').hidden=false;
+  $('site').textContent=url.hostname;
+  const origins=(await chrome.permissions.getAll()).origins||[];
+  const on=await chrome.permissions.contains({origins:[origin]});
+  const global=on && (!origins.includes(origin) || origins.includes('<all_urls>'));
+  $('siteGrant').textContent=global?'Allowed by a broader grant':on?'Site access enabled':'Site access disabled';
+  const toggle=$('toggleSite');
+  toggle.setAttribute('aria-checked',String(on));
+  toggle.disabled=global;
+  toggle.onclick=async event=>{
+    if (!event.isTrusted || global) return;
+    if (on) await chrome.permissions.remove({origins:[origin]});
+    else await chrome.permissions.request({origins:[origin]});
+    await grants();
+  };
+}

@@ -2,9 +2,10 @@
 // node tests/e2e/desktop-windows.mjs <keebzy.exe> <empty work folder>
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, watch, appendFileSync, rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
@@ -21,8 +22,91 @@ function cli(...args) {
   return JSON.parse(r.stdout);
 }
 const target = join(work, 'WindowFixture.exe');
+// Exercise mode withdrawal synchronously between two UIA field mutations.
+// This fault is confined to the disposable child and its isolated installation.
+const source = join(work, 'ModeFixture.cs');
+const stateDir = join(root, 'state'), modeFile = join(stateDir, 'modes.json');
+const reviewsDir = join(stateDir, 'reviews');
+const policy = (mode, sessions = {}) => JSON.stringify({default:mode, integrations:{}, sessions, revision:randomUUID()});
+function setMode(mode, sessions) {
+  writeFileSync(modeFile + '.new', policy(mode, sessions));
+  renameSync(modeFile + '.new', modeFile);
+}
+function pendingCards() {
+  if (!existsSync(reviewsDir)) return [];
+  return readdirSync(reviewsDir).filter(f => f.endsWith('.json')).flatMap(f => {
+    try { return [JSON.parse(readFileSync(join(reviewsDir, f), 'utf8'))]; } catch { return []; }
+  });
+}
+async function waitForCard(predicate) {
+  for (let i=0;i<80;i++) {
+    const card = pendingCards().find(predicate);
+    if(card)return card;
+    await sleep(50);
+  }
+  throw new Error('Expected one Windows review');
+}
+const decision = (id, value) => writeFileSync(join(reviewsDir, id + '.decision'), value, {flag:'wx'});
+writeFileSync(join(work, 'passenger.json'), policy('passenger'));
+const fixtureSource = readFileSync(fileURLToPath(new URL('WindowFixture.cs', import.meta.url)), 'utf8')
+  .replace('Interval=60000','Interval=180000')
+  .replace('    static int SampleEdges', `    delegate bool Visit(IntPtr h, IntPtr state);
+    [DllImport("user32.dll")]static extern bool EnumWindows(Visit visit,IntPtr state);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetWindowText(IntPtr h,System.Text.StringBuilder text,int length);
+    static int SampleEdges`)
+  .replace('if(args.Length==2)', `if(args.Length==3&&args[1]=="overlay"){
+            IntPtr first=IntPtr.Zero;
+            int frames=0;
+            var start=Stopwatch.StartNew();
+            // Cache only the image identity. Still enumerate every visible window
+            // and verify its PID on every frame, including other installations.
+            var images=new System.Collections.Generic.Dictionary<Tuple<IntPtr,int>,bool>();
+            do {
+                // Snapshot handles once. Repeated FindWindowEx walks can visit
+                // the same HWND twice when separate installations change z-order.
+                var visible=new System.Collections.Generic.HashSet<IntPtr>();
+                EnumWindows((h,_)=>{
+                    if(!IsWindowVisible(h))return true;
+                    var title=new System.Text.StringBuilder(32);
+                    if(GetWindowText(h,title,32)!=13||title.ToString()!="Keebzy agents")return true;
+                    int pid;GetWindowThreadProcessId(h,out pid);
+                    try{
+                        var key=Tuple.Create(h,pid);bool ours;
+                        if(!images.TryGetValue(key,out ours)){
+                            using(var p=Process.GetProcessById(pid))
+                                images[key]=ours=String.Equals(p.MainModule.FileName,args[0],StringComparison.OrdinalIgnoreCase);
+                        }
+                        if(ours)visible.Add(h);
+                    }catch(ArgumentException){}
+                    return true;
+                },IntPtr.Zero);
+                if(visible.Count!=1){
+                    File.WriteAllText("continuity-failure.txt",frames+" "+String.Join(",",visible));
+                    Environment.ExitCode=visible.Count>1?2:3;return;
+                }
+                IntPtr match=System.Linq.Enumerable.Single(visible);
+                if(first==IntPtr.Zero)first=match;
+                if(match!=first){Environment.ExitCode=4;return;}
+                frames++;
+                System.Threading.Thread.Sleep(50);
+            }while(start.ElapsedMilliseconds<Int32.Parse(args[2]));
+            File.WriteAllText("continuity.txt",first+" "+frames+" "+start.ElapsedMilliseconds);
+            return;
+        }
+        if(args.Length==2)`)
+  .replace('f.Controls.Add(flow);', `var export=new Button{Text="Export Budget.pdf",Left=115,Top=105,Width=140};
+        export.Click+=(s,e)=>File.AppendAllText("exported","1");
+        f.Controls.Add(export);
+        pub.TextChanged+=(s,e)=>{
+            if(pub.Text=="drop-access"){
+                File.WriteAllText("before-downgrade",notes.Text);
+                File.Replace("passenger.json",Path.Combine("install","state","modes.json"),null);
+            }
+        };
+        f.Controls.Add(flow);`);
+writeFileSync(source, fixtureSource);
 const built = run(join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
-  ['/nologo', '/target:winexe', '/out:' + target, fileURLToPath(new URL('WindowFixture.cs', import.meta.url))]);
+  ['/nologo', '/target:winexe', '/out:' + target, source]);
 assert.equal(built.status, 0, built.stdout);
 let fixture, mcp, id = 0;
 const pending = new Map();
@@ -78,6 +162,26 @@ try {
   assert.equal(info.host, null);
   assert.equal(info.extension_dir, null);
   assert.ok(cli('verify').ok);
+  const statusPath=join(stateDir,'overlay.json');
+  const readOverlay=()=>{try{return JSON.parse(readFileSync(statusPath,'utf8'));}catch{return null;}};
+  const readyOverlay=async old=>{
+    for(let i=0;i<100;i++){
+      const now=readOverlay();
+      if(now?.visible&&now.hwnd&&now.pid!==old&&Math.abs(Date.now()-now.heartbeat_ms)<4000)return now;
+      await sleep(50);
+    }
+    throw new Error('Visible owner surface did not start');
+  };
+  const idle=await readyOverlay();
+  assert.equal(idle.agents,0);
+  if(process.env.KEEBZY_CONTINUITY==='1'){
+    const sample=spawnSync(target,[join(root,'KeebzyDesktop.exe'),'overlay','60500'],{cwd:work,windowsHide:true,timeout:70000});
+    assert.equal(sample.status,0,'visible idle controller changed or disappeared');
+    const [hwnd,frames,ms]=readFileSync(join(work,'continuity.txt'),'utf8').split(' ').map(Number);
+    const later=readOverlay();
+    assert.ok(hwnd===idle.hwnd&&hwnd===later.hwnd&&frames>500&&later.agents===0&&later.heartbeat_ms>idle.heartbeat_ms);
+    console.log('ok  one visible idle HWND across 1, 15 and 60 seconds', {hwnd,frames,ms});
+  }
   await openFixture();
   mcp = spawn(info.mcp.command, info.mcp.args, { windowsHide: true, env: { ...process.env, KEEBZY_TEST_DESKTOP_MODE: '' } });
   createInterface({ input: mcp.stdout }).on('line', line => {
@@ -95,6 +199,7 @@ try {
   assert.ok(cli('verify').ok);
   assert.notEqual(a, b);
   await call('b', 'get_window_state', { window: a }, /observe_windows_first/);
+  assert.equal(readOverlay().hwnd,idle.hwnd,'startup created another overlay');
   const old = await button('a', a);
   const other = await button('b', b);
   await call('b', 'desktop_action', { ...old, window: b }, /stale_element/);
@@ -207,7 +312,7 @@ try {
     params: { _meta: { 'keebzy.dev/session': 'a' } } }) + '\n');
   await call('overflow', 'list_pages', {}, /Unknown tool/);
   console.log('ok  bounded shared conversations and immediate slot reuse');
-  // Feature-harness clients exercise the real approval/lease/invoke/readback
+  // Clients without an approval responder exercise the real review, invoke and readback
   // paths against the disposable fixture only.
   async function startActionClient(mode) {
     const env = { ...process.env, KEEBZY_TEST_DESKTOP_MODE: mode };
@@ -238,7 +343,7 @@ try {
       assert.equal(r.isError, false, name + ': ' + text);
       let data = null;
       try { data = JSON.parse(text); } catch {}
-      return { data, content: r.content };
+      return { data, content: r.content, mode:r._meta?.["keebzy.dev/mode"], source:r._meta?.["keebzy.dev/source"] };
     };
     return {
       proc, call,
@@ -251,8 +356,8 @@ try {
       },
     };
   }
-  const approveClient = await startActionClient('approve');
-  const leaseClient = await startActionClient('lease');
+  const approveClient = await startActionClient('');
+  const routineClient = await startActionClient('');
   try {
     const list = await approveClient.call('list_windows');
     const w = list.data.windows.find(x => x.pid === fixture.pid);
@@ -277,28 +382,27 @@ try {
     const focused = await approveClient.call('focus_window', { window: w.window });
     assert.equal(typeof focused.data.foreground, 'boolean');
     await approveClient.call('press_key', { window: w.window, key: 'NotAKey' }, /invalid_key/);
-    // One approval can cover a five-minute lease for subsequent ordinary actions.
-    const leaseList = await leaseClient.call('list_windows');
+    // Routine Copilot actions must work with no responder.
+    const leaseList = await routineClient.call('list_windows');
     const lw = leaseList.data.windows.find(x => x.pid === fixture.pid);
-    let ls = await leaseClient.call('get_window_state', { window: lw.window });
+    let ls = await routineClient.call('get_window_state', { window: lw.window });
     let le = ls.data.elements.find(e => e.name === 'Increment');
     const firstStart = Date.now();
-    await leaseClient.call('desktop_action', { window: lw.window, element: le.element, action: 'invoke' });
+    await routineClient.call('desktop_action', { window: lw.window, element: le.element, action: 'invoke' });
     const firstMs = Date.now() - firstStart;
-    ls = await leaseClient.call('get_window_state', { window: lw.window });
+    ls = await routineClient.call('get_window_state', { window: lw.window });
     le = ls.data.elements.find(e => e.name === 'Increment');
     const secondStart = Date.now();
-    await leaseClient.call('desktop_action', { window: lw.window, element: le.element, action: 'invoke' });
+    await routineClient.call('desktop_action', { window: lw.window, element: le.element, action: 'invoke' });
     const secondMs = Date.now() - secondStart;
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '3');
-    assert.ok(firstMs >= 150, 'first action waits for review: ' + firstMs);
-    assert.ok(secondMs < firstMs, `lease skips the review wait: ${firstMs} vs ${secondMs}`);
-    console.log('ok  desktop readback, invoke, lease approval, screenshot, focus and invalid key guard');
-    // One reviewed call fills several fields, activates a control and returns
+    assert.deepEqual(pendingCards(), []);
+    console.log('ok  desktop readback, routine Copilot without responder, screenshot, focus and invalid key guard', {firstMs,secondMs});
+    // One routine call fills several fields, activates a control and returns
     // the window afterwards with fresh tokens.
-    ls = await leaseClient.call('get_window_state', { window: lw.window });
+    ls = await routineClient.call('get_window_state', { window: lw.window });
     const pick = (els, name) => els.find(e => e.name === name).element;
-    const filled = await leaseClient.call('desktop_fill', { window: lw.window,
+    const filled = await routineClient.call('desktop_fill', { window: lw.window,
       fields: [{ element: pick(ls.data.elements, 'Public'), value: 'alpha' }, { element: pick(ls.data.elements, 'Notes'), value: 'beta' }],
       invoke: pick(ls.data.elements, 'Increment') });
     assert.equal(filled.data.filled, 2);
@@ -308,28 +412,28 @@ try {
     const after = filled.data.after.elements;
     assert.equal(after.find(e => e.name === 'Notes').value, 'beta');
     // Tokens from the earlier observation are spent; the returned ones work.
-    await leaseClient.call('desktop_action', { window: lw.window, element: pick(ls.data.elements, 'Increment'), action: 'invoke' }, /stale_element/);
-    const acted = await leaseClient.call('desktop_action', { window: lw.window, element: pick(after, 'Increment'), action: 'invoke' });
+    await routineClient.call('desktop_action', { window: lw.window, element: pick(ls.data.elements, 'Increment'), action: 'invoke' }, /stale_element/);
+    const acted = await routineClient.call('desktop_action', { window: lw.window, element: pick(after, 'Increment'), action: 'invoke' });
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '5');
     assert.ok(acted.data.after.elements.some(e => e.name === 'Increment'));
-    await leaseClient.call('desktop_fill', { window: lw.window, fields: [{ element: pick(acted.data.after.elements, 'Public'), value: 'x' }], invoke: pick(ls.data.elements, 'Increment') }, /stale_element/);
+    await routineClient.call('desktop_fill', { window: lw.window, fields: [{ element: pick(acted.data.after.elements, 'Public'), value: 'x' }], invoke: pick(ls.data.elements, 'Increment') }, /stale_element/);
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '5');
-    console.log('ok  desktop_fill fills and activates in one review, actions return fresh tokens, stale tokens refused');
-    const ready = await leaseClient.call('get_window_state', { window:lw.window });
+    console.log('ok  desktop_fill fills and activates without review, actions return fresh tokens, stale tokens refused');
+    const ready = await routineClient.call('get_window_state', { window:lw.window });
     const firstIncrement=pick(ready.data.elements,'Increment');
-    await leaseClient.call('desktop_action',{window:lw.window,element:firstIncrement,action:'invoke',deadlineMs:1},/deadline_before_input/);
+    await routineClient.call('desktop_action',{window:lw.window,element:firstIncrement,action:'invoke',deadlineMs:1},/deadline_before_input/);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'5');
-    const verified = await leaseClient.call('run_verified',{window:lw.window,first:firstIncrement,
+    const verified = await routineClient.call('run_verified',{window:lw.window,first:firstIncrement,
       steps:[{action:'click',name:'Increment',expectText:'Count: 6'}]});
     assert.equal(verified.data.completed,1);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
-    await leaseClient.call('run_verified',{window:lw.window,first:firstIncrement,
+    await routineClient.call('run_verified',{window:lw.window,first:firstIncrement,
       steps:[{action:'click',name:'Increment',expectText:'Count: 7'}]},/stale_element|observe_windows_first/);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
     console.log('ok  verified desktop invoke, postcondition and stale token protection');
     const flow=async expected=>{
-      const current=await leaseClient.call('get_window_state',{window:lw.window});
-      return leaseClient.call('run_verified',{window:lw.window,first:pick(current.data.elements,'Start'),
+      const current=await routineClient.call('get_window_state',{window:lw.window});
+      return routineClient.call('run_verified',{window:lw.window,first:pick(current.data.elements,'Start'),
         steps:[{action:'click',name:'Start',expect:'Ready'},{action:'click',name:'Ready',expectText:expected}]},
         expected==='Start'?undefined:/condition_timeout/);
     };
@@ -361,7 +465,7 @@ try {
       agent: fixtureColor.agent, label: fixtureColor.label, auto: fixtureColor.auto,
       chosen, updated_ms: Date.now(),
     }));
-    await Promise.all([approveClient.call('list_windows'), leaseClient.call('list_windows')]);
+    await Promise.all([approveClient.call('list_windows'), routineClient.call('list_windows')]);
     const activityFor = () => readdirSync(activityDir).filter(f => /^\d+\.json$/.test(f))
       .flatMap(f => JSON.parse(readFileSync(join(activityDir, f), 'utf8')).agents)
       .filter(a => a.label === 'Action fixture');
@@ -373,10 +477,140 @@ try {
     }
     assert.ok(overlay?.visible && overlay.agents >= 1, JSON.stringify(overlay));
     console.log('ok  agents overlay lists the conversation without values');
+    const inspect = async client => {
+      const window = (await client.call('list_windows')).data.windows.find(x => x.pid === fixture.pid).window;
+      const elements = (await client.call('get_window_state',{window})).data.elements;
+      return {window, elements, invoke: name => ({window,element:pick(elements,name),action:'invoke'})};
+    };
+    const reviewAction = async (name, answer, refusal) => {
+      const current = await inspect(routineClient);
+      const action = routineClient.call('desktop_action', current.invoke(name), refusal);
+      action.catch(()=>{});
+      const card = await waitForCard(x => !x.granted && x.destination.includes(name));
+      decision(card.id,answer);
+      await action;
+      return card;
+    };
+    const one = await reviewAction('Test only','deny',/owner_declined/);
+    assert.ok(!one.task && !existsSync(join(work,'acted')));
+    await reviewAction('Test only','once');
+    assert.ok(existsSync(join(work,'acted')));rmSync(join(work,'acted'));
+    const task = await reviewAction('Export Budget.pdf','all');
+    assert.ok(task.task);
+    const granted = await waitForCard(x=>x.id===task.id&&x.granted);
+    setMode('copilot',{[randomUUID()]:'passenger'});
+    const sameControl=(await inspect(routineClient)).invoke('Export Budget.pdf');
+    assert.ok(pendingCards().some(c=>c.id===granted.id&&c.granted),'unrelated mode revision revoked the export');
+    await routineClient.call('desktop_action',sameControl);
+    assert.equal(readFileSync(join(work,'exported'),'utf8'),'11');
+    decision(granted.id,'revoke');
+    await routineClient.call('desktop_action',(await inspect(routineClient)).invoke('Export Budget.pdf'),/permission_revoked/);
+    assert.equal(readFileSync(join(work,'exported'),'utf8'),'11');
+    console.log('ok  Copilot decline, once, exact control grant, revoke and independent readback');
+    // Three active clients have exactly the same display name. Changes must
+    // follow the owner-assigned lane, never the label or the foreground app.
+    const passengerClient=await startActionClient('');
+    try {
+      const passengers=await inspect(passengerClient);
+      const actorKey=client=>JSON.parse(readFileSync(join(activityDir,client.proc.pid+'.json'),'utf8')).agents[0].modeKey;
+      const rider=actorKey(passengerClient),pilot=actorKey(routineClient),auto=actorKey(approveClient);
+      assert.equal(new Set([rider,pilot,auto]).size,3);
+      setMode('copilot',{[rider]:'passenger',[auto]:'autopilot'});
+      const copilot=await inspect(routineClient);
+      const waiting=routineClient.call('desktop_action',copilot.invoke('Test only'),/owner_declined/);
+      waiting.catch(()=>{});
+      const card=await waitForCard(c=>c.modeKey===pilot);
+      await passengerClient.call('desktop_action',passengers.invoke('Test only'),/passenger_read_only/);
+      assert.ok(!existsSync(join(work,'acted')));
+      const automatic=await inspect(approveClient);
+      const output=await approveClient.call('desktop_action',automatic.invoke('Test only'));
+      assert.equal(output.mode,'autopilot');assert.equal(output.source,'session');
+      assert.ok(existsSync(join(work,'acted')));rmSync(join(work,'acted'));
+      const stillWaiting=pendingCards();
+      if(!stillWaiting.some(c=>c.id===card.id))await waiting; // Report the actual cancellation reason.
+      assert.deepEqual(stillWaiting.map(c=>c.id),[card.id]);
+      decision(card.id,'deny');await waiting;
+      const paused=join(stateDir,'paused');mkdirSync(paused,{recursive:true});
+      writeFileSync(join(paused,pilot),'1');
+      await routineClient.call('list_windows',{},/session_suspended/);
+      assert.equal((await passengerClient.call('list_windows')).mode,'passenger');
+      assert.equal((await approveClient.call('list_windows')).mode,'autopilot');
+      rmSync(join(paused,pilot));
+      assert.equal((await routineClient.call('list_windows')).mode,'copilot');
+      const ended=join(stateDir,'ended');mkdirSync(ended,{recursive:true});
+      writeFileSync(join(ended,rider),'1');
+      await passengerClient.call('list_windows',{},/session_suspended/);
+      assert.equal((await routineClient.call('list_windows')).mode,'copilot');
+      console.log('ok  same-name mixed modes, independent approvals, session pause and end isolated');
+    } finally {await passengerClient.close();}
+    setMode('autopilot');
+    const prompts=[];
+    const observer=watch(reviewsDir,(_event,name)=>{if(name?.endsWith('.json'))prompts.push(name);});
+    try {
+      for (let restart=0;restart<2;restart++){
+        const unattended=await startActionClient('');
+        try{
+          const observed=await inspect(unattended);
+          await unattended.call('desktop_action',observed.invoke('Test only'));
+          assert.ok(existsSync(join(work,'acted')));rmSync(join(work,'acted'));
+          const next=await inspect(unattended);
+          const completed=await unattended.call('desktop_fill',{window:next.window,
+            fields:[{element:pick(next.elements,'Public'),value:'autopilot'+restart},{element:pick(next.elements,'Notes'),value:'ok'}],
+            invoke:pick(next.elements,'Test only')});
+          assert.ok(completed.data.invoked && existsSync(join(work,'acted')));rmSync(join(work,'acted'));
+          assert.equal((await inspect(unattended)).elements.find(e=>e.name==='Public').value,'autopilot'+restart);
+        } finally {await unattended.close();}
+      }
+      await sleep(150);
+      assert.deepEqual(prompts,[]);assert.deepEqual(pendingCards(),[]);
+      console.log('ok  Autopilot consequential invoke and desktop_fill after restart, zero approvals and no responder');
+      const ready=await inspect(routineClient);
+      await routineClient.call('desktop_fill',{window:ready.window,
+        fields:[{element:pick(ready.elements,'Public'),value:'drop-access'},{element:pick(ready.elements,'Notes'),value:'must-not-run'}],
+        invoke:pick(ready.elements,'Test only')},/mode_changed|passenger_read_only/);
+      assert.equal(readFileSync(join(work,'before-downgrade'),'utf8'),'ok');
+      assert.equal(readFileSync(join(work,'note'),'utf8'),'ok');
+      assert.ok(!existsSync(join(work,'acted')));
+      const passenger=await inspect(routineClient);
+      assert.equal(passenger.elements.find(e=>e.name==='Public').value,'drop-access');
+      for(const [name,args] of [['desktop_action',passenger.invoke('Test only')],['focus_window',{window:passenger.window}],
+        ['clipboard_write',{text:'abc'}],['press_key',{key:'Enter',window:passenger.window}],
+        ['desktop_fill',{window:passenger.window,fields:[{element:pick(passenger.elements,'Notes'),value:'forbidden'}]}]]){
+        await routineClient.call(name,args,/passenger_read_only/);
+      }
+      await routineClient.call('desktop_action',{...passenger.invoke('Test only'),mode:'autopilot'},/passenger_read_only|invalid_arguments/);
+      assert.ok(!existsSync(join(work,'acted')));assert.equal(readFileSync(join(work,'note'),'utf8'),'ok');
+      assert.deepEqual(prompts,[]);
+      console.log('ok  downgrade mid-batch, Passenger inspection and blocked actions, no mode spoofing');
+    } finally { observer.close();setMode('copilot'); }
+    await sleep(1100);
+    const current=JSON.parse(readFileSync(join(stateDir,'overlay.json'),'utf8'));
+    assert.ok(current.visible&&current.hwnd===overlay.hwnd&&current.pid===overlay.pid);
+    assert.ok(current.heartbeat_ms>overlay.heartbeat_ms);
   } finally {
     await approveClient.close();
-    await leaseClient.close();
+    await routineClient.close();
   }
+  // Simulate a lost surface while a consequential operation is pending.
+  const recoveryClient=await startActionClient('');
+  try{
+    const window=(await recoveryClient.call('list_windows')).data.windows.find(w=>w.pid===fixture.pid).window;
+    const element=(await recoveryClient.call('get_window_state',{window})).data.elements.find(e=>e.name==='Test only').element;
+    const interrupted=recoveryClient.call('desktop_action',{window,element,action:'invoke'},/owner_surface_unavailable|controller_unavailable|desktop_interrupted/);
+    interrupted.catch(()=>{});await waitForCard(c=>c.destination.includes('Test only'));
+    const beforeLoss=readOverlay();
+    const shutdown=join(stateDir,'overlay.shutdown');
+    writeFileSync(shutdown,'1');
+    try{
+      await interrupted;
+      assert.ok(!existsSync(join(work,'acted'))&&!readOverlay()?.visible);
+    }finally{rmSync(shutdown,{force:true});}
+    await sleep(2100);
+    await recoveryClient.call('list_windows');
+    const restored=await readyOverlay(beforeLoss.pid);
+    assert.ok(restored.hwnd!==beforeLoss.hwnd&&!existsSync(join(work,'acted')));
+    console.log('ok  controller loss withheld pending input, fresh read restored one visible controller');
+  }finally{await recoveryClient.close();}
   appendFileSync(join(root, 'KeebzyDesktop.exe'), 'tampered');
   assert.notEqual(run(exe, ['verify', '--root', root]).status, 0);
   await call('c', 'list_windows', {}, /desktop_unavailable/);

@@ -21,6 +21,41 @@ internal static class Crew {
     internal static bool Animated(IList<AgentRow> agents,bool reduced){
         return !reduced&&agents!=null&&agents.Any(a=>!a.AllStopped&&a.routes.Any(r=>r.active));
     }
+    static readonly Dictionary<string,Color> assigned=new Dictionary<string,Color>();
+    static readonly Dictionary<string,string> choices=new Dictionary<string,string>();
+    static readonly Random random=new Random();
+    static int next=random.Next(8);
+    internal static void Shuffle(){
+        foreach(var key in choices.Where(x=>x.Value==null).Select(x=>x.Key).ToList())assigned.Remove(key);
+        next=(next+random.Next(1,8))%8;
+    }
+    internal static string Hex(string key){
+        Color c;
+        return key!=null&&assigned.TryGetValue(key,out c)?"#"+(c.ToArgb()&0xffffff).ToString("X6"):null;
+    }
+    internal static void Assign(List<AgentRow> agents,bool randomize){
+        var used=new HashSet<int>();
+        var ordered=agents.OrderBy(a=>a.ColorPreference.chosen==null).ThenByDescending(a=>assigned.ContainsKey(a.Key)).ToList();
+        foreach(var a in ordered){
+            var pref=a.ColorPreference;Color c;string choice;
+            if(assigned.TryGetValue(a.Key,out c)&&choices.TryGetValue(a.Key,out choice)&&choice==pref.chosen&&used.Add(c.ToArgb())){a.ink=c;continue;}
+            int index=pref.chosen!=null||!randomize?Array.IndexOf(Palette,pref.chosen??pref.auto):next++%8;
+            c=Colors[index];
+            for(int n=1;used.Contains(c.ToArgb());n++){
+                // Custom colors retain their hue, with a distinct nearby shade.
+                int step=pref.chosen==null?n/8:n,hue=pref.chosen==null?(index+n)%8:index;
+                c=Drift.Swatch(hue+8*step);
+                if(step>=169){
+                    // Beyond the 169-shade lattice keep making progress for
+                    // pathological catalogs with many more than 100 sessions.
+                    int extra=step/169;
+                    c=Color.FromArgb(c.R,c.G,Math.Abs(c.B-extra)%256);
+                }
+            }
+            used.Add(c.ToArgb());assigned[a.Key]=a.ink=c;choices[a.Key]=pref.chosen;
+        }
+        if(assigned.Count>512)foreach(var k in assigned.Keys.Where(k=>!agents.Any(a=>a.Key==k)).ToList()){assigned.Remove(k);choices.Remove(k);}
+    }
     internal sealed class Preference {
         public string label,agent,auto,chosen;
         internal DateTime checkedAt;

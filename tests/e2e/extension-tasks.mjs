@@ -1,0 +1,406 @@
+// Exercise the shipping worker and isolated-page code on disposable DOMs. No
+// installed host or real Chrome profile, no changes to the owner's settings.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import vm from 'node:vm';
+import { setTimeout as wait } from 'node:timers/promises';
+const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
+const source=readFileSync(new URL('../../extension/worker.js',import.meta.url),'utf8');
+const browser=await chromium.launch({headless:true,executablePath:chromium.executablePath()});
+const context=await browser.newContext({reducedMotion:'reduce'});
+await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<!DOCTYPE html><body></body>'}));
+const tabs=new Map(),sent=[],replies=new Map(),storage={};
+const event={addListener(){}};
+const chrome={
+  storage:{local:{get:async key=>({[key]:storage[key]}),set:async values=>Object.assign(storage,values),
+    remove:async key=>{delete storage[key]}}},
+  runtime:{getManifest:()=>({}),getURL:path=>path,onMessage:{addListener(fn){chrome.receive=fn}},onStartup:event,onInstalled:event,id:'test'},
+  permissions:{contains:async()=>true,onRemoved:{addListener(fn){chrome.revoke=fn}}},
+  alarms:{create(){},onAlarm:event},action:{setIcon:async()=>{},setBadgeText(){},setBadgeBackgroundColor(){},setTitle(){}},
+  windows:{get:async()=>({type:'normal'})},
+  tabs:{onRemoved:event,onUpdated:event,get:async id=>({id,status:'complete',windowId:1,groupId:-1,url:tabs.get(id).url()})},
+  scripting:{executeScript:async({target,args})=>[{documentId:'id',result:await tabs.get(target.tabId).evaluate(a=>pageAction(a),args[0])}]}
+};
+const env=vm.createContext({chrome,URL,crypto,performance,TextEncoder,setTimeout,clearTimeout});
+vm.runInContext(source.replace(/^connect\(\);$/m,''),env);
+env.channel={postMessage:msg=>{
+  sent.push(msg);
+  if (msg.op==='color') return env.fromHost({colorReply:{id:msg.id,ok:true,color:'blue'}});
+  if (msg.op==='check_peer') return env.fromHost({checked:msg.id,authorized:true});
+  if (msg.data && !msg.data.progress) replies.get(msg.data.id)?.(msg.data);
+}};
+vm.runInContext("port=channel; link={checkPeer:true,control:'running',paired:'this',connected:true}",env);
+const reviews=()=>sent.filter(m=>m.op==='review');
+let n=0;
+function tool(id,method,params={},mode='copilot',peer='p'+id) {
+  const data={op:'command',id:String(++n),method,client:'Same name',mode,modeKey:peer,params:{pageId:id,...params}};
+  return new Promise((resolve,reject)=>{
+    const timeout=setTimeout(()=>{
+      replies.delete(data.id);
+      reject(new Error('Fixture did not receive a '+method+' result'));
+    },15000);
+    replies.set(data.id,r=>{clearTimeout(timeout);replies.delete(data.id);resolve(r)});
+    env.handle(peer,data).catch(error=>{clearTimeout(timeout);replies.delete(data.id);reject(error)});
+  });
+}
+async function fixture(id,count,missing=0) {
+  const p=await context.newPage();
+  tabs.set(id,p);
+  await p.goto('https://profile.test/items');
+  await p.addScriptTag({content:source.slice(source.indexOf('function pageAction('))});
+  await p.evaluate(({count,missing,id})=>{
+    chrome.runtime={sendMessage:async()=>null};
+    window.writes=[];
+    document.body.innerHTML='<main data-profile="Test Person" data-collection="skills"><h1>Test Person</h1><ul></ul><dialog></dialog></main>';
+    document.querySelector('main').dataset.profile+=' '+id;
+    const ul=document.querySelector('ul'),dialog=document.querySelector('dialog');
+    ul.dataset.collectionCount=String(count-missing+1);
+    for (let i=missing;i<=count;i++) {
+      const row=document.createElement('li');
+      row.dataset.itemId='s'+i;
+      row.innerHTML='<span data-item-name>Skill '+i+'</span><button>Delete skill</button>';
+      row.querySelector('button').onclick=()=>{
+        writes.push('open '+i);
+        dialog.dataset.itemId=row.dataset.itemId;
+        dialog.innerHTML='<span data-item-name>Skill '+i+'</span><button>Delete</button>';
+        dialog.querySelector('button').onclick=()=>{
+          writes.push('delete '+i);
+          row.remove();
+          ul.dataset.collectionCount=String(ul.children.length);
+          dialog.close();
+          ul.prepend(ul.lastElementChild);
+        };
+        dialog.showModal();
+      };
+      ul.append(row);
+    }
+  },{count,missing,id});
+  return p;
+}
+async function pending(index) {
+  for (let i=0;i<300;i++) {
+    if (reviews()[index]) return reviews()[index];
+    await wait(10);
+  }
+  throw Error('No review '+index);
+}
+const decide=(entry,decision)=>env.fromHost({reviewReply:{id:entry.id,decision}});
+const requested=count=>({operation:'delete',items:Array.from({length:count},(_,i)=>'Skill '+i),collection:'skills'});
+const uidFor=(view,name,button='Delete skill')=>view.controls.find(c=>c.item===name && c.name===button)?.uid;
+async function batch(id,count,missing,mode) {
+  const p=await fixture(id,count,missing);
+  const start=Date.now(),index=reviews().length;
+  let view=(await tool(id,'snapshot',{},mode)).result;
+  for (let i=missing;i<count;i++) {
+    const click=tool(id,'click',{uid:uidFor(view,'Skill '+i),...(i===missing?{task:requested(count)}:{})},mode);
+    if (mode==='copilot' && i===missing) {
+      const entry=await pending(index);
+      assert.equal(entry.details.items.length,count-missing);
+      await decide(entry,'all');
+    }
+    const opener=await click;
+    assert.ok(!opener.error,JSON.stringify(opener.error));
+    const uid=uidFor(opener.result.after,'Skill '+i,'Delete');
+    assert.ok(uid);
+    if (count===38 && !missing && i===count-1 && mode==='copilot') await wait(Math.max(0,45100-(Date.now()-start)));
+    const result=await tool(id,'click',{uid},mode);
+    assert.ok(!result.error,JSON.stringify(result.error));
+    assert.equal(result.result.progress.completed,i-missing+1);
+    assert.equal(result.result.progress.remaining,count-i-1);
+    assert.equal(result.result.progress.uncertain,0);
+    view=result.result.after;
+  }
+  assert.equal(reviews().length-index,mode==='copilot'?1:0);
+  const writes=await p.evaluate(()=>window.writes);
+  assert.equal(writes.length,2*(count-missing));
+  assert.equal(new Set(writes).size,writes.length);
+  assert.deepEqual(await p.locator('li span').allTextContents(),['Skill '+count]);
+  console.log(mode,'review count',reviews().length-index,'verified removals',count-missing,'ms',Date.now()-start);
+}
+function popup(msg,url='popup.html') {
+  let response;
+  chrome.receive(msg,{id:'test',frameId:0,url},value=>{response=value});
+  return response;
+}
+async function queue() {
+  const start=reviews().length, actions=[],pages=[];
+  for (let id=4;id<10;id++) {
+    const p=await fixture(id,2);
+    pages.push(p);
+    const snap=await tool(id,'snapshot');
+    actions.push(tool(id,'click',{uid:uidFor(snap.result,'Skill 0'),task:requested(2)}));
+    await pending(start+id-4);
+  }
+  const frozen=reviews().slice(start,start+5).map(e=>e.id);
+  assert.equal(popup({type:'decide',ids:frozen,decision:'once'},'https://profile.test'),undefined);
+  assert.equal(popup({type:'ownerMode',scope:'default',mode:'autopilot'},'popup.html.fake'),undefined);
+  assert.equal(popup({type:'decide',ids:frozen,decision:'once'}).ok,true);
+  const allowed=await Promise.all(actions.slice(0,5));
+  for (const opener of allowed) {
+    assert.equal(opener.result.progress.remaining,1);
+    assert.equal(opener.result.progress.uncertain,0);
+  }
+  const late=reviews()[start+5];
+  assert.deepEqual(await pages[5].evaluate(()=>writes),[]);
+  assert.ok(env.reviewList().some(r=>r.id===late.id && !r.active));
+  await decide(late,'deny');
+  assert.equal((await actions[5]).error.code,'owner_declined');
+  assert.deepEqual(await pages[5].evaluate(()=>writes),[]);
+
+  // Revision-only changes to a different agent preserve the approved item.
+  await env.fromHost({peer:'p4',policy:{modeKey:'p4',mode:'copilot',modeRevision:'different'}});
+  let confirm=uidFor(allowed[0].result.after,'Skill 0','Delete');
+  const done=await tool(4,'click',{uid:confirm});
+  assert.equal(done.result.progress.completed,1);
+  const second=tool(4,'click',{uid:uidFor(done.result.after,'Skill 1'),task:{operation:'delete',items:['Skill 1']}});
+  await decide(await pending(start+6),'deny');
+  assert.equal((await second).error.code,'owner_declined');
+  assert.deepEqual(await pages[0].evaluate(()=>writes),['open 0','delete 0']);
+
+  // Revocation, peer loss, permission changes, and a changed confirmation
+  // invalidate authority even after a fresh observation and matching label.
+  await decide(reviews()[start+1],'revoke');
+  confirm=uidFor(allowed[1].result.after,'Skill 0','Delete');
+  assert.equal((await tool(5,'click',{uid:confirm})).error.code,'uncertain_input');
+  await env.fromHost({peer:'p6',op:'disconnect'});
+  const replacement=await tool(6,'snapshot',{},'autopilot','new-peer');
+  confirm=uidFor(replacement.result,'Skill 0','Delete');
+  assert.equal((await tool(6,'click',{uid:confirm},'autopilot','new-peer')).error.code,'uncertain_input');
+  await pages[3].evaluate(()=>{document.querySelector('dialog span').textContent='Skill 1'});
+  const wrong=await tool(7,'snapshot');
+  confirm=uidFor(wrong.result,'Skill 1','Delete');
+  assert.equal((await tool(7,'click',{uid:confirm})).error.code,'target_changed');
+  await env.fromHost({peer:'p8',policy:{modeKey:'p8',mode:'passenger',modeRevision:'downgrade'}});
+  assert.equal((await tool(8,'click',{uid:'fake',mode:'autopilot'},'passenger')).error.code,'passenger');
+  for (const p of pages.slice(1,5)) assert.deepEqual(await p.evaluate(()=>writes),['open 0']);
+  console.log('frozen queue 5 + late arrival, Allow once, revision, decline, revoke, disconnect, wrong confirmation, downgrade');
+}
+async function guards() {
+  const p=await fixture(10,2);
+  const next=reviews().length;
+  let view=(await tool(10,'snapshot')).result;
+  const args={uid:uidFor(view,'Skill 0'),task:requested(2)};
+  const bare=await tool(10,'click',{uid:args.uid});
+  assert.equal(bare.result.reason,'exact_items_required');
+  assert.equal(bare.result.dispatched,false);
+  assert.equal(reviews().length,next);
+  assert.deepEqual(await p.evaluate(()=>writes),[]);
+  const ready=await tool(10,'click',{...args,task:{...args.task,preflight:true}});
+  assert.equal(ready.result.dispatched,false);
+  assert.equal(ready.result.ok,true);
+  assert.equal(reviews().length,next);
+  await p.evaluate(()=>{document.querySelectorAll('li span')[1].textContent='Skill 0'});
+  view=(await tool(10,'snapshot')).result;
+  const duplicate=await tool(10,'click',args);
+  assert.equal(duplicate.result.reason,'ambiguous_item_or_destination');
+  await p.evaluate(()=>{
+    document.querySelectorAll('li span')[1].textContent='Skill 1';
+    const row=document.querySelector('li');
+    row.querySelector('button').onclick=()=>{writes.push('direct');row.remove();document.querySelector('ul').dataset.collectionCount='2'};
+  });
+  view=(await tool(10,'snapshot')).result;
+  const direct=tool(10,'click',{uid:uidFor(view,'Skill 0'),task:requested(2)});
+  const approved=await pending(next);
+  await decide(approved,'all');
+  const result=await direct;
+  assert.equal(result.result.progress.completed,1);
+  assert.equal(result.result.progress.remaining,1);
+  assert.equal((await tool(10,'click',{uid:args.uid})).error.code,'stale_uid');
+  assert.equal((await tool(10,'click',{uid:uidFor(result.result.after,'Skill 2')})).error.code,'scope_changed');
+  await decide(approved,'revoke');
+  assert.deepEqual(await p.evaluate(()=>writes),['direct']);
+  console.log('preflight, duplicate labels, direct removal, stale uid, unrequested item, revoke');
+}
+async function workflows() {
+  const page=await fixture(11,1);
+  const start=reviews().length;
+  for (const [operation,button,destination] of [['export','Export PDF','PDF'],['archive','Archive draft','Q2 archive']]) {
+    await page.evaluate(({operation,button,destination})=>{
+      const list=document.querySelector('ul');
+      for (const row of list.children) {
+        row.dataset.destination=destination;
+        const action=row.querySelector('button');
+        action.textContent=button;
+        action.onclick=()=>{
+          writes.push(operation+' '+row.dataset.itemId);
+          if (operation==='archive') {
+            const target=document.createElement('section');
+            target.dataset.archive=destination;
+            const copy=document.createElement('div');
+            copy.dataset.itemId=row.dataset.itemId;
+            copy.append(row.querySelector('span').cloneNode(true));
+            target.append(copy);
+            document.querySelector('main').append(target);
+            row.remove();
+          }
+          else row.dataset.exported='true';
+        };
+      }
+    },{operation,button,destination});
+    let view=(await tool(11,'snapshot')).result;
+    for (let i=0;i<2;i++) {
+      const task={operation,destination,items:['Skill 0','Skill 1']};
+      const index=reviews().length;
+      const input=tool(11,'click',{uid:uidFor(view,'Skill '+i,button),...(i?{}:{task})});
+      if (!i) await decide(await pending(index),'all');
+      const reply=await input;
+      assert.equal(reply.result.progress.completed,i+1);
+      view=reply.result.after;
+    }
+  }
+  await page.evaluate(()=>{
+    document.querySelector('main').innerHTML='<form data-item-id="mail1"><input type="email" value="sink@example.test"><span data-attachment>A.pdf</span><span data-attachment>B.pdf</span><button type="button">Send</button></form>';
+    const form=document.querySelector('form');
+    form.querySelector('button').onclick=()=>{writes.push('send '+form.querySelector('input').value);form.dataset.sent='true'};
+  });
+  const view=(await tool(11,'snapshot')).result;
+  const args={uid:view.controls.find(c=>c.name==='Send').uid,task:{operation:'send',items:['A.pdf','B.pdf'],destination:'sink@example.test'}};
+  const redirected=await tool(11,'click',{...args,task:{...args.task,destination:'wrong@example.test'}});
+  assert.equal(redirected.result.dispatched,false);
+  const mail=tool(11,'click',args);
+  const entry=await pending(start+2);
+  assert.equal(entry.details.destination,'sink@example.test');
+  await decide(entry,'once');
+  const delivered=await mail;
+  assert.equal(delivered.result.progress.completed,1);
+  assert.deepEqual(await page.evaluate(()=>writes),['export s0','export s1','archive s0','archive s1','send sink@example.test']);
+  assert.equal(reviews().length,start+3);
+  console.log('two exports, two archives and one exact recipient, three owner decisions, wrong destination refused');
+}
+async function interrupt() {
+  const p=await fixture(12,1);
+  const index=reviews().length;
+  const snap=await tool(12,'snapshot');
+  const click=tool(12,'click',{uid:uidFor(snap.result,'Skill 0'),task:requested(1)});
+  await decide(await pending(index),'once');
+  const opener=await click;
+  const uid=uidFor(opener.result.after,'Skill 0','Delete');
+  await env.stop('esc');
+  assert.equal((await tool(12,'click',{uid})).error.code,'stopped');
+  await env.fromHost({status:{paired:'this',control:'running',checkPeer:true}});
+  await tool(12,'snapshot');
+  assert.equal((await tool(12,'click',{uid})).error.code,'uncertain_input');
+  assert.deepEqual(await p.evaluate(()=>writes),['open 0']);
+  const other=await fixture(13,1);
+  const ready=await tool(13,'snapshot');
+  const delayed=tool(13,'click',{uid:uidFor(ready.result,'Skill 0'),task:requested(1)});
+  const review=await pending(index+1);
+  chrome.revoke();
+  await decide(review,'all');
+  assert.equal((await delayed).error.code,'site_permission_required');
+  assert.deepEqual(await other.evaluate(()=>writes),[]);
+  console.log('Esc between opener and confirmation, fresh observation after resume, revoked site access while waiting');
+}
+async function races() {
+  const a=await fixture(14,1),b=await fixture(15,1);
+  await b.evaluate(()=>{document.querySelector('main').dataset.profile='Test Person 14'});
+  const args=await Promise.all([14,15].map(async id=>{
+    const snap=(await tool(id,'snapshot',{},'autopilot')).result;
+    return {uid:uidFor(snap,'Skill 0'),task:requested(1)};
+  }));
+  // Keep the durable write in flight so both callers observe the same prior.
+  const store=chrome.storage.local.set;
+  chrome.storage.local.set=async value=>{await wait(100);await store(value)};
+  const [x,y]=await Promise.all(args.map((input,i)=>tool(i+14,'click',input,'autopilot')));
+  chrome.storage.local.set=store;
+  const both=[x,y];
+  assert.equal(both.filter(r=>r.result?.progress?.uncertain===0).length,1);
+  assert.ok(both.some(r=>['uncertain_input','item_busy'].includes(r.error?.code)));
+  assert.equal((await a.evaluate(()=>writes.length))+(await b.evaluate(()=>writes.length)),1);
+
+  const stale=await fixture(16,1);
+  const snap=(await tool(16,'snapshot')).result;
+  const index=reviews().length;
+  const input=tool(16,'click',{uid:uidFor(snap,'Skill 0'),task:requested(1)});
+  const entry=await pending(index);
+  await stale.evaluate(()=>{
+    const button=document.querySelector('li button');
+    const fresh=button.cloneNode(true);
+    fresh.onclick=button.onclick;
+    button.replaceWith(fresh);
+  });
+  await decide(entry,'all');
+  assert.equal((await input).error.code,'stale_uid');
+  assert.deepEqual(await stale.evaluate(()=>writes),[]);
+  const fresh=(await tool(16,'snapshot')).result;
+  const opened=await tool(16,'click',{uid:uidFor(fresh,'Skill 0')});
+  assert.equal(opened.result.progress.uncertain,0);
+  assert.deepEqual(await stale.evaluate(()=>writes),['open 0']);
+  await stale.evaluate(()=>{document.querySelector('dialog button').textContent='Yes'});
+  const same=(await tool(16,'snapshot')).result;
+  const removed=await tool(16,'click',{uid:uidFor(same,'Skill 0','Yes')});
+  assert.equal(removed.result.progress.completed,1);
+  assert.deepEqual(await stale.evaluate(()=>writes),['open 0','delete 0']);
+  assert.equal(reviews().length,index+1);
+  console.log('cross-tab reservation, stale control before dispatch, exact named Yes confirmation');
+}
+async function proof() {
+  const p=await fixture(17,2);
+  await p.evaluate(()=>{
+    const row=document.querySelector('li');
+    row.querySelector('button').onclick=()=>{writes.push('hidden');row.hidden=true};
+  });
+  const snap=(await tool(17,'snapshot',{},'autopilot')).result;
+  const input=await tool(17,'click',{uid:uidFor(snap,'Skill 0'),task:requested(2)},'autopilot');
+  assert.equal(input.result.progress.completed,0);
+  assert.equal(input.result.progress.uncertain,1);
+  await p.evaluate(()=>{
+    document.querySelector('ul').setAttribute('data-virtualized','true');
+    document.querySelector('li').remove();
+    const notice=document.createElement('div');
+    notice.setAttribute('role','status');
+    notice.textContent='Item deleted';
+    document.querySelector('main').append(notice);
+  });
+  const ambiguous=await tool(17,'snapshot',{},'autopilot');
+  assert.equal(ambiguous.result.progress.uncertain,1);
+  await p.evaluate(()=>{document.querySelector('[role=status]').textContent='Skill 0 was deleted.'});
+  const resolved=await tool(17,'snapshot',{},'autopilot');
+  assert.equal(resolved.result.progress.completed,1);
+  assert.deepEqual(await p.evaluate(()=>writes),['hidden']);
+
+  const q=await fixture(18,1);
+  const openView=(await tool(18,'snapshot')).result;
+  const index=reviews().length;
+  const open=tool(18,'click',{uid:uidFor(openView,'Skill 0'),task:requested(1)});
+  const grant=await pending(index);
+  await decide(grant,'once');
+  assert.equal((await open).result.progress.uncertain,0);
+  await q.evaluate(()=>{
+    const d=document.querySelector('dialog');
+    const alert=document.createElement('section');
+    alert.setAttribute('role','alertdialog');alert.dataset.itemId='s0';
+    alert.innerHTML='<span data-item-name>Skill 0</span><button>OK</button>';
+    alert.querySelector('button').onclick=()=>writes.push('bad');
+    d.close();d.replaceWith(alert);
+  });
+  await decide(grant,'revoke');
+  for (const label of ['OK','Confirm','Yes','Continue']) {
+    await q.evaluate(text=>{document.querySelector('[role=alertdialog] button').textContent=text},label);
+    const view=(await tool(18,'snapshot')).result;
+    const uid=uidFor(view,'Skill 0',label);
+    assert.equal((await tool(18,'click',{uid})).error.code,'target_changed');
+    const verified=await tool(18,'verified',{first:uid,steps:[{action:'click',name:label,expectText:'Done'}]});
+    assert.equal(verified.result.completed,0);
+    assert.equal(verified.result.reason,'single_action_required');
+  }
+  assert.deepEqual(await q.evaluate(()=>writes),['open 0']);
+  console.log('filtered and virtualized rows remain uncertain, scoped success resolves, revoked alertdialog blocked');
+}
+try {
+  await races();
+  await proof();
+  await queue();
+  await guards();
+  await workflows();
+  await interrupt();
+  if (!process.argv.includes('--fast')) {
+    await batch(1,38,0,'copilot');
+    await batch(2,38,1,'copilot');
+    await batch(3,38,0,'autopilot');
+  }
+} finally {
+  vm.runInContext('reset(true)',env);
+  await browser.close();
+}

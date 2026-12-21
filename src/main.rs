@@ -4,9 +4,11 @@ mod clients;
 mod colors;
 mod desktop;
 mod host;
+mod host_reviews;
 mod mcp;
 mod peer;
 mod plan;
+mod policy;
 mod setup;
 mod state;
 

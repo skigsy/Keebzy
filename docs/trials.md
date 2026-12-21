@@ -1,4 +1,24 @@
-# Windows trials for 0.5.0
+# Windows trials for 0.5.1
+
+These measurements come from a Windows x64 development machine. They describe individual runs, including contention from parallel tests. The inputs were disposable. No account cleanup or real message delivery was involved.
+
+## Mode checks
+
+The browser suite used a separate Chromium profile, native messaging and a local file and mail sink. It checked the actual remaining items, archive destination, PDF hashes, recipients and number of submissions. The test responder was active only in Copilot. The cleanup includes an intentional pause in Copilot to cross the old 45-second review interval.
+
+| Ordinary task | Autopilot | Copilot | Passenger |
+| --- | --- | --- | --- |
+| Delete 38 named items and confirm each | 39.21 s, no review | 46.19 s, one review | No input |
+| Move eight drafts to the archive | 5.07 s, no review | 5.22 s, one review | No input |
+| Export three PDFs and deliver them to a local inbox | 3.09 s, no review | 3.30 s, two reviews | No input |
+
+All 75 scripted cases passed. The three tasks ran in three modes under eight conditions, plus three runs with one item already absent. Interruptions included a lost response, a changed destination, reconnect, Stop, revoked access, a new item and delayed evidence. Passenger refused the first write in each case. It never reached the later fault. The two writing modes each sent 778 fixture inputs, including confirmation clicks. Autopilot emitted no reviews. Copilot required 42 decisions across the suite, including new decisions after interruptions.
+
+Separate uncoached Codex sessions used the same ordinary requests in each mode. All nine browser checks passed. Both writing modes selected `fill_form` for the static form and `run_verified` for a changing dialog. Both moved the three named test drafts and retained the excluded one. Passenger left the fixtures untouched. These small samples show the chosen tools on these tasks. They do not predict adoption across providers.
+
+The managed Windows test held one visible controller through 60 seconds of idle time, 100 simultaneous client identities and ten waiting reviews. The monitor checked 1,281 samples with no duplicate, replacement, focus change, jump or missing window. Stop cancelled all ten reviews. Another test verified that approving a five-request queue left a sixth arrival pending.
+
+## Windows trials for 0.5.0
 
 The same Windows PC ran three repetitions of each strategy per version, using isolated debug builds with the test harness. Each cell gives median / slowest elapsed milliseconds. All 72 checks passed. Three observations do not support a population tail estimate. Earlier runs overlapped compilation, so this table uses the paired rerun. Machine load varied.
 

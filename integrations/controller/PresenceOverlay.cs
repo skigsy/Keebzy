@@ -49,6 +49,22 @@ internal sealed class PresenceWindow : Form {
         // Keep the independent Workstation and diagnostic surfaces private.
         if(!recordable)SetWindowDisplayAffinity(Handle,0x11);
     }
+    [DllImport("user32.dll")] static extern IntPtr GetProp(IntPtr h,string name);
+    [DllImport("user32.dll")] static extern IntPtr GetTopWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,int cmd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    internal static void MarkOwner(IntPtr handle){SetProp(handle,"Keebzy.OwnerPanel",new IntPtr(1));}
+    // Keep a transparent pointer above ordinary windows but behind each owner
+    // control. The marker is a stacking hint, never an authorization signal.
+    internal static IntPtr PointerOrder(){
+        IntPtr after=new IntPtr(-1);
+        int count=0;
+        for(IntPtr h=GetTopWindow(IntPtr.Zero);h!=IntPtr.Zero&&count++<128;h=GetWindow(h,2)){
+            if((GetWindowLong(h,-20)&8)==0)break;
+            if(IsWindowVisible(h)&&GetProp(h,"Keebzy.OwnerPanel")!=IntPtr.Zero)after=h;
+        }
+        return after;
+    }
     BarHit HitAt(Point client){
         float lx=(client.X+Origin)/ScaleFactor,ly=client.Y/ScaleFactor;
         for(int i=Hits.Count-1;i>=0;i--)if(Hits[i].area.Contains(lx,ly))return Hits[i];
@@ -82,9 +98,15 @@ internal sealed class PresenceWindow : Form {
     protected override void OnMouseLeave(EventArgs e){
         if(hover!=""){hover="";Cursor=Cursors.Default;if(Hovered!=null)Hovered("");}
     }
+    internal event Action<int> Browse;
+    int startX;
+    protected override void OnMouseWheel(MouseEventArgs e){if(Browse!=null)Browse(e.Delta>0?-1:1);}
     BarHit pressed;
     protected override void OnMouseDown(MouseEventArgs e){
+        startX=e.X;
         pressed=e.Button==MouseButtons.Left?HitAt(e.Location):null;
+        // Stop immediately on press, even when another arrival moves the pill.
+        if(pressed!=null&&pressed.action=="stop"&&Chosen!=null){pressed=null;Chosen("stop");}
     }
     protected override void OnMouseUp(MouseEventArgs e){
         if(pointer||e.Button!=MouseButtons.Left||Chosen==null)return;
@@ -92,8 +114,9 @@ internal sealed class PresenceWindow : Form {
         if(Hits.Count>0){
             var h=HitAt(e.Location);
             var down=pressed;pressed=null;
+            if(Browse!=null&&down!=null&&down.action!="stop"&&Math.Abs(e.X-startX)>30*ScaleFactor){Browse(e.X<startX?1:-1);return;}
             // Never turn a Stop press into Resume or accept a replacement approval.
-            if(h!=null&&(h.action=="stop"||down!=null&&down.action==h.action&&down.request==h.request))Chosen(h.action);
+            if(h!=null&&down!=null&&down.action==h.action&&down.request==h.request)Chosen(h.action);
             return;
         }
         float x=(e.X+Origin)/ScaleFactor;
@@ -107,7 +130,7 @@ internal sealed class PresenceWindow : Form {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr RemoveProp(IntPtr h,string name);
     // Reposition the existing layered surface without allocating or painting a new bitmap.
     public void MoveHalo(Point center) {
-        if(!SetWindowPos(Handle,new IntPtr(-1),center.X-Width/2,center.Y-Height/2,0,0,0x11))
+        if(!SetWindowPos(Handle,PointerOrder(),center.X-Width/2,center.Y-Height/2,0,0,0x11))
             Hide();
     }
     // Unified layered bar: interactive only inside hits, click-through everywhere else.
@@ -142,7 +165,7 @@ internal sealed class PresenceWindow : Form {
             if(ripple)SetProp(Handle,"T3.Pulse",new IntPtr(1));
             else RemoveProp(Handle,"T3.Pulse");
             if(!Visible)Show();
-            SetWindowPos(Handle,new IntPtr(-1),loc.X,loc.Y,size.Width,size.Height,0x10);
+            SetWindowPos(Handle,pointer?PointerOrder():new IntPtr(-1),loc.X,loc.Y,size.Width,size.Height,0x10);
         } finally {SelectObject(mem,old);DeleteObject(hb);DeleteDC(mem);ReleaseDC(IntPtr.Zero,screen);}
     }
 }
@@ -174,12 +197,13 @@ internal sealed class Presence : ApplicationContext {
     internal static readonly Bitmap wordmark=Asset("wordmark.png");
     internal static readonly Bitmap robot=Asset("orb.png");
     internal static readonly Bitmap orbIdle=Asset("orb-idle.png")??robot,orbPaused=Asset("orb-paused.png")??robot,orbReview=Asset("orb-review.png")??robot;
+    internal static Color cursorColor;
     internal static Bitmap AgentRing(float scale,float pulse,Source source){
         return Companion(scale,pulse,source,false,false);
     }
     // Keep the real pointer visible for physical input. The virtual arrow uses the same agent color.
     internal static Bitmap Companion(float scale,float pulse,Source source,bool virtualArrow,bool flip,float idlePhase=0f){
-        var color=Crew.Get(source).Color;
+        var color=cursorColor.IsEmpty?Crew.Get(source).Color:cursorColor;
         int side=(int)Math.Ceiling(144*scale/2)*2;
         int width=Math.Max(side,2*(int)Math.Ceiling((44+source.name.Length*12)*scale));
         var image=new Bitmap(width,side,PixelFormat.Format32bppPArgb);
@@ -307,7 +331,6 @@ internal sealed class Presence : ApplicationContext {
         agents[0].routes.Add(new RouteRow{client="workstation",route="Desktop",surface="Windows",activity=activity,active=activity!="Waiting",pointer=true});
         var view=new BarView();
         var bar=DeskStyle.Bar(agents,scale,view);
-        DeskStyle.CrewInto(bar,scale,agents,0f,true);
         hits=view.hits;
         return bar;
     }

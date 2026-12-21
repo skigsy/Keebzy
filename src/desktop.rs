@@ -54,10 +54,14 @@ pub fn build(root: &Path) -> io::Result<String> {
     Ok(state::sha256_hex(BINARY))
 }
 
-/// The overlay runs from the helper and exits by itself a few seconds after
-/// the last conversation closes. Wait for that before replacing or deleting it.
+/// Only the exclusive installer may retire the persistent owner surface.
 pub fn wait_until_free(root: &Path) {
     let exe = root.join(HELPER);
+    let signal = root.join("state/overlay.shutdown");
+    if !exe.exists() {
+        return;
+    }
+    let _ = state::write_atomic(&signal, b"1");
     let deadline = Instant::now() + Duration::from_secs(8);
     while exe.exists()
         && fs::OpenOptions::new().write(true).open(&exe).is_err()
@@ -65,12 +69,94 @@ pub fn wait_until_free(root: &Path) {
     {
         thread::sleep(Duration::from_millis(100));
     }
+    let _ = fs::remove_file(signal);
 }
 
 pub fn verified(root: &Root) -> bool {
     let Ok(cfg) = root.config() else { return false };
     fs::read(root.file(HELPER))
         .is_ok_and(|bytes| bytes == BINARY && cfg["desktop_sha256"] == state::sha256_hex(BINARY))
+}
+
+pub fn overlay(root: &Root) -> Value {
+    fs::read(root.state("overlay.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(b.strip_prefix(&[239, 187, 191]).unwrap_or(&b)).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn visible(root: &Root) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    // Sharing contention can make the path briefly inaccessible. Retry a
+    // missing heartbeat only, never a stale or explicitly hidden surface.
+    let mut v = overlay(root);
+    for _ in 0..6 {
+        if !v.is_null() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+        v = overlay(root);
+    }
+    if v["visible"] != true
+        || state::now_ms().abs_diff(v["heartbeat_ms"].as_u64().unwrap_or_default()) > 4000
+    {
+        return false;
+    }
+    let Some(pid) = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
+        return false;
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
+    let Some(hwnd) = v["hwnd"].as_i64().filter(|h| *h != 0) else {
+        return false;
+    };
+    let mut owner = 0;
+    // SAFETY: Windows validates the opaque HWND and writes one process ID.
+    unsafe {
+        if IsWindowVisible(hwnd as _) == 0
+            || GetWindowThreadProcessId(hwnd as _, &mut owner) == 0
+            || owner != pid
+        {
+            return false;
+        }
+    }
+    let mut image = [0u16; 32768];
+    let mut length = image.len() as u32;
+    // SAFETY: query-only handle, bounded UTF-16 output, handle always closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut length);
+        CloseHandle(handle);
+        if ok == 0 {
+            return false;
+        }
+    }
+    let path = String::from_utf16_lossy(&image[..length as usize]);
+    fs::canonicalize(path)
+        .is_ok_and(|p| fs::canonicalize(root.file(HELPER)).is_ok_and(|expected| expected == p))
+}
+#[cfg(not(windows))]
+pub fn visible(_: &Root) -> bool {
+    false
+}
+
+pub fn ready(root: &Root) -> bool {
+    let end = Instant::now() + Duration::from_secs(2);
+    while !visible(root) {
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    true
 }
 
 pub struct Desktop {
@@ -140,6 +226,7 @@ impl Desktop {
         name: &str,
         args: &Value,
         epoch: u64,
+        policy: &Value,
         cancel: &AtomicBool,
     ) -> Result<Value, String> {
         if cancel.load(Ordering::Acquire) {
@@ -164,7 +251,7 @@ impl Desktop {
                 );
             }
         }
-        let request = json!({"client":client,"op":name,"args":args,"epoch":epoch,
+        let request = json!({"mode":policy["mode"],"modeKey":policy["modeKey"],"modeIntegration":policy["modeIntegration"],"modeRevision":policy["modeRevision"],"modeSource":policy["modeSource"],"client":client,"op":name,"args":args,"epoch":epoch,
             "color":crate::colors::effective_color(root,client),
             "check_peer":self.monitor.enabled(),"protected":self.protected});
         let uncertain = if input {
@@ -183,7 +270,7 @@ impl Desktop {
         if let Some(end) = args["deadlineMs"].as_u64() {
             budget = budget.min(Duration::from_millis(end.saturating_sub(state::now_ms())));
         }
-        let deadline = Instant::now() + budget;
+        let mut deadline = Instant::now() + budget;
         loop {
             let reply = self.replies.recv_timeout(Duration::from_millis(60));
             if cancel.load(Ordering::Acquire) {
@@ -196,7 +283,18 @@ impl Desktop {
             if closed.load(Ordering::Acquire) || Instant::now() > deadline {
                 return Err(uncertain.into());
             }
+            let key = policy["modeKey"].as_str().unwrap_or_default();
+            let current = crate::policy::selected(root, key);
+            if crate::policy::suspended(root, key)
+                || current["mode"] != policy["mode"]
+                || current["modeSource"] != policy["modeSource"]
+            {
+                return Err("mode_changed: Reobserve. Do not repeat uncertain input.".into());
+            }
             match reply {
+                Ok(value) if value["reviewPending"] == true && policy["mode"] == "copilot" => {
+                    deadline = Instant::now() + budget;
+                }
                 Ok(value) if value["check_peer"] == true && input => {
                     // The helper is waiting before dispatch. Dropping it on
                     // refusal discards the review and its observation tokens.

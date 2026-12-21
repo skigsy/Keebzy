@@ -1,19 +1,28 @@
 // Controller lease, target identity, attribution and session lifecycle.
 import {connect} from 'node:net';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHmac,randomBytes} from 'node:crypto';
 import {readFileSync,existsSync} from 'node:fs';
 import path from 'node:path';
 import {homedir} from 'node:os';
 import {execFile} from 'node:child_process';
-import {profile} from './profile.mjs';
+import {profile,currentProfile} from './profile.mjs';
 import {promisify} from 'node:util';
 const root=profile?.controller;
 const config=root&&path.join(root,'desk','pipe');
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const run=promisify(execFile);
 const checkName=s=>/^[a-zA-Z0-9_-]{1,90}$/.test(s||'');
-const stops=new Set(['withdrawn','approval_timeout','approval_dismissed','stopped','input_busy','unattributed_source','approval_pending','expired','control_offline','blocked_target','sensitive_desktop','observe_first','owner_declined','approval_required','target_changed','identity_unavailable','interrupted','peer_control']);
+const stops=new Set(['permission_revoked','stale_adapter','passenger','mode_changed','withdrawn','approval_timeout','approval_dismissed','stopped','input_busy','unattributed_source','approval_pending','expired','control_offline','blocked_target','sensitive_desktop','observe_first','owner_declined','approval_required','target_changed','identity_unavailable','interrupted','peer_control']);
 export const client=randomUUID();
+const scopeKey=randomBytes(32);
+const scopeDigest=fields=>createHmac('sha256',scopeKey).update(JSON.stringify(fields)).digest('hex').slice(0,32);
+export function taskScope(run,target){
+ // No verified task or target means no reusable permission. Inputs and
+ // labels never leave this process. A different recipient changes the digest.
+ if(!runId(run)||!target?.subject||!target.operation||!Number.isSafeInteger(target.hwnd)||target.hwnd<=0||
+    !Number.isSafeInteger(target.pid)||target.pid<=0)return;
+ return scopeDigest([client,run,target.hwnd,target.pid,target.subject,target.operation]);
+}
 // Some Codex stdio launches filter T3's environment. A UUID can identify
 // a thread's session but authorizes nothing. Bind once per transport.
 export const threadField={type:'string',minLength:36,maxLength:36,pattern:'^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$',description:'Optional session label. Use only the current T3CODE_THREAD_ID from this task shell. Omit when unavailable.'};
@@ -70,6 +79,17 @@ export class WindowBindings{
      hwnd!==Number(request.window_id)||pid!==Number(request.pid))
    throw Error('Window identity changed during observation. Re-observe the requested PID and HWND.');
   const tokens=new Map(),snapshot=state.snapshot_id;
+  // Partial or ambiguous trees still carry risk hints, never a reusable
+  // permission. Omit volatile snapshot tokens from the keyed comparison.
+  const complete=state.elements_complete===true&&!state.truncated&&!request.query&&!request.since&&
+   typeof snapshot==='string'&&!!snapshot&&Array.isArray(state.elements);
+  const labels=new Map(),tokensSeen=new Set();
+  const canonical=label=>String(label??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+  const context=complete&&scopeDigest([session,state.app_name,state.window_title,state.elements.map(e=>{
+   const name=canonical(e.label);
+   labels.set(name,(labels.get(name)??0)+1);
+   return [e.element_index,e.role,e.depth,e.frame,e.label,e.value,e.checked,e.selected,e.expanded,e.enabled,e.automation_id,e.runtime_id];
+  })]);
   if(typeof snapshot==='string'&&snapshot.length<=500&&typeof state.tree_markdown==='string'){
    for(const line of state.tree_markdown.split('\n')){
     const match=/^\s*(?:[+~-]\s*)?\[(\d+)\]\s+(.+)/.exec(line);
@@ -78,8 +98,14 @@ export class WindowBindings{
   }
   for(const entry of state.elements??[]){
    const key=entry.element_token;
-   if(typeof key==='string'&&key.length>0&&key.length<=512)
-    tokens.set(key,{risk:clickRisk(entry.label),frame:entry.frame});
+   if(typeof key!=='string'||!key.length||key.length>512)continue;
+   if(tokensSeen.has(key))throw Error('Ambiguous window observation. Re-observe the exact control before input.');
+   tokensSeen.add(key);
+   const name=canonical(entry.label);
+   const unique=context&&entry.role==='Button'&&entry.enabled===true&&name&&labels.get(name)===1&&
+    Number.isSafeInteger(entry.element_index)&&entry.frame;
+   const subject=unique?scopeDigest([context,entry.element_index,entry.frame,entry.label]):undefined;
+   tokens.set(key,{risk:clickRisk(entry.label),frame:entry.frame,subject});
   }
   const key=JSON.stringify([session,pid,hwnd]);
   this.windows.delete(key);
@@ -106,9 +132,11 @@ export class WindowBindings{
    if(binding||(hwnd!=null&&hwnd!==item.hwnd)||(pid!=null&&pid!==item.pid)||
       (args.ui_tree_revision!=null&&item.revision!=null&&item.revision!==args.ui_tree_revision))mismatch();
    if(performance.now()-item.at>120000)continue;
-   const {risk,frame}=item.tokens.get(token);
+   const {risk,frame,subject}=item.tokens.get(token);
    const activation=/click/.test(name)||name==='press_key'&&/^(enter|return)$/i.test(args.key);
-   binding={hwnd:item.hwnd,pid:item.pid,risk:activation?risk:'',bounds:item.bounds,frame};
+   const exact=activation&&risk&&subject&&[args,defaults].every(a=>a.x==null&&a.y==null&&a.capture_id==null);
+   const operation=exact?scopeDigest([name,args.key,args.modifiers,args.button,args.click_count,args.delivery_mode??defaults.delivery_mode]):undefined;
+   binding={hwnd:item.hwnd,pid:item.pid,risk:activation?risk:'',bounds:item.bounds,frame,subject,operation};
   }
   if(!binding)throw Error('Missing or expired window observation. No input sent. Read get_window_state for this session again.');
   return binding;
@@ -158,11 +186,19 @@ function transact(pipe,data){
   socket.on('data',chunk=>{
    buf+=chunk;
    if(buf.length>4096)return finish(Error('Oversize reply'));
-   if(buf.includes('\n'))try{finish(null,JSON.parse(buf))}catch(e){finish(e)}
+   while(buf.includes('\n')){
+    const end=buf.indexOf('\n'),line=buf.slice(0,end);buf=buf.slice(end+1);
+    try{
+     const reply=JSON.parse(line);
+     if(reply.reviewPending===true){timer.refresh();continue}
+     return finish(null,reply);
+    }catch(e){return finish(e)}
+   }
   });
  });
 }
 export async function dispatch(data){
+ if(!currentProfile())return {result:'stale_adapter'};
  if(!installed||existsSync(path.join(root,'desk','recovery.blocked')))return {result:'control_offline'};
  try{
   const pipe=readFileSync(config,'utf8').trim();
@@ -187,6 +223,8 @@ export function check(reply){
   const reason=stops.has(reply?.result)?reply.result:'control_unavailable';
   if(reason==='approval_timeout'||reason==='approval_dismissed')
    throw Error('Keebzy '+reason+'. Approval '+(reason==='approval_timeout'?'timed out':'was dismissed')+'. No action sent for this request. Check state and ask before repeating the pending action.');
+  if(reason==='passenger')throw Error('Keebzy Passenger is read-only. Inspect existing windows, report findings, and do not attempt input.');
+  if(reason==='stale_adapter')throw Error('Keebzy adapter changed. Reconnect and verify previous effects before any input.');
   if(reason==='sensitive_desktop')
    throw Error('Keebzy sensitive_desktop. Full desktop image withheld because 1Password may be visible. Stop this capture. Do not retry or change drivers.');
   if(reason==='identity_unavailable')
@@ -211,12 +249,12 @@ export async function pause(route,all=false){
  if(!reply||!['stopped','ok'].includes(reply.result))return check(reply);
  return reply;
 }
-export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID()){
+export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task){
  const info=classify(name,args,route);
  // Chrome checks the actual focused document immediately before Enter.
  if(route==='Chrome'&&name==='press_key'&&/(^|[+])enter$/i.test(args.key))info.risk='';
  if(!info.risk&&riskHint)info.risk=riskHint;
- const base={route,id,action:checkName(name)?name:'tool',...info};
+ const base={route,id,task,action:checkName(name)?name:'tool',...info};
  if(route==='Cua'&&args.physicalPointer===true)base.physicalPointer=true;
  if(route==='Cua'&&Number.isSafeInteger(args.hwnd)&&Number.isSafeInteger(args.pid)&&args.hwnd>0&&args.pid>0){base.hwnd=args.hwnd;base.pid=args.pid}
  if(route==='Cua'&&args.session?.startsWith?.('tc-'))base.transfer=args.session;
@@ -227,11 +265,17 @@ export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomU
   throw error;
  }
  const options=check(reply);
+ if(!['passenger','copilot','autopilot'].includes(options.mode)||!options.modeKey||!options.modeIntegration||!options.authorizationEpoch){
+  await dispatch({op:'cancel',id,route});throw Error('Controller upgrade required. No input sent.');
+ }
+ if(options.mode==='passenger'&&(!info.observe||info.input)&&name!=='end_session'){
+  await dispatch({op:'cancel',id,route});check({result:'passenger'});
+ }
  let closed=false,polling=false,timer,subject=info.site;
  const verify=async()=>{
   if(closed)return;
   const reply=check(await dispatch({op:'poll',id,route}));
-  if(reply.generation!==options.generation)throw Error('Controller changed during dispatch. Stop and observe again.');
+  if(reply.authorizationEpoch!==options.authorizationEpoch||reply.generation!==options.generation||reply.mode!==options.mode||reply.modeKey!==options.modeKey||reply.modeSource!==options.modeSource)throw Error('Controller changed during dispatch. Stop and observe again.');
   if(reply.result==='show')onShow?.();
  };
  if(installed){
@@ -260,7 +304,7 @@ export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomU
   async end(ok){
    closed=true;clearInterval(timer);
    const r=await dispatch({op:ok?'leave':'failed',id,route,observe:info.observe});
-   if(ok&&check(r).generation!==options.generation)throw Error('Controller changed. Result withheld. Never replay.');
+   if(ok&&(check(r).generation!==options.generation||r.authorizationEpoch!==options.authorizationEpoch))throw Error('Controller changed. Result withheld. Never replay.');
   }};
 }
 // Run IDs are opaque and may contain colons. They are only compared in memory.

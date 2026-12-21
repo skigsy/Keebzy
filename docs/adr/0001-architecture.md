@@ -55,7 +55,7 @@ Browser-only mode has no native app, so the extension is the owner surface. Each
 
 - **Stop** comes from the popup, the Stop button on the in-page notice, or Esc on the tab the agent is working in while the notice is showing. Only real owner input (`isTrusted`) counts. There is no global hotkey without a native app.
 - **The hold survives** client restarts, host restarts and browser restarts. A Stop pressed while the app is unreachable is sent before anything else when the extension reconnects.
-- **Resume** happens through *Enable new work* in the popup, or through `resume_control` when the owner asks in a new message. Either way every client must observe again before its next action.
+- **Resume** happens through *Resume* in the popup, or through `resume_control` when the owner asks in a new message. Either way every client must observe again before its next action.
 - **Sensitive actions ask in a small extension window.** In this milestone that means typing into a payment field or submitting a payment form. Allow once proceeds. Deny, closing the window, the 60-second timeout, Stop and disconnection all leave the action unsent.
 
 ### Milestone 1 tools

@@ -17,7 +17,11 @@ internal sealed class ControlRequest {
     internal int caller;
     public string[] sites {get;set;}
     public string colorKey {get;set;}
-    internal string inventory;
+    internal string inventory,modeKey,modeIntegration;
+    internal ModePolicy policy;
+    internal Review review;
+    internal string decision;
+    public string task {get;set;}
     public string transfer {get;set;}
     public string scope {get;set;}
     public string turn {get;set;}
@@ -33,6 +37,11 @@ internal sealed class ControlRequest {
 }
 internal sealed class Work {
     internal string colorKey;
+    internal ControlRequest grant;
+    internal long activity;
+    internal bool completed;
+    internal ModePolicy policy;
+    internal string modeKey,modeIntegration;
     public string client, route, action, id, subject, risk, thread;
     public long hwnd, until, seq;
     public int pid;
@@ -44,8 +53,10 @@ internal sealed class Work {
 }
 internal sealed class Preferences {
     public bool reducedMotion, quiet, ask, compact;
-    public bool transfers=true;
+    public bool transfers=true,randomize=true,minimal;
+    public string monitor;
     public string color="Gold";
+    public Dictionary<string,string> sessionColors=new Dictionary<string,string>();
     public Dictionary<string,string> permissions=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
 }
 // A stopped unit the owner can resume: one agent thread on one route family, or one
@@ -118,6 +129,7 @@ internal sealed class ControlState {
         try {
             if(File.Exists(FileName("settings.json")))settings=new JavaScriptSerializer().Deserialize<Preferences>(File.ReadAllText(FileName("settings.json")));
             if(settings==null||settings.permissions==null)throw new InvalidDataException();
+            if(settings.sessionColors==null)settings.sessionColors=new Dictionary<string,string>();
             // Earlier releases also persisted a soft pause. Pausing no longer exists.
             if(File.Exists(FileName("hold"))){
                 if(File.ReadAllText(FileName("hold")).Trim()=="paused")File.Delete(FileName("hold"));
@@ -129,7 +141,7 @@ internal sealed class ControlState {
                 // 0.5.x files have no units, parked or gate.
                 if(scoped.units==null)scoped.units=new List<string>();
                 if(scoped.parked==null)scoped.parked=new List<Parked>();
-                if(scoped.parked.Count>64||scoped.parked.Any(p=>p==null||!Safe(p.client)||!(Unit(p.key)||p.key==p.client)))throw new InvalidDataException();
+                if(scoped.parked.Count>512||scoped.parked.Any(p=>p==null||!Safe(p.client)||!(Unit(p.key)||p.key==p.client)))throw new InvalidDataException();
                 foreach(var p in scoped.parked)if(p.thread!=null)clientThread[p.client]=p.thread;
                 sequence=scoped.parked.Count==0?0:scoped.parked.Max(p=>p.seq);
             }
@@ -145,7 +157,8 @@ internal sealed class ControlState {
     // An explicit permission edit invalidates outstanding observations and
     // handoffs without releasing the input seat while dispatch is draining.
     internal void PolicyChanged(){
-        generation=Guid.NewGuid().ToString("N");
+        CancelReviews(null);
+        NewGeneration();
         released.Clear();observeFirst.Add("*");
         foreach(var job in jobs.Values)job.siteChecked=false;
         Change();
@@ -154,7 +167,8 @@ internal sealed class ControlState {
     internal void Change(bool invalidateApproval=true){if(invalidateApproval)revision++;if(changed!=null)changed();}
     void Release(){seat=null;contenders.Clear();}
     internal void RevokeForPeer(){
-        generation=Guid.NewGuid().ToString("N");
+        CancelReviews(null);
+        NewGeneration();
         foreach(var j in jobs.Values){j.active=false;j.input=false;}
         Release();released.Clear();observeFirst.Add("*");Change();
     }
@@ -167,10 +181,10 @@ internal sealed class ControlState {
         return true;
     }
     internal void Hold(string why){
-        generation=Guid.NewGuid().ToString("N");
+        NewGeneration();
         if(why!="stopped"||hold=="stopped")return;
         try{Write("hold","stopped");Write("observe","1");}catch{valid=false;note="Storage error. Control locked.";}
-        probes.Clear();hold="stopped";note="Paused by owner";stoppedAt=Now;
+        CancelReviews(null);probes.Clear();hold="stopped";note="Paused by owner";stoppedAt=Now;
         var next=scoped.Copy();
         foreach(var j in jobs.Values.Concat(contenders.Values).OrderBy(j=>FirstSeen(j.client)))Park(next,j.client,j.route,j.source,j.active?DeskProjection.Activity(j):"");
         foreach(var j in jobs.Values){j.active=false;j.input=false;}
@@ -192,6 +206,26 @@ internal sealed class ControlState {
         if(!clientThread.TryGetValue(client??"",out thread)||!Guid.TryParseExact(thread,"D",out g))return "";
         return thread.ToLowerInvariant()+"|"+Family(route);
     }
+    // Keep scoped stops independent. Restart and global permission changes
+    // fence every scope, including a session stopped and resumed between polls.
+    readonly Dictionary<string,string> authorizationEpochs=new Dictionary<string,string>();
+    void NewGeneration(){
+        generation=Guid.NewGuid().ToString("N");
+        authorizationEpochs.Clear();
+    }
+    internal string AuthorizationEpoch(string client,string route){
+        string unit=UnitOf(client,route),epoch;
+        return authorizationEpochs.TryGetValue(unit!=""?unit:client??"",out epoch)?epoch:generation;
+    }
+    internal bool BrowserReview(Review r){
+        string client=r.managedClient;
+        if(!valid||!Safe(client)||IsStopped(client,"Chrome")||r.authorizationEpoch!=AuthorizationEpoch(client,"Chrome"))return false;
+        var source=SourceOf(client);
+        if(source==Sources.Unknown||r.modeIntegration!=source.id||r.modeKey!=AgentKey(source,client))return false;
+        if(r.granted)return DisplayPolicy(r.modeKey,r.modeIntegration).mode=="copilot";
+        return jobs.Values.Any(j=>j.active&&j.client==client&&j.modeKey==r.modeKey&&j.modeIntegration==r.modeIntegration&&
+            j.route=="Chrome"&&j.until>=Now&&j.policy!=null&&j.policy.mode=="copilot");
+    }
     static string UnitOf(ControlRequest r){
         Guid g;
         return r!=null&&r.client!="workstation"&&Guid.TryParseExact(r.thread??"","D",out g)?r.thread.ToLowerInvariant()+"|"+Family(r.route):"";
@@ -204,7 +238,7 @@ internal sealed class ControlState {
             if(!String.IsNullOrEmpty(last)&&String.IsNullOrEmpty(existing.last))existing.last=Clean(last,120);
             return;
         }
-        if(next.parked.Count>=64)return;
+        if(next.parked.Count>=512)return;
         string thread;clientThread.TryGetValue(client,out thread);
         if(String.IsNullOrEmpty(last)){
             var activeJob=jobs.Values.FirstOrDefault(j=>j.client==client&&j.active);
@@ -247,7 +281,6 @@ internal sealed class ControlState {
     // Owner Stop on one listed route.
     internal void StopSession(string client){StopSession(client,null);}
     internal void StopSession(string client,string route){
-        generation=Guid.NewGuid().ToString("N");
         if(String.IsNullOrEmpty(client))return;
         var source=SourceOf(client);
         if(route==null)route=jobs.Values.Concat(contenders.Values).Where(j=>j.client==client).Select(j=>j.route).FirstOrDefault()??"Desktop";
@@ -266,10 +299,23 @@ internal sealed class ControlState {
         try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));Write("observe","1");}
         catch{Hold("stopped");return;}
         scoped=next;stoppedAt=Now;
+        authorizationEpochs[unit!=""?unit:client]=Guid.NewGuid().ToString("N");
         probes.Clear();
-        foreach(var j in jobs.Values.Where(j=>j.client==client)){j.active=false;j.input=false;}
-        if(seat!=null&&seat.StartsWith(client+".",StringComparison.Ordinal))seat=null;
-        foreach(var k in contenders.Keys.Where(k=>k.StartsWith(client+".",StringComparison.Ordinal)).ToList())contenders.Remove(k);
+        // One thread can hold several transport connections in this family.
+        // Fence admitted jobs and pending decisions on all of them, even when
+        // Stop and Resume both land before the next poll.
+        var affected=new HashSet<string>{client};
+        if(unit!="")foreach(var j in jobs.Values.Concat(contenders.Values).Concat(waiting.Values).Concat(grants.Values))
+            if(UnitOf(j.client,j.route)==unit)affected.Add(j.client);
+        foreach(var c in affected){
+            CancelReviews(c);
+            released.Remove(c);observeFirst.Add(c);
+        }
+        foreach(var j in jobs.Values.Where(j=>affected.Contains(j.client))){
+            j.active=false;j.input=false;
+            if(seat==j.Key)seat=null;
+        }
+        foreach(var k in contenders.Where(x=>affected.Contains(x.Value.client)).Select(x=>x.Key).ToList())contenders.Remove(k);
         note=source.name+" "+(unit!=""?Family(route)+" ":"")+"stopped";Change();
         if(notify!=null)notify(note);
     }
@@ -284,7 +330,7 @@ internal sealed class ControlState {
     // unit, and anything new, stays stopped. When nothing remains stopped, all clears.
     internal string ResumeUnit(string key,string reason){
         if(ReconcileStop())return "stopped";
-        generation=Guid.NewGuid().ToString("N");
+        if(hold!="")NewGeneration();
         if(!valid||pending!="")return "approval_pending";
         if(String.IsNullOrEmpty(key))return "invalid_request";
         var next=scoped.Copy();
@@ -321,7 +367,11 @@ internal sealed class ControlState {
             if(File.Exists(FileName("hold")))File.Delete(FileName("hold"));
         }catch{valid=false;note="Storage error. Control locked.";Change();return "storage_error";}
         scoped=done?new SessionHolds():next;hold="";
-        released.Remove(client);observeFirst.Add("*");probes.Clear();
+        authorizationEpochs[key]=Guid.NewGuid().ToString("N");
+        released.Remove(client);observeFirst.Add(client);probes.Clear();
+        if(Unit(key))foreach(var c in clientThread.Where(x=>x.Value==key.Split('|')[0]).Select(x=>x.Key)){
+            released.Remove(c);observeFirst.Add(c);
+        }
         note=reason;Change();
         return "ok";
     }
@@ -343,14 +393,15 @@ internal sealed class ControlState {
     // Resume All: the owner's local control clears every stop.
     internal void Resume(string reason="Ready for a fresh observation"){
         if(ReconcileStop())return;
-        generation=Guid.NewGuid().ToString("N");
+        NewGeneration();
         if(!valid||pending!="")return;
         Write("observe","1");File.Delete(FileName("hold"));File.Delete(FileName("sessions.json"));
-        scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();
+        CancelReviews(null);scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();
         released.Clear();observeFirst.Add("*");hold="";jobs.Clear();firstSeen.Clear();note=reason;Change();
     }
     internal void Expire(long now){
         ReconcileStop();
+        foreach(var w in waiting.Values)w.until=now+8000;
         foreach(var id in probes.Where(p=>now-p.Value.started>=5000).Select(p=>p.Key).ToList())probes.Remove(id);
         // The approval dialog pumps timer ticks. Dropping an unrelated waiting
         // row must refresh the roster without revoking the pending decision.
@@ -475,13 +526,111 @@ internal sealed class ControlState {
         if(r.site.Length>512||!Uri.TryCreate(r.site,UriKind.Absolute,out url)||!(url.Scheme=="http"||url.Scheme=="https")||url.UserInfo!="")return "";
         return url.GetLeftPart(UriPartial.Authority);
     }
-    internal string Permit(string subject,string risk,Work job){
+    internal string ModeFile {get{return FileName("modes.json");}}
+    internal bool ownerQueue;
+    internal readonly Dictionary<ControlRequest,Work> waiting=new Dictionary<ControlRequest,Work>();
+    readonly Dictionary<ControlRequest,Work> grants=new Dictionary<ControlRequest,Work>();
+    internal IEnumerable<Review> Reviews {
+        get{return waiting.Keys.Where(r=>r.decision==null).Concat(grants.Keys).Select(r=>r.review);}
+    }
+    internal bool Choose(Review review,string choice){
+        var r=waiting.Keys.Concat(grants.Keys).FirstOrDefault(q=>q.review==review);
+        if(r==null)return false;
+        // Active leases keep the grant reference until completion. Removing
+        // the grant blocks their next poll without releasing the physical seat.
+        if(choice=="revoke")return grants.Remove(r);
+        if(r.decision!=null||!waiting.ContainsKey(r))return false;
+        r.decision=choice;
+        return true;
+    }
+    bool Revoked(Work job){return job!=null&&job.grant!=null&&!grants.ContainsKey(job.grant);}
+    internal void AdmitGrant(ControlRequest r,Work job){
+        if(r.review==null||!r.review.task||r.decision!="all")return;
+        grants[r]=job;job.grant=r;r.review.granted=true;
+    }
+    internal void CancelReviews(string client,string key=null){
+        foreach(var r in waiting.Keys.Where(q=>client==null||q.client==client&&(key==null||q.id==key)).ToList()){
+            r.decision="interrupted";waiting.Remove(r);
+        }
+        foreach(var r in grants.Keys.Where(q=>client==null||q.client==client&&(key==null||q.id==key)).ToList())grants.Remove(r);
+    }
+    internal void Disconnect(ControlRequest r){
+        if(r!=null&&waiting.Remove(r)){r.decision="interrupted";Change(false);}
+    }
+    internal string AgentKey(Source source,string client){
+        string thread=ThreadOf(client);
+        return String.IsNullOrEmpty(thread)?"client:"+client:source.id+":"+thread;
+    }
+    static bool Changed(ModePolicy a,ModePolicy b){
+        return a!=null&&(!b.valid||a.mode!=b.mode||a.source!=b.source);
+    }
+    readonly Dictionary<string,ModePolicy> displayPolicies=new Dictionary<string,ModePolicy>();
+    // This cache is display-only. Handle reads the policy on every gate.
+    internal ModePolicy DisplayPolicy(string key,string integration){
+        ModePolicy policy;
+        string id=key+"|"+integration;
+        if(!displayPolicies.TryGetValue(id,out policy)){
+            if(displayPolicies.Count>=512)displayPolicies.Clear();
+            displayPolicies[id]=policy=ModePolicy.Read(ModeFile,key,integration);
+        }
+        return policy;
+    }
+    internal void CheckModes(){
+        displayPolicies.Clear();
+        foreach(var w in jobs.Values.Concat(waiting.Values).Concat(grants.Values).Distinct().ToList()){
+            if(w.modeKey==null)continue;
+            if(!Changed(w.policy,ModePolicy.Read(ModeFile,w.modeKey,w.modeIntegration)))continue;
+            CancelReviews(w.client);released.Remove(w.client);observeFirst.Add(w.client);w.siteChecked=false;
+            if(w.active)w.policy=new ModePolicy(); // fence the lease even if the mode changes back
+        }
+    }
+    static readonly HashSet<string> ReadOnlyChrome=new HashSet<string>{
+        "list_pages","take_snapshot","screenshot","take_screenshot","wait_for","get_browser_state","list_frames","get_page_state"};
+    static readonly HashSet<string> ReadOnlyCua=new HashSet<string>{
+        "list_windows","get_window_state","get_desktop_state","get_accessibility_tree","get_screen_size","list_apps"};
+    static readonly HashSet<string> ReadOnlyDesktop=new HashSet<string>{
+        "list_windows","list_monitors","ui_tree","screenshot","guard_status","list_dir","read_file"};
+    static bool Inspection(ControlRequest r){
+        if(r.input||r.physicalPointer)return false;
+        if(r.action=="end_session")return true;
+        return r.route=="Chrome"?r.observe&&ReadOnlyChrome.Contains(r.action):
+            r.route=="Cua"?r.observe&&ReadOnlyCua.Contains(r.action):r.route=="Desktop"&&ReadOnlyDesktop.Contains(r.action);
+    }
+    string ReviewAction(ControlRequest r,Work job,string subject,string risk){
+        string scope=(job.action??r.action??"Requested access")+" / "+risk;
+        bool task=r.route=="Cua"&&r.op=="enter"&&r.hwnd!=0&&r.pid>0&&Regex.IsMatch(r.task??"",@"\A[a-f0-9]{32}\z");
+        if(task&&r.review==null){
+            var match=grants.Keys.FirstOrDefault(q=>q.client==r.client&&q.task==r.task&&q.modeKey==r.modeKey&&q.modeIntegration==r.modeIntegration&&
+                q.hwnd==r.hwnd&&q.pid==r.pid&&q.action==r.action&&q.review.destination==subject&&q.review.action==scope);
+            if(match!=null){job.grant=match;return "ok";}
+        }
+        if(r.review!=null){
+            if(r.review.destination!=subject||r.review.action!=scope||!waiting.ContainsKey(r))return "interrupted";
+            if(r.decision==null)return "owner_pending";
+            waiting.Remove(r);
+            if(r.review.standing&&(r.decision=="remember"||r.decision=="block")){
+                settings.permissions[subject]=r.decision=="remember"?"allow":"block";
+                if(r.decision=="block")PolicyChanged();
+                Save();
+                return r.decision=="remember"?"ok":"blocked_target";
+            }
+            return r.decision=="once"||r.decision=="all"&&task?"ok":r.decision=="deny"?"owner_declined":"interrupted";
+        }
+        if(waiting.Values.Any(w=>w.Key==job.Key))return "approval_pending";
+        r.review=new Review{id=Guid.NewGuid().ToString("N"),modeKey=r.modeKey,modeIntegration=r.modeIntegration,client=r.client,
+            destination=subject,action=scope,kind="desktop",task=task,
+            standing=!task&&risk=="Access"&&(subject.StartsWith("https://",StringComparison.Ordinal)||subject.StartsWith("http://",StringComparison.Ordinal)||Path.IsPathRooted(subject))};
+        if(seat==job.Key)seat=null;
+        contenders.Remove(job.Key);
+        waiting.Add(r,job);Seen(job.client,job.source);Change(false);
+        return "owner_pending";
+    }
+    internal string Permit(string subject,string risk,Work job,ControlRequest request=null){
         string decision="";
         if(subject!=""&&settings.permissions.TryGetValue(subject,out decision)&&decision=="block")return "blocked_target";
         if(job.route=="Desktop"&&job.action=="Reading screen"&&settings.permissions.Any(p=>p.Value=="block"&&Path.IsPathRooted(p.Key)))return "blocked_target";
-        // A label or shortcut is not evidence of a transaction. The T3 agent owns
-        // action authorization. Keep this at the desk so existing MCP clients agree.
-        bool inferred=(job.route=="Chrome"||job.route=="Cua")&&risk=="possible_submit";
+        // Browser worker separately binds consequential operations to the observed target.
+        bool inferred=job.route=="Chrome"&&risk=="possible_submit";
         // Cua distinguishes text locally. The enrolled Workstation clipboard_set
         // accepts only Unicode text. Never infer the format of an older Cua call.
         bool workstation=job.route=="Desktop"&&job.client=="workstation";
@@ -495,7 +644,7 @@ internal sealed class ControlState {
         bool sensitive=(!textWrite&&(risk=="clipboard"||risk=="paste"||risk=="upload"||risk=="download"))||
             (settings.transfers&&!inferred&&!textWrite&&!String.IsNullOrEmpty(risk));
         if(!sensitive&&(!settings.ask||decision=="allow"))return "ok";
-        if(askOwner==null||pending!="")return "approval_required";
+
         // Never open a prompt over a peer's session. Ask once it has ended.
         if(Peer!="")return "peer_control";
         if(subject==""){
@@ -503,6 +652,12 @@ internal sealed class ControlState {
             if(settings.permissions.TryGetValue(subject,out decision)&&decision=="block")return "blocked_target";
             if(!sensitive&&decision=="allow")return "ok";
         }
+        if(request!=null&&request.policy!=null){
+            if(request.policy.mode=="autopilot")return "ok";
+            if(request.policy.mode=="passenger")return "blocked_target";
+            if(ownerQueue)return ReviewAction(request,job,subject,sensitive?risk:"Access");
+        }
+        if(askOwner==null||pending!="")return "approval_required";
         pendingSource=job.source;pending=subject;deciding=job.client+"."+job.id;pendingAction=job.action;pendingRisk=sensitive?risk:"Access";long before=revision;
         try{
             string answer=askOwner(subject,sensitive?risk:"Access",job.action);
@@ -547,7 +702,7 @@ internal sealed class ControlState {
     void Arrive(ControlRequest r,Source source){
         if(source==Sources.Unknown||!Safe(r.client))return;
         string unit=UnitOf(r),key=unit!=""?unit:r.client;
-        if(scoped.parked.Any(p=>p.key==key)||scoped.parked.Count>=64)return;
+        if(scoped.parked.Any(p=>p.key==key)||scoped.parked.Count>=512)return;
         var next=scoped.Copy();
         Seen(r.client,source);
         if(hold==""){
@@ -567,7 +722,7 @@ internal sealed class ControlState {
     readonly Dictionary<string,Handoff> offers=new Dictionary<string,Handoff>();
     bool Live(Handoff offer){
         string image;long created;
-        return Sources.Describe((uint)offer.caller,out image,out created)&&created==offer.created&&offer.epoch==generation&&offer.until>Now&&hold==""&&valid&&
+        return Sources.Describe((uint)offer.caller,out image,out created)&&created==offer.created&&offer.epoch==AuthorizationEpoch(offer.browser,"Chrome")&&offer.until>Now&&hold==""&&valid&&
             !IsHeldBrowser(offer.browser);
     }
     bool IsHeldBrowser(string client){
@@ -584,7 +739,7 @@ internal sealed class ControlState {
                offers.Count>=32||offers.ContainsKey(r.transfer))return "withdrawn";
             string image;long created;
             if(r.caller<=0||!Sources.Describe((uint)r.caller,out image,out created))return "withdrawn";
-            offers[r.transfer]=new Handoff{caller=r.caller,created=created,browser=r.client,thread=ThreadOf(r.client),epoch=generation,until=Now+120000};
+            offers[r.transfer]=new Handoff{caller=r.caller,created=created,browser=r.client,thread=ThreadOf(r.client),epoch=AuthorizationEpoch(r.client,"Chrome"),until=Now+120000};
             return "ok";
         }
         if(!offers.TryGetValue(r.transfer,out link))return "withdrawn";
@@ -606,12 +761,24 @@ internal sealed class ControlState {
         string key=r.client+"."+r.id;
         Work item; jobs.TryGetValue(key,out item);
         if(r.thread!=null&&ThreadOf(r.client)!=null&&!String.Equals(r.thread,ThreadOf(r.client),StringComparison.OrdinalIgnoreCase))return "unattributed_source";
-        Bind(r);
+        if(source!=Sources.Unknown&&r.op!="witness"&&(SourceOf(r.client)==Sources.Unknown||SourceOf(r.client)==source)){
+            Bind(r);
+            if(!String.IsNullOrEmpty(r.thread)&&ThreadOf(r.client)==null&&r.client!="workstation")return "unattributed_source";
+        }
+        var bound=r.op=="witness"&&item!=null?item.source:source;
+        if(r.op!="witness"&&r.op!="stop"&&SourceOf(r.client)!=Sources.Unknown&&SourceOf(r.client)!=source)return "unattributed_source";
+        r.modeKey=AgentKey(bound,r.client);
+        r.modeIntegration=bound.id;
+        var policy=ModePolicy.Read(ModeFile,r.modeKey,r.modeIntegration);
+        if(r.review!=null&&Changed(r.policy,policy))return "mode_changed";
+        r.policy=policy;
         // A native witness has no launcher thread. Use the enrollment bound at enter.
-        string unit=r.op=="witness"?UnitOf(r.client,r.route):UnitOf(r);
+        string unit=UnitOf(r.client,r.route);
         if(r.op=="stop"){Hold("stopped");return hold;}
         if(r.op=="withdraw")return Transfer(r,source,item);
         if(r.op=="enter"&&r.route=="Chrome"&&r.action=="desktop_handoff"&&String.IsNullOrEmpty(ThreadOf(r.client)))return "unattributed_source";
+        if(source!=Sources.Unknown&&(r.op=="failed"||r.op=="cancel"||r.op=="finish"))
+            CancelReviews(r.client,r.op=="finish"||r.route=="Cua"?null:r.id);
         if(r.op=="failed"&&source!=Sources.Unknown&&r.route=="Chrome"&&deciding==key&&item!=null&&item.source==source){
             // The requesting MCP client disconnected during the site prompt.
             jobs.Remove(key);Change();return "withdrawn";
@@ -622,7 +789,16 @@ internal sealed class ControlState {
             return "ok";
         }
         if(!valid)return "stopped";
-        if(r.op=="gate")return hold==""?"ok":"stopped";
+        if(r.op=="gate"){
+            if(hold!="")return "stopped";
+            if(source==Sources.Unknown){
+                // The native health probe has no agent identity. It may see
+                // running/stopped, never a client mode or a usable grant.
+                r.policy=new ModePolicy();r.modeKey=null;r.modeIntegration=null;
+                return r.client=="keebzy-host"?"ok":"unattributed_source";
+            }
+            return valid&&policy.valid?"ok":"mode_changed";
+        }
         // Chat pause_control: twin of resume_control. Scope "all" pauses everyone; default pauses own agent.
         if(r.op=="pause_control"){
             if(r.scope=="all"){
@@ -645,6 +821,7 @@ internal sealed class ControlState {
         }
         // An agent resumes only its own unit, after the owner directs it in chat.
         if(r.op=="resume"){
+            if(policy.mode=="passenger")return "passenger";
             if(source==Sources.Unknown)return "unattributed_source";
             if(!valid||pending!="")return "approval_pending";
             if(hold==""&&Scoped(r.client,source,unit)=="")return "ok";
@@ -662,6 +839,15 @@ internal sealed class ControlState {
         string scope=Scoped(r.client,source,unit);
         if(scope!=""&&r.op!="leave"&&r.op!="failed"&&r.op!="finish"){if(r.op=="enter"||r.op=="target")Arrive(r,source);return scope;}
         if(source==Sources.Unknown&&(r.op=="enter"||r.op=="target"))return "unattributed_source";
+        if(r.op=="enter"||r.op=="target"||r.op=="poll"||r.op=="witness"||r.op=="offer"){
+            if(!policy.valid)return "mode_changed";
+            if(Revoked(item))return "permission_revoked";
+            if(item!=null&&r.op!="enter"&&(Changed(item.policy,policy)||item.source!=bound||item.modeKey!=r.modeKey)){
+                CancelReviews(r.client);return "mode_changed";
+            }
+            if(policy.mode=="passenger"&&((r.op=="enter"||r.op=="target")&&!Inspection(r)||r.op=="offer"))return "passenger";
+            if(r.decision=="interrupted")return "interrupted";
+        }
         if(pending!=""&&!((r.op=="poll"||(r.op=="witness"&&r.sites==null&&String.IsNullOrEmpty(r.site)))&&deciding==key))return "approval_pending";
         // Typed command and file reads already have Workstation policy. They are not desktop input.
         if(r.route=="Desktop"&&r.op=="enter"&&!settings.ask&&
@@ -672,7 +858,9 @@ internal sealed class ControlState {
             contenders.Remove(key);if(seat==key)seat=null;return "ok";
         }
         if(r.op=="finish"){
-            foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList())jobs.Remove(k);
+            foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList()){
+                jobs[k].completed=true;jobs[k].until=Now+480;
+            }
             foreach(string k in contenders.Keys.Where(k=>k.StartsWith(r.client+".",StringComparison.Ordinal)).ToList())contenders.Remove(k);
             if(seat!=null&&!jobs.ContainsKey(seat))seat=null;
             Forget();
@@ -702,11 +890,13 @@ internal sealed class ControlState {
             if(item==null){Forget();Change();return "expired";}
             if(item.transfer!=null&&item.action=="end session")offers.Remove(item.transfer);
             item.active=false;item.input=false;item.until=Now+20000;
+            if(r.op=="failed")item.activity=-Math.Abs(item.activity);
             // The adapter withholds the response until the final desk check.
             if(r.op=="leave"&&item.fullDisplay&&privateDesktop()){
                 jobs.Remove(key);Forget();Change();return "sensitive_desktop";
             }
-            if(r.op=="leave"&&r.observe)released.Add(r.client);
+            if(r.op=="leave"&&Revoked(item)){Change();return "permission_revoked";}
+            if(r.op=="leave"&&r.observe&&!Changed(item.policy,policy))released.Add(r.client);
             if(r.op=="failed"){note="Action needs attention";if(notify!=null)notify(note);}
             Change();return "ok";
         }
@@ -724,7 +914,7 @@ internal sealed class ControlState {
                     var origin=Site(new ControlRequest{site=site});
                     string decision;
                     settings.permissions.TryGetValue(origin,out decision);
-                    bits.Append(origin!=""&&decision!="block"&&(!settings.ask||decision=="allow")?'1':'0');
+                    bits.Append(origin!=""&&decision!="block"&&(!settings.ask||decision=="allow"||policy.mode=="autopilot")?'1':'0');
                 }
                 r.inventory=bits.ToString();
             }
@@ -736,21 +926,22 @@ internal sealed class ControlState {
                 if(decision=="block")return "blocked_target";
                 if(r.observe){
                     // Inventory never opens one approval per tab.
-                    if(settings.ask&&decision!="allow")return "blocked_target";
+                    if(settings.ask&&decision!="allow"&&policy.mode!="autopilot")return "blocked_target";
                 }else if(item.subject!=origin||!item.siteChecked){
-                    var outcome=Permit(origin,null,item);
+                    var outcome=Permit(origin,null,item,r);
                     if(outcome!="ok")return outcome;
                     if(!item.active||!jobs.ContainsKey(key)||item.until<Now)return "expired";
                     item.subject=origin;item.siteChecked=true;
                 }
             }
+            if(r.op=="witness"&&item.input&&waiting.Values.Contains(item))return "approval_pending";
             item.until=Now+8000;
             if(show==r.client){show="";return "show";}
             return "ok";
         }
         if((r.op!="enter"&&r.op!="target")||!Safe(r.action))return "invalid_request";
-        if(observeFirst.Contains("*")&&!released.Contains(r.client)&&!r.observe)return "observe_first";
-        if(r.op=="target"&&item==null)return "expired";
+        if((observeFirst.Contains("*")||observeFirst.Contains(r.client))&&!released.Contains(r.client)&&!r.observe)return "observe_first";
+        if(r.op=="target"&&(item==null||!item.active||item.until<Now))return "expired";
         string subject;
         if(r.hwnd!=0){
             string status=WindowIdentity(r.hwnd,r.pid,out subject);
@@ -768,15 +959,19 @@ internal sealed class ControlState {
         // to end without queueing anything; observation continues. Not an owner hold.
         if((physical||r.input)&&Peer!="")return "peer_control";
         if(physical&&!SeatFree(key))return Contend(r,source,key);
+        if(r.op=="enter"&&item!=null&&item.active&&Changed(item.policy,policy))return "mode_changed";
+        if(r.op=="target"&&item!=null&&item.route!=r.route)return "unattributed_source";
         if(item==null)item=new Work{client=r.client,route=r.route,id=r.id,thread=r.thread};
         item.source=source;
+        item.modeKey=r.modeKey;item.modeIntegration=r.modeIntegration;item.policy=policy;
+        item.completed=false;item.activity=++sequence;
         if(r.route=="Chrome"&&r.colorKey!=null&&Regex.IsMatch(r.colorKey,@"\A[a-f0-9]{64}\z"))item.colorKey=r.colorKey;
         item.action=Friendly(r.action);item.subject=subject;item.risk=r.risk;
         item.transfer=r.transfer;
         item.physicalPointer=r.physicalPointer;
         item.hwnd=r.hwnd;item.pid=r.pid;
         if(r.op=="target"||subject!=""||!String.IsNullOrEmpty(r.risk)||r.route=="Desktop"||r.route=="Cua"){
-            string outcome=Permit(subject,r.risk,item);
+            string outcome=Permit(subject,r.risk,item,r);
             if(outcome!="ok")return outcome;
             if(r.hwnd!=0){
                 string current;
@@ -801,6 +996,7 @@ internal sealed class ControlState {
         foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList())jobs.Remove(k);
         item.active=true;item.input=r.input;item.until=Now+Math.Max(8000,r.route=="Desktop"?125000:8000);
         item.seq=FirstSeen(r.client);
+        AdmitGrant(r,item);
         jobs[key]=item;note=item.Label;Change();return hold==""?"ok":hold;
     }
 }

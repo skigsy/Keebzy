@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -56,40 +57,98 @@ static class StandardRenders {
         using(var overlay=(Form)New("Overlay",false)){
             Set(overlay,"scale",s);
             var crew=(IList)Field(overlay,"shown");
-            for(int i=0;i<3;i++){
+            Save((Bitmap)Call(overlay,"Draw"),"idle"+suffix);
+            for(int i=0;i<100;i++){
                 var a=New("Overlay+Agent");
-                Set(a,"label",new[]{"Claude","Codex","Orca"}[i]);
-                Set(a,"route",i==1?"desktop":"browser");
-                Set(a,"color",new[]{"orange","blue","green"}[i]);
-                Set(a,"action",new[]{"Filling","Editing","Reading"}[i]);
-                Set(a,"target",new[]{"New project","Solstice budget.xlsx","Schedule"}[i]);
-                Set(a,"busy",true);Set(a,"custom",true);
-                Set(a,"key",new string((char)('a'+i),64));crew.Add(a);
+                Set(a,"label",new[]{"Claude","Codex","Orca","Gemini"}[i%4]+(i>3?" "+(i+1):""));
+                Set(a,"route",i%4==1?"desktop":"browser");
+                Set(a,"color",new[]{"orange","blue","green","purple","red","yellow","cyan","pink"}[i%8]);
+                Set(a,"action",new[]{"Filling","Editing","Reading"}[i%3]);
+                Set(a,"target",new[]{"New project","Solstice budget.xlsx","Schedule"}[i%3]);
+                Set(a,"busy",true);Set(a,"custom",true);Set(a,"paused",i==2);
+                Set(a,"key",i.ToString("x64"));Set(a,"session",Guid.NewGuid().ToString());Set(a,"integration","T3 Code");
+                crew.Add(a);
+                if(!new[]{1,4,7,10,50,100}.Contains(crew.Count))continue;
+                Call(overlay,"Assign");
+                Require(crew.Cast<object>().Select(item=>((Color)Field(item,"ink")).ToArgb()).Distinct().Count()==crew.Count,"duplicate colors");
+                Save((Bitmap)Call(overlay,"Draw"),"faces-"+crew.Count+suffix);
+                if(crew.Count==4){
+                    Set(overlay,"selected",Field(crew[0],"session"));Set(overlay,"expanded",true);
+                    Save((Bitmap)Call(overlay,"Draw"),"roster"+suffix);
+                    Set(overlay,"settings",true);Save((Bitmap)Call(overlay,"Draw"),"settings"+suffix);
+                    Set(overlay,"settings",false);Set(overlay,"expanded",false);Set(overlay,"selected","");
+                }
+                var seen=new System.Collections.Generic.HashSet<object>();
+                for(int turn=0;turn<crew.Count;turn++){
+                    Set(overlay,"turn",turn);
+                    var faces=(IList)Call(overlay,"Faces");
+                    Require(faces.Count<=7,"overflow");
+                    foreach(var face in faces)seen.Add(face);
+                }
+                Require(seen.Count==crew.Count,"unreachable face");
             }
-            using(var settings=(Form)New("Overlay+Settings",overlay,s))Capture(settings,"settings"+suffix);
-            Set(overlay,"expanded",true);
-            Set(overlay,"picker",new string('b',64));
-            Save((Bitmap)Call(overlay,"Draw"),"roster"+suffix);
-            Set(overlay,"expanded",false);Set(overlay,"stopped",true);
+            Set(crew[78],"pointer",true);
+            var queue=Field(overlay,"queue");var items=(IList)Field(queue,"items");
+            for(int i=0;i<10;i++){
+                var r=New("Review");Set(r,"id",Guid.NewGuid().ToString("N"));Set(r,"snapshot","fixture");
+                Set(r,"modeKey",Field(crew[i],"session"));Set(r,"modeIntegration","T3 Code");
+                Set(r,"client",Field(crew[i],"label"));Set(r,"action","Delete skill");Set(r,"operation","delete");
+                Set(r,"origin","example.test");Set(r,"destination","Demo profile");
+                Set(r,"kind","delete");Set(r,"collection","Skills");
+                Set(r,"items",Enumerable.Range(1,38).Select(n=>"Sample skill "+n).ToArray());
+                Set(r,"remaining",38);items.Add(r);Set(crew[i],"review",r);
+                if(i==0)Save((Bitmap)Call(overlay,"Draw"),"pending"+suffix);
+            }
+            Require(((IList)Call(overlay,"Faces")).Contains(crew[78]),"lost pointer");
+            Save((Bitmap)Call(overlay,"Draw"),"pending-many"+suffix);
+            Call(queue,"Open");Set(overlay,"reviewing",true);Set(overlay,"expanded",true);
+            Save((Bitmap)Call(overlay,"Draw"),"queue"+suffix);
+            Set(overlay,"review",Field(items[0],"id"));
+            Save((Bitmap)Call(overlay,"Draw"),"review"+suffix);
+            var heading=queue.GetType().GetMethod("Heading",BindingFlags.Static|BindingFlags.NonPublic);
+            var choices=(IList)Field(queue,"hits");
+            Func<string,bool> hasChoice=action=>choices.Cast<object>().Any(h=>
+                Equals(h.GetType().GetProperty("Value").GetValue(h,null),action+":"+Field(items[0],"id")));
+            Require(Equals(heading.Invoke(null,new[]{items[0]}),"Delete 38 skills?")&&hasChoice("all"),"missing named delete count");
+            var message=items[1];
+            Set(message,"action","Send");Set(message,"operation","send");Set(message,"collection","");
+            Set(message,"items",new[]{"Budget.pdf","Overview.pdf"});Set(message,"remaining",1);
+            Set(message,"task",true);Set(message,"destination","owner@example.test");
+            Set(overlay,"review",Field(message,"id"));
+            Save((Bitmap)Call(overlay,"Draw"),"review-message"+suffix);
+            var actions=choices.Cast<object>().Select(h=>(string)h.GetType().GetProperty("Value").GetValue(h,null)).ToArray();
+            Require(Equals(heading.Invoke(null,new[]{message}),"Send one message with 2 attachments?")&&
+                actions.Contains("once:"+Field(message,"id"))&&!actions.Any(x=>x.StartsWith("all:")),"one message became a batch");
+            Set(overlay,"review",Field(items[0],"id"));
+            Set(overlay,"details",true);
+            using(var bmp=(Bitmap)Call(overlay,"Draw"))Require((int)Field(queue,"MaxScroll")>0,"long list lost scroll");
+            Set(overlay,"reviewScroll",Field(queue,"MaxScroll"));
+            Save((Bitmap)Call(overlay,"Draw"),"review-scroll"+suffix);
+            Set(overlay,"details",false);Set(overlay,"reviewScroll",0);Set(overlay,"availableWidth",430f);
+            Save((Bitmap)Call(overlay,"Draw"),"review-narrow"+suffix);
+            Require(((RectangleF)Field(overlay,"panel")).Top>((RectangleF)Field(overlay,"aside")).Bottom,"stacked review overlaps roster");
+            Set(overlay,"availableWidth",1200f);
+            Set(overlay,"reviewing",false);Set(overlay,"expanded",false);Set(overlay,"stopped",true);
             Save((Bitmap)Call(overlay,"Draw"),"stopped"+suffix);
+            var hits=(System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<RectangleF,string>>)Field(overlay,"hits");
+            Require(hits.Any(h=>h.Value=="resume"),"missing Resume");
+            var pending=hits.First(h=>h.Value.StartsWith("review:"));
+            Require(Equals(Call(overlay,"Hit",new Point((int)((pending.Key.X+11)*s),(int)((pending.Key.Y+11)*s))),pending.Value),"badge navigation");
+            foreach(var a in crew)Set(a,"color","blue");
+            Call(overlay,"Assign");
+            Require(crew.Cast<object>().Select(item=>((Color)Field(item,"ink")).ToArgb()).Distinct().Count()==100,"duplicate custom hue");
+            var colors=crew.Cast<object>().ToDictionary(item=>item,item=>Field(item,"ink"));
+            var first=crew[0];crew.RemoveAt(0);crew.Add(first);
+            Call(overlay,"Assign");
+            Require(crew.Cast<object>().All(item=>Equals(colors[item],Field(item,"ink"))),"unstable color through reorder");
+            Set(overlay,"availableWidth",430f);
+            using(var narrow=(Bitmap)Call(overlay,"Draw"))Require(narrow.Width<=430*s,"narrow display clipped");
         }
         using(var marker=(Form)New("Marker")){
             Set(marker,"Agent","Codex");Set(marker,"Ink",Color.FromArgb(92,161,255));
             Save((Bitmap)Call(marker,"Draw",s,.55f),"cursor"+suffix);
         }
-        using(var approval=(Form)New("Owner",new object[]{null})){
-            ((Label)Field(approval,"title")).Text="Allow action?  ·  Codex";
-            ((Label)Field(approval,"countdown")).Text="Expires in 45s";
-            var detail=(Label)Field(approval,"detail");
-            detail.Text="Replace text (21 characters) in Sheet Editor · Edit Quarterly travel estimate\nSolstice budget.xlsx  ·  Operations, research and planning  ·  December forecast";
-            Call(approval,"LayoutAtScale",true,new Rectangle(0,0,2560,1440),s,false);
-            Require(detail.GetPreferredSize(new Size(detail.Width,0)).Height<=detail.Height,"approval cropped");
-            Capture(approval,"review"+suffix);
-            detail.Text=String.Join("\n",Enumerable.Repeat("Long description",100));
-            try{Call(approval,"LayoutAtScale",true,new Rectangle(0,0,2560,1440),s,false);throw new Exception("hidden destination allowed");}
-            catch(TargetInvocationException e){Require(e.InnerException.Message=="approval_details_too_large","unexpected approval error");}
-        }
-        using(var setup=(Form)New("SetupWizard","invalid","0.5.0",Path.Combine(dir,"Keebzy"),s)){
+        using(var setup=(Form)New("SetupWizard","invalid","0.5.1",Path.Combine(dir,"Keebzy"),s)){
             var next=(Button)Field(setup,"next");
             Require(!next.Enabled,"implicit mode");
             var modes=(RadioButton[])Field(setup,"modes");
@@ -102,19 +161,70 @@ static class StandardRenders {
             ((TextBox)Field(setup,"path")).Text=@"C:\Users\Example\AppData\Local\Keebzy\extension";
             Capture(setup,"pair"+suffix);
             var result=new JavaScriptSerializer().Deserialize<Map>(
-                "{\"ok\":true,\"status\":{\"paired\":true,\"browser_connected\":false,\"control\":\"running\",\"extension_version\":\"0.5.0\"},\"mcp\":{\"command\":\"keebzy.exe\",\"args\":[\"mcp\"]}}");
+                "{\"ok\":true,\"status\":{\"paired\":true,\"browser_connected\":false,\"control\":\"running\",\"extension_version\":\"0.5.1\"},\"mcp\":{\"command\":\"keebzy.exe\",\"args\":[\"mcp\"]}}");
             Require(!(bool)Call(setup,"Check",result),"offline reported as paired");
             var status=(Map)result["status"];status["browser_connected"]=true;status["extension_version"]="older";
             Require(!(bool)Call(setup,"Check",result),"stale extension reported as current");
-            status["extension_version"]="0.5.0";
+            status["extension_version"]="0.5.1";
             Require((bool)Call(setup,"Check",result),"verification failed");Capture(setup,"verified"+suffix);
         }
+    }
+    sealed class Surface:Form {
+        public Surface(Rectangle bounds){
+            StartPosition=FormStartPosition.Manual;FormBorderStyle=FormBorderStyle.None;
+            ShowInTaskbar=false;TopMost=true;BackColor=Color.FromArgb(19,27,49);Bounds=bounds;
+        }
+        protected override bool ShowWithoutActivation {get{return true;}}
+        protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x08000000|0x80;return p;}}
+    }
+    [DllImport("user32.dll")]static extern IntPtr GetWindow(IntPtr handle,uint command);
+    [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]static extern IntPtr WindowFromPoint(Point point);
+    static bool Above(IntPtr higher,IntPtr lower){
+        for(int i=0;i<1024&&lower!=IntPtr.Zero;i++){
+            lower=GetWindow(lower,3);
+            if(higher==lower)return true;
+        }
+        return false;
+    }
+    static void Layers(){
+        var area=Screen.PrimaryScreen.WorkingArea;
+        var frame=new Rectangle(area.Left+30,area.Bottom-195,290,160);
+        var point=new Point(frame.X+65,frame.Y+62);
+        IntPtr foreground=GetForegroundWindow();
+        using(var surface=new Surface(frame))
+        using(var dialog=new Surface(new Rectangle(point.X-30,point.Y-20,180,100)))
+        using(var menu=new Surface(new Rectangle(point.X-20,point.Y-10,110,56)))
+        using(var marker=(Form)New("Marker"))
+        using(var overlay=(Form)New("Overlay",false)){
+            surface.Show();
+            using(var pill=(Bitmap)Call(overlay,"Draw"))Call(overlay,"PaintAt",pill,new Point(frame.Left+120,frame.Top),(byte)255);
+            Set(marker,"Controller",overlay.Handle);
+            Type rect=marker.GetType().GetMethod("PointAt",Flags).GetParameters()[0].ParameterType;
+            object box=Activator.CreateInstance(rect,new object[]{point.X-5d,point.Y-5d,10d,10d});
+            Call(marker,"PointAt",box,surface.Handle,false);
+            Require(marker.Visible&&Above(overlay.Handle,marker.Handle)&&Above(marker.Handle,surface.Handle),"base layers");
+            Require(WindowFromPoint(point)==surface.Handle,"marker intercepted input");
+            dialog.Show(surface);Call(marker,"RefreshMarker");
+            Require(marker.Visible&&Above(overlay.Handle,marker.Handle)&&Above(marker.Handle,dialog.Handle),
+                "owned dialog layering (marker visible "+marker.Visible+", capsule above "+Above(overlay.Handle,marker.Handle)+", marker above "+Above(marker.Handle,dialog.Handle)+", dialog hit "+(WindowFromPoint(point)==dialog.Handle)+")");
+            menu.Show(dialog);Call(marker,"RefreshMarker");
+            Require(marker.Visible&&Above(overlay.Handle,marker.Handle)&&Above(marker.Handle,menu.Handle),"nested popup layering");
+            Require(WindowFromPoint(point)==menu.Handle,"popup hit testing");
+            Call(marker,"PointAt",box,surface.Handle,true);
+            Require(!marker.Visible,"click attributed to covering popup");
+            menu.Hide();dialog.Hide();Call(marker,"PointAt",box,surface.Handle,false);
+            int before=marker.Left;surface.Left+=14;Call(marker,"RefreshMarker");
+            Require(marker.Visible&&marker.Left==before+14,"window motion left marker behind");
+            Require(GetForegroundWindow()==foreground,"fixture stole focus");
+        }
+        Console.WriteLine("Native layers passed over a non-activating window, owned dialog and nested popup. Click-through, covered click suppression, movement and foreground preserved.");
     }
     static void ExerciseDesktopSetup(string exe){
         string root=Path.Combine(dir,"Setup fixture");
         Require(!Directory.Exists(root),"Fixture path must be empty");
         foreach(bool upgrade in new[]{false,true}){
-            using(var setup=(Form)New("SetupWizard",exe,"0.5.0",root,1f)){
+            using(var setup=(Form)New("SetupWizard",exe,"0.5.1",root,1f)){
                 Require(Equals(Field(setup,"upgrade"),upgrade),"Incorrect setup state");
                 if(!upgrade)((RadioButton[])Field(setup,"modes"))[1].Checked=true;
                 var task=(Task)Call(setup,"Advance",false);
@@ -128,7 +238,7 @@ static class StandardRenders {
                 Require(!Directory.Exists(Path.Combine(root,"extension")),"Desktop setup widened mode");
             }
         }
-        using(var setup=(Form)New("SetupWizard",exe,"0.5.0",root,1f)){
+        using(var setup=(Form)New("SetupWizard",exe,"0.5.1",root,1f)){
             Call(setup,"Command","remove --root \""+root+"\"");
             Require(!File.Exists(Path.Combine(root,"keebzy.exe")),"Test installation not removed");
         }
@@ -139,12 +249,14 @@ static class StandardRenders {
         app=Assembly.LoadFile(Path.GetFullPath(args[0]));
         dir=Path.GetFullPath(args[1]);Directory.CreateDirectory(dir);
         // Settings reads the helper's own folder. The render harness runs in a fresh output directory.
+        Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state"));
         string fixture=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"keebzy.json");
         using(var f=new FileStream(fixture,FileMode.CreateNew))
         using(var writer=new StreamWriter(f))writer.Write("{\"mode\":\"both\",\"yield_to\":\"auto\"}");
         try{foreach(float s in new[]{1f,1.25f,1.5f,2f})Draw(s);}
         finally{File.Delete(fixture);}
-        if(args.Length>2)ExerciseDesktopSetup(Path.GetFullPath(args[2]));
+        if(args.Contains("--layers"))Layers();
+        if(args.Length>2&&args[2]!="--layers")ExerciseDesktopSetup(Path.GetFullPath(args[2]));
         Console.WriteLine("Standard desktop and installer rendered at 100, 125, 150 and 200 percent. Assertions passed.");
     }
 }

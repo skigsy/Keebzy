@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.0. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.1. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -61,6 +61,20 @@ If the plan says **Ready**, install that same mode. Running `keebzy setup` witho
 4. Run `& "$env:LOCALAPPDATA\Keebzy\keebzy.exe" verify` in PowerShell. For a custom install, use the printed path. The installer leaves PATH unchanged. Verification checks the adapters, private state, loaded extension version and tool list. A successful install check can still show **Browser connected: no** when Chrome is closed. Open the paired profile, check the popup and run verification again. `keebzy doctor` runs the same checks with plain-language fixes for common problems.
 
 For a first check, ask your agent to list open tabs with `list_pages` or, in desktop mode, list windows with `list_windows`. Neither needs to click or type. If your client cannot start Keebzy, check the command path and the `mcp` argument in its configuration.
+
+## Choose how agents work
+
+Keebzy starts in **Copilot**. Choose a default in the owner controls, set a preference for an integration or override one session. The session wins, then the integration, then your default. Use the inheritance option to clear an override. A site, prompt or tool call cannot change modes.
+
+| Mode | What happens |
+| --- | --- |
+| **Autopilot** | Keebzy runs authorized actions without asking you to approve them, including submissions and deletions. Choose it only where you trust the agent to act. OS prompts, site permissions, blocked targets, protected windows and the agent app’s own limits still apply. |
+| **Copilot** | Review consequential actions. For a named cleanup, check the profile and remaining names. **Allow once** covers one item and its matching dialog. **Allow all** covers the displayed list, even when the agent works through it one item at a time. Revoke the rest at any time. |
+| **Passenger** | Agents can inspect permitted open pages and windows and report what they find. They cannot navigate, type, click, edit or submit. |
+
+**Allow all pending** applies only to requests shown in that queue. Later requests stay pending. Closing the review leaves it undecided. Stop and Esc remain available in every mode. After a disconnect or a change in authority, check what happened before continuing. Never repeat an uncertain write.
+
+For a named set, start with a fresh snapshot. Supply `click.task` with the operation (`delete`, `archive`, `export` or `send`), exact `items` and the intended `destination` where relevant. For a delivery, list the exact attachment names. Use `preflight: true` to check the proposal without dispatch. Resolve partial or ambiguous observations before continuing. A different recipient, profile or added item never inherits the decision. Reuse fresh `after` results. Use single clicks for commitments, `fill_form` for static fields and `run_verified` for predictable ordinary transitions.
 
 ## Running several agents
 
@@ -142,10 +156,10 @@ Independent apps that send no recognizable signal can go undetected. A foregroun
 
 ## Windows apps
 
-- Start with `list_windows`, then use `get_window_state` on a returned window. Use `desktop_action` on one fresh element, or `desktop_fill` to set several plain text fields and optionally press one button (such as Save) under a single review. Both return the window afterwards in `after`, with fresh element tokens for the next step, so no extra read is needed. Window and element tokens belong to that conversation. Observations for up to six windows can stay current at once (each for a minute). Elevated windows, protected apps, password controls and inaccessible UI are unavailable. Password managers are protected by default; customize the list with `keebzy config set protected-apps NAME,...`.
+- Start with `list_windows`, then use `get_window_state` on a returned window. Use `desktop_action` on one fresh element, or `desktop_fill` to set several plain text fields and optionally press one button (such as Save) in a single operation. Both return the window afterwards in `after`, with fresh element tokens for the next step, so no extra read is needed. Window and element tokens belong to that conversation. Observations for up to six windows can stay current at once (each for a minute). Elevated windows, protected apps, password controls and inaccessible UI are unavailable. Password managers are protected by default; customize the list with `keebzy config set protected-apps NAME,...`.
 - `get_window_state` returns names, roles, action flags, current text values (hidden for password and recognized secret fields), checkbox state and selection state.
 - Desktop actions are `invoke`, `set_value`, `click` and `scroll` (on a scrollable element, or use the window token as the element to scroll the window). Physical `click` and `press_key` require the target window to be in the foreground; use `focus_window` first. `screenshot` captures the observed window as an MCP image block.
-- The desktop bar sits on the target window's monitor and scales with its DPI. The first write asks for approval with **Allow once** or **Allow 5 min**. After **Allow 5 min**, ordinary non-sensitive actions in that conversation run without another click for five minutes while the bar stays visible; Stop or Esc still ends control immediately and recognized secret fields still ask each time. Reviews close after 45 seconds without a choice. Only one desktop dispatch runs at a time, but multiple conversations may have reviews open at once.
+- One controller stays on the selected display. Windows actions run one at a time. Copilot can offer task permission for matching actions on a verified target. A review has no countdown. The calling app can still cancel its request.
 - After `input_busy`, a stale token or an interrupted action, inspect the window again. Never replay an uncertain action. If the helper exits, start again with `list_windows`.
 - Combined mode starts in the browser. `list_windows` switches that conversation to the desktop, and `list_pages` or `take_snapshot` switch it back; `desktop_handoff` with `to` set to `desktop` or `browser` also switches explicitly. Every switch invalidates the earlier route's observations, so read again before acting there. Changing routes grants no access and never clears a Stop.
 
@@ -182,14 +196,16 @@ A candidate means several ordinary fields were visible before a fill, a click le
 
 ## While it works
 
-![Chrome page notice and named cursor](media/notice.png)
+![Persistent Windows controller](media/desk.png)
+
+![Active agents and color choices](media/agent-colors.png)
 
 
-- The page notice names the agent. The badge counts clients working now or within the last 15 seconds. The popup lists live activity with the page title when available; click a row to bring that tab forward, or click the colored dot to choose or reset that agent's color.
-- Desktop and combined installs also show one always-on-top **agents overlay** at the top of the main screen while any agent works. It lists every conversation in this installation, browser and desktop alike, with the same color as its tab group, what it is doing and the page or window title. Click it for the full list; click an agent row to choose one of the eight colors or **Auto**. It never takes focus, publishes no URLs or typed values, hides after a minute without activity and exits shortly after the last client closes.
-- **Stop** or **Esc** while the desktop bar is visible, **Stop all** on the agents overlay, **Stop** in the page notice, **Esc** on that page or **Stop all agents** in the popup stops every agent at once. **Resume** on the overlay responds only to your own mouse. The hold survives restarts and upgrades. An action already sent to an app may still finish. Check its effect before doing anything else.
-- **Enable new work** in the popup lets agents continue. An agent can also call `resume_control` when you ask it to. Either way it must observe the active route again before acting.
-- Recognized card fields, payment form submissions and common checkout buttons ask for **Allow once** or **Deny** in a small extension window (keys `Y` and `N` work). Closing the prompt or waiting 45 seconds denies the request. The adapter rechecks the control and page when you approve. These checks rely on form metadata and common labels, so custom or translated flows can go unrecognized. Check the site and amount yourself.
+- The Chrome cursor and label belong to that tab. Use the extension popup for pairing, site access and activity.
+- The floating controller remains visible even with no active agent. Choose a face to find its row, open the gold badge for a pending decision or expand the roster to change an agent’s color. Chrome tab groups use the nearest supported color from a smaller palette.
+- **Stop all** or **Esc** interrupts work. Holds survive restarts. A sent action can still finish. Check its effect before continuing.
+- **Resume** on the controller lets agents continue. Standard installs also offer Resume in the popup. An agent can also call `resume_control` when you ask it to. Either way it must observe the active route again before acting.
+- Copilot reviews recognized payment controls and submissions. Check the site and amount before deciding. Labels and form metadata vary across sites and languages.
 - To use a different Chrome profile, load the extension there and press **Use this profile instead**.
 
 ## Upgrade or remove

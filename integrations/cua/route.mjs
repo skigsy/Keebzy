@@ -9,7 +9,7 @@ import {CuaMotion,DesktopVisual,chromeNotice} from './cua-pointer.mjs';
 import {createInterface} from 'node:readline';
 import {profile} from './profile.mjs';
 import path from 'node:path';
-import {dispatch,installed,bindThread,threadField,begin,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
+import {dispatch,currentTurn,taskScope,installed,bindThread,threadField,begin,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
 const pauseTool={name:'pause_control',description:'Pause this thread\'s desktop and Chrome control in Keebzy when the owner asks in chat to pause or stop. Pass all:true only when the owner asks to pause or stop everyone. Sets the same hold as the Keebzy desk Pause button.',inputSchema:{type:'object',properties:{all:{type:'boolean'},t3ThreadId:threadField},additionalProperties:false}};
 const resumeTool={name:'resume_control',description:'Clear an active Keebzy Pause/Stop/Esc hold ONLY when the owner explicitly directs you in a new chat message to resume or take back control. Never call on your own in the same turn as a Pause or Stop. Follow with a fresh list_windows before acting.',inputSchema:{type:'object',properties:{t3ThreadId:threadField},additionalProperties:false}};
 let audit;
@@ -167,17 +167,18 @@ async function verifiedDesktop(msg,args){
 async function desktopSequence(msg,work,observe=false,epoch){
  const owner=plan={id:msg.id,abort:new AbortController(),observe,epoch};
  const {signal}=owner.abort;
- const timeout=setTimeout(()=>{owner.abort.abort(Error('Plan expired. Never replay.'));if(owner.pending)void cancel(owner.pending.id,'Plan expired. Never replay.');},15000);
+ const timeout=owner.timeout=setTimeout(()=>{owner.abort.abort(Error('Plan expired. Never replay.'));if(owner.pending)void cancel(owner.pending.id,'Plan expired. Never replay.');},30000);
  const call=(name,args)=>new Promise((resolve,reject)=>{
   signal.throwIfAborted();
   const id=randomUUID();
+  timeout.refresh();
   owner.pending={id,resolve,reject};
   request(driverCall(id,name,args,msg.params._meta),owner).catch(reject);
  });
  try{
   const value=await work(call,signal);
   signal.throwIfAborted();
-  toAgent({jsonrpc:'2.0',id:msg.id,result:{content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value}});
+  toAgent({jsonrpc:'2.0',id:msg.id,result:{content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value,_meta:{'keebzy.dev/mode':owner.mode,'keebzy.dev/source':owner.modeSource}}});
  }catch(e){witness=undefined;error(msg.id,e.message)}
  finally{clearTimeout(timeout);plan=undefined}
 }
@@ -268,17 +269,30 @@ async function request(msg,owner){
    if(c.physical)c.checks=motion.checkPoints(name,params);
    if(name==='get_desktop_state'||name==='bring_to_front')motion.consume(params);
    if(params.foreground_fallback===true)throw Error('Automatic foreground fallback is disabled. Verify background effects before choosing explicit foreground input.');
-   const target=c.target=bindings.resolve(name,params);
+   // run_steps contains exactly one allowed primitive. Resolve its real
+   // token before the first desk request, not just its outer window fields.
+   const step=name==='run_steps'?unpackStep(params.steps[0]):null;
+   const target=c.target=step?bindings.resolve(step.tool,step.args,params):bindings.resolve(name,params);
    if(target||params.window_id&&params.pid){
     attributes.hwnd=target?.hwnd??Number(params.window_id);attributes.pid=target?.pid??Number(params.pid);
     riskHint=target?.risk||'';
    }
   }
   c.deskId=randomUUID();
-  const lease=await begin(name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId);
+  // Activity samples are shared and can be five seconds old. Only a
+  // fresh launcher lookup can bind an owner decision to the current run.
+  const run=c.target?.operation?await currentTurn():undefined;
+  const task=taskScope(run,c.target);
+  if(c.cancelled||!outstanding.has(msg.id))return;
+  const lease=await begin(name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task);
   if(c.cancelled||!outstanding.has(msg.id)){await lease.end(false);return}
   c.lease=lease;
-  const epoch=lease.options.generation;
+  if(owner){
+   owner.mode??=lease.options.mode;
+   owner.modeSource??=lease.options.modeSource;
+   if(owner.mode!==lease.options.mode||owner.modeSource!==lease.options.modeSource)throw Error('Mode changed during operation. Verify prior effects without replay.');
+  }
+  const epoch=lease.options.authorizationEpoch;
   if(typeof epoch!=='string'||!epoch)throw Error('Controller upgrade required. No input sent.');
   if(owner){
    owner.epoch??=epoch;
@@ -327,6 +341,8 @@ async function request(msg,owner){
     if(c.cancelled||!outstanding.has(msg.id))return;
    }
   }
+  if(task&&lease.options.mode==='copilot'&&await currentTurn()!==run)
+   throw Error('Task ownership changed during review. No input sent. Observe again.');
   await lease.verify();
   if(c.cancelled||!outstanding.has(msg.id))return;
   if(c.physical)motion.consume(params);
@@ -379,6 +395,7 @@ async function response(msg){
   if(c.cancelled)return;
   await c.lease.end(ok);c.ended=true;
   if(c.cancelled||!outstanding.has(msg.id))return;
+  if(msg.result)msg.result._meta={...msg.result._meta,'keebzy.dev/mode':c.lease.options.mode,'keebzy.dev/source':c.lease.options.modeSource};
   if(!ok||c.lease.input||c.name==='end_session'||c.name==='start_session')invalidate();
   else if(['get_window_state','get_desktop_state'].includes(c.name))observations.set(c.args.session??'',performance.now());
   record(c,ok?'ok':'failed');
@@ -411,14 +428,16 @@ upstream.on('line',line=>{
  }else if(msg.method!=='notifications/initialized')return;
  void request(msg).catch(()=>{if(outstanding.has(msg.id))void cancel(msg.id,'Interrupted. Never replay.');else if(wire.has(msg.id))error(msg.id,'Invalid request.');});
 });
-downstream.on('line',line=>{
+downstream.on('line',async line=>{
  let msg;try{msg=JSON.parse(line)}catch{return}
  if(!msg.method&&internal.has(msg.id)){
   const resolve=internal.get(msg.id);internal.delete(msg.id);resolve(msg.result);return;
  }
  if(!msg.method&&passthrough.delete(msg.id)){
   if(route==='Cua'&&msg.result?.serverInfo){
-    msg.result.instructions="Use the enrolled Windows tools only. For a known exact title combine list_windows and observation via observe_title except during browser handoff. Verify PID, window_id and title. Reuse fresh elements. Prefer individual background actions for simple buttons. For predictable ordinary multi-field edits use run_verified with unique labels. Verify effects. Never replay uncertain input. On owner Stop end the turn. Resume only on a new explicit request, then observe again. Browser handoff requires its session on every call.";
+    msg.result.instructions="Use the enrolled Windows tools only. For a known exact title combine list_windows and observation via observe_title except during browser handoff. Verify PID, window_id and title. Reuse fresh elements. Prefer individual background actions for simple buttons. For predictable ordinary multi-field edits use run_verified with unique labels. Verify effects. Never replay uncertain input. On owner Stop end the turn. Resume only on a new explicit request, then observe again. Browser handoff requires its session on every call. Passenger only inspects existing windows. Copilot requests a decision for consequential work. In Autopilot complete authorized tasks unattended, relocate stale controls, recover after verified no-ops, check effects and continue independent work. Never change mode or bypass access restrictions.";
+    const gate=await dispatch({op:'gate',route,id:randomUUID()});
+    if(gate.result==='ok'&&['copilot','autopilot','passenger'].includes(gate.mode))msg.result.instructions+=' Current mode '+gate.mode+' ('+gate.modeSource+').';
   }
   if(Array.isArray(msg.result?.tools))msg.result.tools=publicTools(msg.result.tools);
   const listing=route==='Cua'&&msg.result?.tools?.find(t=>t.name==='list_windows');

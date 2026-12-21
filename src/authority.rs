@@ -43,6 +43,9 @@ impl Desk {
         Ok(Some(Self(p.join("desk"))))
     }
     fn transact(&self, msg: &Value) -> io::Result<Value> {
+        self.transact_pending(msg, || {})
+    }
+    fn transact_pending(&self, msg: &Value, mut heartbeat: impl FnMut()) -> io::Result<Value> {
         if msg["op"] != "stop" && self.0.join("recovery.blocked").try_exists()? {
             return Err(io::Error::other(OFFLINE));
         }
@@ -71,19 +74,21 @@ impl Desk {
             }
         };
         file.write_all(format!("{msg}\n").as_bytes())?;
-        let mut bytes = Vec::new();
-        let mut buf = [0; 4096];
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(file);
         loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 || bytes.len() + n > 4096 {
+            let mut line = Vec::new();
+            let n = reader.by_ref().take(4097).read_until(b'\n', &mut line)?;
+            if n == 0 || n > 4096 || line.last() != Some(&b'\n') {
                 return Err(io::Error::other(OFFLINE));
             }
-            bytes.extend_from_slice(&buf[..n]);
-            if bytes.last() == Some(&b'\n') {
-                break;
+            let reply: Value = serde_json::from_slice(&line)?;
+            if reply["reviewPending"] == true {
+                heartbeat();
+                continue;
             }
+            return Ok(reply);
         }
-        Ok(serde_json::from_slice(&bytes)?)
     }
     fn send(&self, msg: Value) -> Result<Value, String> {
         let msg_is_stop = msg["op"] == "stop";
@@ -110,7 +115,9 @@ impl Desk {
                 Err("stopped: owner paused control. Stop this turn. Never replay.".into())
             }
             Some(
-                "observe_first"
+                "passenger"
+                | "mode_changed"
+                | "observe_first"
                 | "unattributed_source"
                 | "peer_control"
                 | "approval_pending"
@@ -134,6 +141,12 @@ impl Desk {
             json!({"op":op,"route":"Chrome","client":client,"thread":thread,"id":identifier()}),
         )
         .map(|_| ())
+    }
+    pub fn mode(&self, client: &str, thread: Option<&str>) -> Option<Value> {
+        self.send(
+            json!({"op":"gate","route":"Chrome","client":client,"thread":thread,"id":identifier()}),
+        )
+        .ok()
     }
     pub fn control_status(&self) -> &'static str {
         match self
@@ -180,7 +193,9 @@ impl Desk {
                 return None;
             }
             let reply = self.send(req).ok()?;
-            if reply["generation"] != stamp["epoch"] {
+            if reply["generation"] != stamp["epoch"]
+                || reply["authorizationEpoch"] != stamp["authorizationEpoch"]
+            {
                 return None;
             }
             let bits = reply["inventory"].as_str()?;
@@ -219,17 +234,26 @@ impl Desk {
             desk: self.clone(),
             request: req,
             epoch: res["generation"].clone(),
+            policy: res,
             closed: false,
         })
     }
     // Called outside the host event loop. The owner may need to decide while
     // the host processes Stop, withdrawal, and ordinary lease heartbeats.
-    pub fn site(&self, stamp: &Value, site: &str, listing: bool) -> &'static str {
+    pub fn site(
+        &self,
+        stamp: &Value,
+        site: &str,
+        listing: bool,
+        heartbeat: impl FnMut(),
+    ) -> &'static str {
         let req = json!({"op":"witness","route":"Chrome","client":stamp["client"],"id":stamp["id"],"site":site,"observe":listing});
-        let Ok(reply) = self.transact(&req) else {
+        let Ok(reply) = self.transact_pending(&req, heartbeat) else {
             return "control_offline";
         };
-        if reply["generation"] != stamp["epoch"] {
+        if reply["generation"] != stamp["epoch"]
+            || reply["authorizationEpoch"] != stamp["authorizationEpoch"]
+        {
             return "stopped";
         }
         match reply["result"].as_str() {
@@ -243,16 +267,23 @@ impl Desk {
         }
     }
     pub fn witness(&self, stamp: &Value) -> bool {
+        self.witness_info(stamp).is_some()
+    }
+    pub fn witness_info(&self, stamp: &Value) -> Option<Value> {
         let req =
             json!({"op":"witness","route":"Chrome","client":stamp["client"],"id":stamp["id"]});
-        self.send(req)
-            .is_ok_and(|r| r["generation"] == stamp["epoch"])
+        self.send(req).ok().filter(|r| {
+            r["generation"] == stamp["epoch"]
+                && r["authorizationEpoch"].is_string()
+                && r["authorizationEpoch"] == stamp["authorizationEpoch"]
+        })
     }
 }
 pub struct Lease {
     desk: Desk,
     request: Value,
     epoch: Value,
+    policy: Value,
     closed: bool,
 }
 pub struct Transfer {
@@ -271,6 +302,9 @@ impl Drop for Transfer {
     }
 }
 impl Lease {
+    pub fn policy(&self) -> &Value {
+        &self.policy
+    }
     pub fn offer(&self) -> Result<Transfer, String> {
         let mut req = self.request.clone();
         req["op"] = json!("offer");
@@ -284,7 +318,7 @@ impl Lease {
         })
     }
     pub fn stamp(&self) -> Value {
-        json!({"client":self.request["client"],"id":self.request["id"],"epoch":self.epoch})
+        json!({"client":self.request["client"],"id":self.request["id"],"epoch":self.epoch,"authorizationEpoch":self.policy["authorizationEpoch"]})
     }
     pub fn finish(mut self, ok: bool) -> Result<(), String> {
         self.closed = true;

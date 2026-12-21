@@ -204,8 +204,8 @@ export class CuaMotion {
   return {params:{...p,steps,delay_ms:Math.max(6,Math.round((p.delay_ms??260)/n)-2)},points};
  }
  visual(name,p,options={}){
-  const color=['Blue','Teal','Violet'].includes(options.mode)?options.mode:'Gold';
-  const mode=typeof options.source==='string'&&/^[a-z0-9-]{1,24}$/.test(options.source)?color+':'+options.source:color;
+  const color=['Blue','Teal','Violet'].includes(options.edgeColor)?options.edgeColor:'Gold';
+  const mode=typeof options.source==='string'&&/^[a-z0-9-]{1,24}$/.test(options.source)?color+':'+options.source+(/^#[0-9a-f]{6}$/i.test(options.colorHex)?':'+options.colorHex:''):color;
   // Observation can start the frame. UIA work never requires a screenshot.
   if(['list_windows','get_window_state','get_desktop_state'].includes(name))
    return [name==='get_desktop_state'||options.compact?-1:-2,-1,0,0,options.reduced?0:1,240,mode,0];
@@ -262,7 +262,7 @@ export class CuaMotion {
   }
   if(consume)this.#captures.delete(key);
   return [px,py,f.w,f.h,options.reduced?0:bounded(s.duration||undefined,680,150,2500),
-   bounded(s.dwell,550,0,900),['Blue','Teal','Violet'].includes(options.mode)?options.mode:'Gold',
+   bounded(s.dwell,550,0,900),['Blue','Teal','Violet'].includes(options.edgeColor)?options.edgeColor:'Gold',
    click&&s.ripple!=='off'&&s.ripple!==false?1:0,...path];
  }
 }

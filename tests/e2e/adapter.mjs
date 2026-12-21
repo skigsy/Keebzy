@@ -41,7 +41,35 @@ for(const change of [{trial:true},{version:'0.82.1'},{controller:js},
   assert.throws(()=>readProfile(config));
 }
 save({});
-const {classify,bindThread,begin}=await load('desk');
+const {classify,bindThread,begin,taskScope,dispatch,WindowBindings}=await load('desk');
+const window={window_id:1,pid:8,session:'verified',tree_format:'elements'};
+const button={role:'Button',element_index:2,label:'Send',frame:{x:30,y:40,width:40,height:22},enabled:true,element_token:'control'};
+const recipient={role:'Edit',element_index:1,label:'To',value:'one',element_token:'address'};
+const bind=(fields={},entry={},request={},args={},name='click')=>{
+ const bindings=new WindowBindings(),observed={...window,...request};
+ bindings.remember({...observed,snapshot_id:'fixture',elements_complete:true,window_title:'Compose',
+   elements:[recipient,{...button,...entry}],...fields},observed);
+ return bindings.resolve(name,{element_token:entry.element_token??button.element_token,delivery_mode:'background',...args},observed);
+};
+const target=bind(),scope=taskScope('one',target);
+assert.match(scope,/^[a-f0-9]{32}$/);
+assert.equal(taskScope('one',bind({snapshot_id:'fresh'},{element_token:'new'})),scope);
+for(const run of [null,undefined,'',123])assert.equal(taskScope(run,target),undefined);
+assert.notEqual(taskScope('two',target),scope);
+for(const other of [bind({window_title:'Changed'}),bind({elements:[{...recipient,value:'two'},button]}),
+  bind({},{element_index:3}),bind({},{frame:{...button.frame,x:66}}),bind({},{},{session:'second'}),
+  bind({},{},{pid:9}),bind({},{},{window_id:2}),bind({},{},{},{},'double_click')])
+ assert.notEqual(taskScope('one',other),scope);
+for(const unsafe of [bind({truncated:true}),bind({elements_complete:false}),bind({},{},{query:'Send'}),
+  bind({},{},{},{x:3}),bind({},{role:'Text'}),bind({},{frame:null}),
+  bind({elements:[button,{...button,element_index:3,label:' SEND ',element_token:'other'}]})]){
+ assert.equal(unsafe.risk,'possible_submit');
+ assert.equal(taskScope('one',unsafe),undefined);
+}
+assert.throws(()=>bind({elements:[button,{...button,label:'Other'}]}),/Ambiguous/);
+save({version:'0.82.1'});
+assert.equal((await dispatch({op:'enter'})).result,'stale_adapter');
+save({});
 const {permitted,driverCommand,publicTools}=await load('driver');
 assert.throws(()=>driverCommand({...profile,version:'0.82.1'}),/Unqualified/);
 assert.throws(()=>bindThread(randomUUID()),/mismatch/);

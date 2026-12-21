@@ -203,7 +203,7 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         extension["blocked_sites"],
         serde_json::json!(["example.com", "ads.example"])
     );
-    assert_eq!(extension["approvalTimeoutMs"], 45000);
+    assert!(extension.get("approvalTimeoutMs").is_none());
     let shown = json({
         let mut cmd = cli();
         cmd.args(["config", "--root"]).arg(&root).arg("--json");

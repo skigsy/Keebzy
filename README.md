@@ -8,7 +8,7 @@
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.0
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.1
 
 [**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 
@@ -64,6 +64,18 @@ The last three rows cover agents working from separate apps on the same PC, such
 
 <img src="docs/media/keebzy-chrome.png" width="100%" alt="An agent opens a quarterly report in an existing, signed-in Chrome profile.">
 
+## Choose how agents work
+
+Keebzy starts in **Copilot**. Choose a default in the owner controls, set a preference for an integration or override one session. The session wins, then the integration, then your default. Use the inheritance option to clear an override. A site, prompt or tool call cannot change modes.
+
+| Mode | What happens |
+| --- | --- |
+| **Autopilot** | Keebzy runs authorized actions without asking you to approve them, including submissions and deletions. Choose it only where you trust the agent to act. OS prompts, site permissions, blocked targets, protected windows and the agent app’s own limits still apply. |
+| **Copilot** | Review consequential actions. For a named cleanup, check the profile and remaining names. **Allow once** covers one item and its matching dialog. **Allow all** covers the displayed list, even when the agent works through it one item at a time. Revoke the rest at any time. |
+| **Passenger** | Agents can inspect permitted open pages and windows and report what they find. They cannot navigate, type, click, edit or submit. |
+
+**Allow all pending** applies only to requests shown in that queue. Later requests stay pending. Closing the review leaves it undecided. Stop and Esc remain available in every mode. After a disconnect or a change in authority, check what happened before continuing. Never repeat an uncertain write.
+
 ### Running several agents
 
 <img src="docs/media/keebzy-icon-crew.png" width="26" align="absmiddle" alt=""> **Tell agents apart at a glance.** New tabs are grouped by agent. Each new name gets a random color, even for an app Keebzy has never seen. Keebzy remembers the color on this PC.
@@ -72,7 +84,7 @@ To change it, click the colored dot in the Chrome popup or the agent’s row in 
 
 <img src="docs/media/keebzy-swarm.png" width="100%" alt="Claude, Codex and T3 Code have separate tab groups. The color picker shows eight swatches and an Auto button for Codex.">
 
-<img src="docs/media/keebzy-icon-see.png" width="26" align="absmiddle" alt=""> **See the whole team.** Choose an agent in the Chrome popup to jump to its tab. On desktop and combined installs, one overlay lists each agent’s action and target across Chrome and Windows. It stays out of keyboard focus and hides after a minute of inactivity.
+<img src="docs/media/keebzy-icon-see.png" width="26" align="absmiddle" alt=""> **See the whole team.** Choose an agent in the Chrome popup to jump to its tab. One floating controller covers Chrome and Windows. It stays visible at idle. Choose a face to see what that agent is doing or open a waiting review.
 
 <img src="docs/media/keebzy-presence.png" width="100%" alt="One overlay shows Claude reading an invoice, Codex editing an expense report and Orca checking a calendar, with Stop all in reach.">
 
@@ -82,7 +94,7 @@ To change it, click the colored dot in the Chrome popup or the agent’s row in 
 
 ### Windows apps
 
-On a combined install, use the same connection to enter data in a desktop app, even when there’s no web version. Keebzy reads controls through Windows UI Automation. The first change asks for approval, and Windows actions run one at a time.
+On a combined install, use the same connection to enter data in a desktop app, even when there’s no web version. Keebzy reads controls through Windows UI Automation. Your chosen mode controls reviews. Windows actions run one at a time.
 
 ## Speed
 
@@ -94,7 +106,7 @@ In [controlled Windows trials](docs/trials.md), a synthetic Chrome dialog needed
 
 ![Three active agents and Stop all](docs/media/desk.png)
 
-Open the capsule to see what each agent is doing. Click a colored dot to choose one of eight colors or return to Auto. The Chrome popup, tab group and named cursor use the same preference. Sessions with the same agent name share that choice and keep separate tabs.
+Open the capsule to see what each agent is doing. Click a colored dot to choose one of eight colors or return to Auto. The Chrome popup, tab group and named cursor use the same preference. The browser uses the nearest color available for a tab group.
 
 | Managed Windows roster | Chrome popup |
 | --- | --- |
@@ -105,13 +117,15 @@ Open the capsule to see what each agent is doing. Click a colored dot to choose 
 The managed desk also lets you pause one agent, inspect its routes or end a session. Resume releases only the selected scope. The next action requires a fresh observation.
 
 
-<img src="docs/media/keebzy-icon-stop.png" width="26" align="absmiddle" alt=""> **Stop every connected agent.** Click **Stop** or press **Esc** on the controlled page or while the desktop bar is visible. Keebzy blocks new actions across the installation, even after a restart or upgrade. An action already sent may finish. Check the result before choosing **Enable new work**.
+<img src="docs/media/keebzy-icon-stop.png" width="26" align="absmiddle" alt=""> **Stop every connected agent.** Click **Stop** or press **Esc** on the controlled page or while the desktop bar is visible. Keebzy blocks new actions across the installation, even after a restart or upgrade. An action already sent may finish. Check the result before choosing **Resume**.
 
 <img src="docs/media/keebzy-stop.png" width="100%" alt="Esc stops new Keebzy actions from Claude, Codex, Orca and T3 Code together.">
 
-<img src="docs/media/keebzy-icon-ask.png" width="26" align="absmiddle" alt=""> **Review purchases and desktop changes.** Recognized card fields and checkout buttons ask for approval. Check the amount yourself. Custom or translated checkouts can go unrecognized. Windows app edits ask for review. Agent-supplied plain text can replace your clipboard without a prompt, including sensitive text. Pasting is a separate action. **Allow 5 min** covers ordinary actions in that conversation while the bar is visible.
+<img src="docs/media/keebzy-icon-ask.png" width="26" align="absmiddle" alt=""> **Check the destination.** Copilot asks before recognized payments and sensitive desktop actions. Check the amount, recipient and attachments. Unfamiliar or translated controls can go unrecognized. Clipboard replacement and pasting are separate actions.
 
-<img src="docs/media/keebzy-approval.png" width="100%" alt="Codex requests permission to place an $84.20 order. Allow once, deny, or let the request expire after 45 seconds.">
+For a list of named items, **Allow once** covers one item and its confirmation. **Allow all** covers the names shown in the review, even if each dialog opens separately. Revoke the remaining permission from the progress card. **Allow all pending** is a separate choice for the requests already in the queue.
+
+![Review 38 named skills before deleting them](docs/media/keebzy-approval.png)
 
 <img src="docs/media/keebzy-icon-yield.png" width="26" align="absmiddle" alt=""> **Share control with other apps.** By default Keebzy checks for Muse session events and a [Windows signal](docs/reference.md#external-controllers) other apps can use. During a detected session, agents can read, pending approvals close and new writes are refused. Unsignaled sessions can go undetected.
 
@@ -135,7 +149,7 @@ control or both. Build it, show me the plan and install only what I choose.
 For browser control, guide me through loading the extension in the Chrome
 profile I choose and granting site access. With my permission, connect
 this app, run verify and
-show me Stop, Esc, Enable new work, approvals and removal.
+show me Stop, Esc, Resume, approvals and removal.
 ```
 
 Chrome requires debugger access at install time. Ordinary actions use extension APIs. Only an explicit trusted click, trusted key or exact-tab screenshot can attach the debugger to a single observed tab. Chrome may show a debugging banner during that action.
@@ -168,7 +182,7 @@ Each time Keebzy writes to its local activity log, it drops entries older than 3
 <details>
 <summary><strong>What happens after Stop?</strong></summary>
 
-Check whether the last action took effect. Click **Enable new work** in the extension or explicitly ask the agent to resume. It must observe the page or window again before acting.
+Check whether the last action took effect. Choose **Resume** on the controller or explicitly ask the agent to resume. It must observe the page or window again before acting.
 
 </details>
 

@@ -96,3 +96,28 @@ test('withdrawn Chrome permissions invalidate an in-flight tab inventory',async(
   await assert.rejects(f.list());
   assert.equal(f.session.refresh,true);
 });
+
+test('popup retains connected idle tabs without a busy badge, and owner swatches win over stale automatic hues',()=>{
+  const {env,session}=fixture(()=>{});
+  session.at=Date.now()-60000;
+  session.call=null;
+  session.colorHex='#5ca1ff';
+  vm.runInContext("link.managed=false;owners.set(12,{session:peers.get('peer')});colors.set('fixture',{color:'green',custom:true})",env);
+  assert.equal(env.activity().length,0);
+  assert.equal(env.activity(true).length,1);
+  assert.equal(env.activity(true)[0].pageId,12);
+  assert.equal(env.activity(true)[0].colorHex,'#3fe0a3');
+  env.forgetTab(12);
+  assert.equal(env.activity(true).length,0);
+});
+test('managed review heartbeats extend a check only while the host keeps answering',async()=>{
+  const {env,session}=fixture(()=>{});
+  env.channel.postMessage=({id})=>{
+    setTimeout(()=>env.fromHost({checking:id}),45);
+    setTimeout(()=>env.fromHost({checked:id,authorized:true}),100);
+  };
+  const reply=await env.hostCheck(session.call,{op:'check_peer'},80);
+  assert.equal(reply.authorized,true);
+  env.channel.postMessage=()=>{};
+  await assert.rejects(env.hostCheck(session.call,{op:'check_peer'},35),/peer_unavailable/);
+});

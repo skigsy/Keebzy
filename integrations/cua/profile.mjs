@@ -25,4 +25,11 @@ export function readProfile(file){
   }
   return Object.freeze(p);
 }
-export const profile=readProfile(process.env.KEEBZY_CUA_PROFILE);
+const file=process.env.KEEBZY_CUA_PROFILE;
+const fingerprint=()=>createHash('sha256').update(readFileSync(file)).digest('hex');
+const original=file&&fingerprint();
+export const profile=readProfile(file);
+// In-memory code must not continue dispatching after replacement on disk.
+export function currentProfile(){
+  try{return !!original&&original===fingerprint()}catch{return false}
+}

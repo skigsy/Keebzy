@@ -101,20 +101,33 @@ internal static class CuaPointer {
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,int key,out Rectangle rect,int size);
     static void Quiet(bool click){
+        if(!Presence.cursorColor.IsEmpty)return; // Managed activity already has the shared owner surface.
         if(quietShown&&!click)return;
         quietShown=true;
         var area=Screen.PrimaryScreen.WorkingArea;
         float scale=Presence.Dpi(area.Location);
-        using(var img=DeskStyle.Background(click,scale,Crew.Get(source).Color)){
+        using(var img=DeskStyle.Background(click,scale,(Presence.cursorColor.IsEmpty?Crew.Get(source).Color:Presence.cursorColor))){
             quiet.PaintAt(img,new Point(area.Right-img.Width-18,area.Top+18));
         }
     }
-    static bool VisiblePin(){
+    static bool CurrentPin(){
         int pid;Rectangle r;
-        if(!pinned||IsIconic(pinWindow)||GetWindowThreadProcessId(pinWindow,out pid)==0||pid!=pinPid||
-          GetAncestor(WindowFromPoint(pin),2)!=pinWindow||DwmGetWindowAttribute(pinWindow,9,out r,16)!=0)return false;
-        // Native RECT is L,T,R,B. Cua window_bounds uses x,y,width,height.
+        if(!pinned||IsIconic(pinWindow)||!IsWindowVisible(pinWindow)||GetWindowThreadProcessId(pinWindow,out pid)==0||pid!=pinPid||
+            DwmGetWindowAttribute(pinWindow,9,out r,16)!=0)return false;
         return r.X==observed.X&&r.Y==observed.Y&&r.Width==observed.Right&&r.Height==observed.Bottom;
+    }
+    static bool VisiblePin(){return CurrentPin()&&GetAncestor(WindowFromPoint(pin),2)==pinWindow;}
+    static bool CoveredByPopup(){
+        if(!CurrentPin())return false;
+        var top=GetAncestor(WindowFromPoint(pin),2);
+        int pid;
+        int targetPid;
+        int thread=GetWindowThreadProcessId(top,out pid);
+        // WinForms menus and tool windows may have their own hidden root owner.
+        // Thread affinity is a visual hint only. A cover never receives input or a pulse.
+        return top!=IntPtr.Zero&&thread!=0&&pid==pinPid&&
+            (GetAncestor(top,3)==GetAncestor(pinWindow,3)||GetForegroundWindow()==top||
+             GetWindowThreadProcessId(pinWindow,out targetPid)==thread);
     }
     static void BackgroundHit(string line){
         var a=line.Split(' ');
@@ -136,7 +149,15 @@ internal static class CuaPointer {
                     pinBox=fb;
             }
         }
-        if(!VisiblePin()){pinned=false;pinBox=Rectangle.Empty;halo.Hide();ringWin.Hide();Quiet(clickRequested);return;}
+        if(!VisiblePin()){
+            pinBox=Rectangle.Empty;ringWin.Hide();
+            // The target can open a dialog inside its synchronous UIA handler,
+            // before the driver's receipt arrives. Never animate a click there.
+            if(CoveredByPopup()){
+                parked=true;ripple=false;quiet.Hide();quietShown=false;DrawPin(pin,-1);return;
+            }
+            pinned=false;halo.Hide();Quiet(false);return;
+        }
         pinFrom=reuse&&oldWindow==pinWindow?old:new Point(observed.X+observed.Width/2,observed.Y+observed.Height/2);
         double distance=Math.Sqrt(Math.Pow(pin.X-pinFrom.X,2)+Math.Pow(pin.Y-pinFrom.Y,2));
         if(!reduced&&distance>3&&GetAncestor(WindowFromPoint(pinFrom),2)==pinWindow)
@@ -146,7 +167,13 @@ internal static class CuaPointer {
     }
     static void DisplayPin(long elapsed){
         if(!pinned)return;
-        if(!VisiblePin()){halo.Hide();ringWin.Hide();parked=pinned=false;pinBox=Rectangle.Empty;Quiet(false);return;}
+        if(!VisiblePin()){
+            ringWin.Hide();pinBox=Rectangle.Empty;glideMs=0;
+            // An owned dialog can cover the dispatch target. Keep attribution
+            // over the popup, with no confirmation pulse or hit outline.
+            if(CoveredByPopup()){ripple=false;DrawPin(pin,-1);return;}
+            halo.Hide();parked=pinned=false;Quiet(false);return;
+        }
         var at=pin;
         if(elapsed<glideMs){
             at=Between(pinFrom,pin,elapsed/(double)glideMs);
@@ -156,7 +183,7 @@ internal static class CuaPointer {
         float ph=pulse?(elapsed-glideMs)/(float)dwell:-1;
         if(!reduced&&!pinBox.IsEmpty){
             int margin;
-            using(var rb=Presence.FollowRing(Presence.Dpi(pin),pinBox.Width,pinBox.Height,ph,Crew.Get(source).Color,out margin))
+            using(var rb=Presence.FollowRing(Presence.Dpi(pin),pinBox.Width,pinBox.Height,ph,(Presence.cursorColor.IsEmpty?Crew.Get(source).Color:Presence.cursorColor),out margin))
                 ringWin.PaintAt(rb,new Point(pinBox.X-margin,pinBox.Y-margin),255,false);
         }else ringWin.Hide();
         DrawPin(at,ph);
@@ -171,7 +198,7 @@ internal static class CuaPointer {
     static bool clickRequested;
     static void Paint(Point p,float phase){
         if(phase<0&&halo.Visible&&radius>0){
-            if(!SetWindowPos(halo.Handle,new IntPtr(-1),p.X-radius,p.Y-radius,0,0,0x415))halo.Hide();
+            if(!SetWindowPos(halo.Handle,PresenceWindow.PointerOrder(),p.X-radius,p.Y-radius,0,0,0x415))halo.Hide();
             shown=p;return;
         }
         using(var image=Presence.AgentRing(Presence.Dpi(p),phase,source)){
@@ -186,7 +213,7 @@ internal static class CuaPointer {
     // withdraw a visible pin on that signal. Physical dispatch is checked
     // independently by Valid(), Observation.Current() and the landing check.
     static bool VisualInterruption(){
-        if(Last()==stamp||parked&&VisiblePin())return false;
+        if(Last()==stamp||parked&&(VisiblePin()||CoveredByPopup()))return false;
         var p=Cursor.Position;
         if(ringParked&&Control.MouseButtons==MouseButtons.None&&GetForegroundWindow()==focus&&
             Math.Abs(p.X-restAnchor.X)<=6&&Math.Abs(p.Y-restAnchor.Y)<=6){
@@ -315,7 +342,7 @@ internal static class CuaPointer {
         warmFrame=background&&args[1]=="-2"&&frame!=null&&frame.FullyShown;
         background=args[1]=="-2";
         glideMs=0;
-        if(parked&&!VisiblePin())parked=pinned=false;
+        if(parked&&!VisiblePin()&&!CoveredByPopup())parked=pinned=false;
         if(ringParked&&VisualInterruption())ringParked=false;
         if(ringParked&&state==Stage.Settling&&points.Length>0){radius=0;Paint(shown,-1);}
         bool pointer=!background&&args[1]!="-1";
@@ -371,7 +398,11 @@ internal static class CuaPointer {
         if(!pointer&&!parked&&!ringParked){halo.Hide();ringWin.Hide();}
         // Legacy plans carry only the color. Agent identity is display-only.
         var style=args[7].Split(':');
-        source=Sources.Get(style.Length==2?style[1]:"agent");
+        source=Sources.Get(style.Length>=2?style[1]:"agent");
+        int rgb;
+        Presence.cursorColor=style.Length>2&&style[2].Length==7&&style[2][0]=='#'&&
+            Int32.TryParse(style[2].Substring(1),System.Globalization.NumberStyles.HexNumber,System.Globalization.CultureInfo.InvariantCulture,out rgb)?
+            Color.FromArgb(unchecked((int)0xff000000)|rgb):Color.Empty;
         if(frame==null||frame.mode!=style[0]||!frame.Current()){
             warmFrame=false;
             if(frame!=null)frame.Dispose();
@@ -384,7 +415,7 @@ internal static class CuaPointer {
         if(!pointer&&!parked&&!ringParked&&(background||quietShown))Quiet(false);
         else if(quietShown){quietShown=false;quiet.Hide();}
         if(pointer&&transferMs==0)Paint(start,-1);
-        if(halo.Visible&&!SetWindowPos(halo.Handle,new IntPtr(-1),0,0,0,0,0x213))throw new InvalidOperationException();
+        if(halo.Visible&&!SetWindowPos(halo.Handle,PresenceWindow.PointerOrder(),0,0,0,0,0x213))throw new InvalidOperationException();
         since=clock.ElapsedMilliseconds;state=Stage.Preparing;
     }
     static void Command(string line,long now){
@@ -504,7 +535,11 @@ internal static class CuaPointer {
                         }else if(background&&clickRequested)DisplayPin(now-since);else if(!background)Track(now);
                         break;
                     case Stage.Idle:
-                        if(parked&&!VisiblePin()){halo.Hide();ringWin.Hide();pinned=parked=false;pinBox=Rectangle.Empty;}
+                        if(parked&&!VisiblePin()){
+                            ringWin.Hide();pinBox=Rectangle.Empty;
+                            if(!CoveredByPopup()){halo.Hide();pinned=parked=false;}
+                            else if(now-lastIdleAt>=100){lastIdleAt=now;DrawPin(pin,-1);}
+                        }
                         if(VisualInterruption()){
                             if(quietShown){quiet.Hide();quietShown=false;}
                             halo.Hide();ringWin.Hide();parked=pinned=ringParked=false;pinBox=Rectangle.Empty;

@@ -57,6 +57,7 @@ pub const METHODS: &[&str] = &[
 enum Event {
     Browser(io::Result<Option<Value>>),
     Inventory(String, String, Value, Option<Vec<Value>>),
+    Reviewing(String, String, Value),
     Site(String, String, Value, &'static str),
     Joined(String, TcpStream),
     Line(String, Value),
@@ -160,6 +161,9 @@ fn serve(listener: TcpListener, key: String, open: Arc<AtomicBool>, tx: mpsc::Se
 }
 
 struct Host {
+    mode_dir: std::path::PathBuf,
+    subjects: HashMap<String, Value>,
+    reviews: crate::host_reviews::Queue,
     desk: Option<crate::authority::Desk>,
     leases: HashMap<String, (String, Value)>,
     last_check: Option<Instant>,
@@ -198,6 +202,8 @@ impl Host {
 
     fn drop_peer(&mut self, id: &str) {
         self.leases.remove(id);
+        self.subjects.remove(id);
+        self.reviews.clear(id);
         if let Some(stream) = self.peers.remove(id) {
             let _ = stream.shutdown(Shutdown::Both);
             let _ = write_native(&json!({"peer": id, "op": "disconnect"}));
@@ -297,8 +303,39 @@ impl Host {
         } else {
             None
         };
+        let doc = crate::policy::load(&self.mode_dir);
+        for peer in self.subjects.keys().cloned().collect::<Vec<_>>() {
+            let subject = &self.subjects[&peer];
+            let key = subject["modeKey"].as_str().unwrap_or_default();
+            let integration = subject["modeIntegration"].as_str().unwrap_or_default();
+            if control.stopped || self.desk.is_none() && crate::policy::suspended(&self.root, key) {
+                self.reviews.clear(&peer);
+                if !control.stopped {
+                    self.drop_peer(&peer);
+                }
+                continue;
+            }
+            let next = crate::policy::resolve(&doc, key, integration);
+            if next["mode"] != subject["mode"] || next["modeSource"] != subject["modeSource"] {
+                self.reviews.clear(&peer);
+                write_native(&json!({"peer":peer,"policy":next}))?;
+                if subject["call"].is_string() {
+                    self.drop_peer(&peer);
+                } else {
+                    self.subjects.insert(peer, next);
+                }
+            }
+        }
+        let (replies, beats) = self.reviews.poll();
+        for reply in replies {
+            write_native(&reply)?
+        }
+        for (peer, msg) in beats {
+            self.send_peer(&peer, &msg)
+        }
         let status = json!({"status": {
-            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":self.monitor.enabled()||self.desk.is_some(),"managed":self.desk.is_some(),"scopedPause":self.scoped_pause,
+            "defaultMode":if paired=="this"{doc["default"].clone()}else{Value::Null},
+            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":true,"managed":self.desk.is_some(),"scopedPause":self.scoped_pause,
             "paired": paired,
             "control": if control.stopped { "stopped" } else { "running" },
             "version": env!("CARGO_PKG_VERSION"),
@@ -396,6 +433,26 @@ impl Host {
                 self.root.pair(mine.as_deref().unwrap(), true)?;
             }
             // Recheck after a human decision, before the extension sends input.
+            Some("ownerMode") if self.serving() => {
+                let subject = msg["peer"].as_str().and_then(|p| self.subjects.get(p));
+                if crate::policy::set(
+                    &self.mode_dir,
+                    msg["scope"].as_str().unwrap_or_default(),
+                    subject,
+                    &msg["mode"],
+                )
+                .is_ok()
+                {
+                    let _ = self.root.audit("host", "owner", "mode", "changed");
+                }
+            }
+            Some("review" | "reviewProgress" | "withdrawReview") if self.serving() => {
+                if let Some(peer) = msg["peer"].as_str() {
+                    if let Some(subject) = self.subjects.get(peer) {
+                        self.reviews.update(&msg, peer, subject, &subject["call"]);
+                    }
+                }
+            }
             Some("check_sites") => {
                 self.refresh()?;
                 if let (Some(desk), Some(peer), Some(sites)) =
@@ -439,7 +496,13 @@ impl Host {
                                 msg["listing"] == true,
                             );
                             thread::spawn(move || {
-                                let decision = desk.site(&stamp, &site, listing);
+                                let decision = desk.site(&stamp, &site, listing, || {
+                                    let _ = tx.send(Event::Reviewing(
+                                        peer.clone(),
+                                        id.clone(),
+                                        checked.clone(),
+                                    ));
+                                });
                                 let _ = tx.send(Event::Site(peer, id, checked, decision));
                             });
                             return Ok(());
@@ -448,13 +511,33 @@ impl Host {
                     write_native(&json!({"checked":msg["id"],"authorized":false}))?;
                     return Ok(());
                 }
-                let authorized = self.desk.as_ref().is_none_or(|desk| {
-                    msg["peer"]
+                let active = msg["peer"]
+                    .as_str()
+                    .and_then(|p| self.subjects.get(p))
+                    .is_some_and(|s| s["call"].is_string() && s["call"] == msg["call"]);
+                let surface = self.desk.is_some()
+                    || msg["peer"]
                         .as_str()
-                        .and_then(|p| self.leases.get(p))
-                        .is_some_and(|(id, stamp)| msg["call"] == *id && desk.witness(stamp))
-                });
-                write_native(&json!({"checked": msg["id"],"authorized":authorized}))?;
+                        .and_then(|p| self.subjects.get(p))
+                        .is_some_and(|s| s["read"] == true)
+                    || crate::desktop::visible(&self.root);
+                let authorized = active
+                    && !self.control.stopped
+                    && surface
+                    && self.desk.as_ref().is_none_or(|desk| {
+                        msg["peer"]
+                            .as_str()
+                            .and_then(|p| self.leases.get(p))
+                            .is_some_and(|(id, stamp)| msg["call"] == *id && desk.witness(stamp))
+                    });
+                let reason = if !surface && !self.control.stopped {
+                    "controller_unavailable"
+                } else {
+                    "stopped"
+                };
+                write_native(
+                    &json!({"checked": msg["id"],"authorized":authorized,"reason":reason}),
+                )?;
                 return Ok(());
             }
             // Any owner surface may stop. Stopping is always allowed.
@@ -507,6 +590,14 @@ impl Host {
                         }
                         if data.get("progress").is_none() {
                             self.leases.remove(&peer);
+                        }
+                    }
+                    if let Some(s) = self.subjects.get_mut(&peer) {
+                        if s["call"] != data["id"] {
+                            return Ok(());
+                        }
+                        if data.get("progress").is_none() {
+                            s["call"] = Value::Null
                         }
                     }
                     self.send_peer(&peer, &data);
@@ -566,17 +657,85 @@ impl Host {
         {
             self.send_peer(id, &refuse("audit_unavailable"));
         } else {
-            if let Some(desk) = &self.desk {
-                if self.leases.contains_key(id) || !desk.witness(&msg["lease"]) {
+            let read = matches!(method, "pages" | "snapshot" | "wait" | "screenshot")
+                && msg["params"]["allowDebugger"] != true;
+            if msg["adapterVersion"] != env!("CARGO_PKG_VERSION")
+                || self.extension_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
+            {
+                self.send_peer(id, &refuse("stale_adapter"));
+                return Ok(());
+            }
+            let auth = if let Some(desk) = &self.desk {
+                let Some(witness) = desk.witness_info(&msg["lease"]) else {
                     self.send_peer(id, &refuse("control_offline"));
                     return Ok(());
-                }
+                };
+                witness
+            } else {
+                msg.clone()
+            };
+            let key = auth["modeKey"].as_str().unwrap_or_default();
+            let integration = auth["modeIntegration"].as_str().unwrap_or_default();
+            if key.is_empty()
+                || integration.is_empty()
+                || self.desk.is_none()
+                    && (key.len() != 36
+                        || !state::is_hex(&key.replace('-', ""), 32)
+                        || crate::policy::suspended(&self.root, key))
+                || self.subjects.get(id).is_some_and(|p| {
+                    p["modeKey"] != key
+                        || p["modeIntegration"] != integration
+                        || p["call"].is_string()
+                })
+            {
+                self.send_peer(id, &refuse("identity_changed"));
+                return Ok(());
+            }
+            let mut subject =
+                crate::policy::resolve(&crate::policy::load(&self.mode_dir), key, integration);
+            if self.desk.is_some() && auth["mode"] != subject["mode"] {
+                self.send_peer(id, &refuse("mode_changed"));
+                return Ok(());
+            }
+            if !read && self.desk.is_none() && !crate::desktop::visible(&self.root) {
+                self.send_peer(id, &refuse("controller_unavailable"));
+                return Ok(());
+            }
+            if subject["mode"] == "passenger" && !read {
+                self.send_peer(id, &refuse("passenger_read_only"));
+                return Ok(());
+            }
+            if self.desk.is_some() {
                 self.leases
                     .insert(id.to_string(), (call.to_string(), msg["lease"].clone()));
             }
+            let color = if self.desk.is_some() {
+                auth["colorHex"].clone()
+            } else {
+                crate::desktop::overlay(&self.root)["hexColors"][key].clone()
+            };
+            // Only a controller witness may identify a managed grant generation.
+            let changed = self.desk.is_some()
+                && self
+                    .subjects
+                    .get(id)
+                    .is_some_and(|p| p["authorizationEpoch"] != auth["authorizationEpoch"]);
+            if changed {
+                self.reviews.clear(id);
+            }
+            if self.desk.is_some() {
+                subject["authorizationEpoch"] = auth["authorizationEpoch"].clone();
+                subject["managedClient"] = msg["lease"]["client"].clone();
+            }
+            subject["client"] = json!(client);
+            subject["call"] = json!(call);
+            subject["read"] = json!(read);
             let data = json!({"op": "command", "id": call, "method": method,
+                "mode":subject["mode"],"modeSource":subject["modeSource"],"modeKey":key,
+                "modeRevision":subject["modeRevision"],"modeIntegration":integration,"colorHex":color,
                 "params": msg["params"], "client": client,
-                "reset_observations": msg["reset_observations"] == true});
+                "reset_observations": changed || msg["reset_observations"] == true});
+            self.subjects.insert(id.to_owned(), subject);
             write_native(&json!({"peer": id, "data": data}))?;
         }
         Ok(())
@@ -603,7 +762,11 @@ pub fn run(origin: &str) -> io::Result<()> {
             }
         }
     });
+    let mode_dir = crate::policy::directory(&root, &config);
     let mut host = Host {
+        reviews: crate::host_reviews::Queue::new(&mode_dir),
+        mode_dir,
+        subjects: HashMap::new(),
         desk: crate::authority::Desk::configured(&config)?,
         last_check: None,
         paused: false,
@@ -665,6 +828,16 @@ pub fn run(origin: &str) -> io::Result<()> {
                         write_native(
                             &json!({"checked":checked,"authorized":false,"reason":"control_offline"}),
                         )?;
+                    }
+                }
+                Ok(Event::Reviewing(peer, id, checked)) => {
+                    if host
+                        .leases
+                        .get(&peer)
+                        .is_some_and(|(current, _)| *current == id)
+                    {
+                        write_native(&json!({"checking":checked}))?;
+                        host.send_peer(&peer, &json!({"id":id,"reviewPending":true}));
                     }
                 }
                 Ok(Event::Site(peer, id, checked, decision)) => {

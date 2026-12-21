@@ -202,13 +202,9 @@ internal static class DeskStyle {
             LineAlignment=StringAlignment.Center,FormatFlags=StringFormatFlags.NoWrap,Trimming=StringTrimming.EllipsisCharacter})
         using(var b=new SolidBrush(color))g.DrawString(label,font,b,area,fmt);
     }
-    static void Logo(Graphics g,float x,float y,float size){
-        if(Presence.robot!=null)g.DrawImage(Presence.robot,x,y,size,size);
-    }
-
     internal const int ShadowX=10,ShadowTop=6,ShadowBottom=12;
-    internal const int PillTop=ShadowTop,PillHeight=48;
-    internal const int PillWidth=344,AskPillWidth=546;
+    internal const int PillTop=ShadowTop,PillHeight=60;
+    internal const int PillWidth=376,AskPillWidth=546;
     internal const int BarWidth=PillWidth+ShadowX*2;
     internal const int PassiveWidth=320+ShadowX*2;
     internal static int CapsuleHeight(int rows){return PillHeight;}
@@ -234,67 +230,6 @@ internal static class DeskStyle {
             detail=detail.Replace('_',' ');
             detail=char.ToUpperInvariant(detail[0])+detail.Substring(1);
         }
-    }
-    internal static int MeasurePassiveLogicalWidth(string action,out int hideLeft,out int hideRight){
-        string title,detail;SplitFeed(action,out title,out detail);
-        using(var probe=new Bitmap(1,1))using(var g=Graphics.FromImage(probe))
-        using(var brand=UiFont(12.5f,FontStyle.Bold))using(var body=UiFont(12.5f)){
-            float titleW=(float)Math.Ceiling(MeasureText(g,title,brand));
-            float detailW=(float)Math.Ceiling(MeasureText(g,detail,body));
-            // Orb(10..30) + gap(10) + dot(8) + gap(8) + title + gap(8) + detail + gap(12) + close(26)
-            int cap=(int)Math.Ceiling(38+16+titleW+10+detailW+38);
-            cap=Math.Max(220,Math.Min(420,cap));
-            hideLeft=ShadowX+cap-30;
-            hideRight=ShadowX+cap-6;
-            return cap+ShadowX*2;
-        }
-    }
-    // Display-only renderers without a desk still describe a single Muse session.
-    internal static Bitmap Bar(string action,float scale,string mode,bool passive,bool workstation=false){
-        var source=workstation?Sources.Muse:Sources.Get("agent");
-        if(!passive)return Bar(new List<SessionRow>{new SessionRow{source=source,label=source.name,
-            surface="Windows",activity=action,active=action!="Waiting"}},0,scale);
-        int hideL,hideR;
-        int totalW=MeasurePassiveLogicalWidth(action,out hideL,out hideR);
-        int capW=totalW-ShadowX*2,capH=38;
-        int totalH=capH+ShadowTop+ShadowBottom;
-        var image=new Bitmap((int)Math.Ceiling(totalW*scale),(int)Math.Ceiling(totalH*scale),PixelFormat.Format32bppPArgb);
-        using(var g=Graphics.FromImage(image))
-        using(var brand=UiFont(12.5f,FontStyle.Bold))
-        using(var body=UiFont(12.5f)){
-            g.ScaleTransform(scale,scale);
-            g.SmoothingMode=SmoothingMode.AntiAlias;
-            g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-            g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-            DrawCapsule(g,new RectangleF(ShadowX,ShadowTop,capW,capH),capH/2f,warm:true,shadow:true);
-            var orb=Presence.orbIdle??Presence.robot;
-            if(orb!=null)g.DrawImage(orb,ShadowX+10,ShadowTop+(capH-20)/2f,20,20);
-            string title,detail;SplitFeed(action,out title,out detail);
-            Color accent=title=="MeshCentral"?Coral:Tint(mode);
-            DrawGlowDot(g,ShadowX+40,ShadowTop+capH/2f,3.1f,accent);
-            float titleW=(float)Math.Ceiling(MeasureText(g,title,brand))+4f;
-            Write(g,title,brand,accent,new RectangleF(ShadowX+49,ShadowTop-0.5f,titleW+4,capH));
-            float detailX=ShadowX+49+titleW+4;
-            Write(g,detail,body,Color.FromArgb(222,222,228),new RectangleF(detailX,ShadowTop-0.5f,Math.Max(20,hideL-detailX-4),capH));
-            float cx=(hideL+hideR)/2f,cy=ShadowTop+capH/2f;
-            using(var pen=new Pen(Muted,1.45f){StartCap=LineCap.Round,EndCap=LineCap.Round}){
-                g.DrawLine(pen,cx-4f,cy-4f,cx+4f,cy+4f);
-                g.DrawLine(pen,cx+4f,cy-4f,cx-4f,cy+4f);
-            }
-        }
-        return image;
-    }
-    // Display-only renderers without a desk still describe sessions through the same bar.
-    internal static Bitmap Bar(List<SessionRow> rows,int more,float scale){
-        var agents=new List<AgentRow>();
-        foreach(var r in rows){
-            var a=new AgentRow{source=r.source,label=r.label,title="",state=r.stopped?"Stopped":r.active?"Acting":"Waiting",detail=r.activity,pointer=r.pointer};
-            a.routes.Add(new RouteRow{client=r.client,route=r.route,surface=r.surface,activity=r.activity,active=r.active,stopped=r.stopped,pointer=r.pointer});
-            agents.Add(a);
-        }
-        var bar=Bar(agents,scale,new BarView());
-        CrewInto(bar,scale,agents,0f,true);
-        return bar;
     }
     internal static Color StateInk(string state){
         switch(state){
@@ -377,12 +312,6 @@ internal static class DeskStyle {
     internal static bool CanResume(List<AgentRow> agents,bool held){
         return agents.Count>0?agents.All(a=>a.AllStopped):held;
     }
-    static void Decision(Graphics g,BarView view,RectangleF area,Font font,string text,string action,string tip){
-        if(action=="allow")DrawGoldButton(g,area,15,view.hover==action,false);
-        else DrawDarkButton(g,area,15,view.hover==action,false);
-        Write(g,text,font,action=="allow"?Ink:Text,area,true);
-        view.hits.Add(new BarHit{area=area,action=action,tip=tip,request=view.request});
-    }
     internal static int TargetHeight(string subject,float width,float scale){
         using(var probe=new Bitmap(1,1))
         using(var g=Graphics.FromImage(probe))
@@ -396,108 +325,85 @@ internal static class DeskStyle {
         using(var format=new StringFormat{Trimming=StringTrimming.None,LineAlignment=StringAlignment.Center})
             g.DrawString(subject,font,ink,area,format);
     }
+    static void Circle(Graphics g,RectangleF r,Color top,Color bottom){
+        using(var brush=new LinearGradientBrush(r,top,bottom,90f))
+        using(var rim=new Pen(Color.FromArgb(64,Color.White),1)){
+            g.FillEllipse(brush,r);g.DrawEllipse(rim,r);
+        }
+    }
     internal static Bitmap Bar(List<AgentRow> agents,float scale,BarView view){
+        var visible=DeskProjection.Visible(agents,Math.Max(1,view.capacity),view.offset);
+        int hidden=agents.Count-visible.Count;
+        int stride=38+(int)Math.Round(7*view.fan);
+        bool idle=visible.Count==0;
+        string text=view.message??(view.allHeld?"Stopped":"Idle");
+        int faces=idle?(text=="Idle"?52:text=="Stopped"?86:132):40+stride*(visible.Count-1);
+        if(idle)faces+=view.collapse;
+        int width=20+faces+50+(view.allHeld&&!idle?68:0)+(hidden>0?48:0)+(view.pending>1?48:0);
+        var image=new Bitmap((int)Math.Ceiling((width+2*ShadowX)*scale),(int)Math.Ceiling(BarHeight(1)*scale),PixelFormat.Format32bppPArgb);
         view.hits.Clear();view.tips.Clear();
-        bool asking=!String.IsNullOrEmpty(view.askSubject);
-        bool resume=!asking&&CanResume(agents,view.allHeld);
-        int w=asking?AskPillWidth:PillWidth;
-        int h=asking?94+TargetHeight(view.askSubject,w-36,scale):PillHeight;
-        var image=new Bitmap((int)Math.Ceiling((w+ShadowX*2)*scale),(int)Math.Ceiling((h+ShadowTop+ShadowBottom)*scale),PixelFormat.Format32bppPArgb);
-        var pill=new RectangleF(ShadowX,ShadowTop,w,h);
-        view.pillRect=pill;
         using(var g=Graphics.FromImage(image))
-        using(var name=UiFont(13.5f,FontStyle.Bold))
-        using(var body=UiFont(13f))
-        using(var button=UiFont(12f,FontStyle.Bold)){
+        using(var font=Fonts.Ui(13,true))
+        using(var glyph=new Pen(Ink,2){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}){
             g.ScaleTransform(scale,scale);
-            g.SmoothingMode=SmoothingMode.AntiAlias;
             g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-            DrawCapsule(g,pill,asking?18f:24f);
-            var main=new RectangleF(pill.Right-85,pill.Y+9,76,30);
-            string action=resume?"resume":"stop";
-            bool hot=view.hover==action;
-            if(resume)DrawGoldButton(g,main,15,hot,false);
-            else Box(g,main,15,Color.FromArgb(hot?102:53,245,84,80),Color.FromArgb(hot?208:134,255,115,110));
-            Write(g,resume?"Resume":"Stop all",button,resume?Ink:Color.FromArgb(255,176,171),main,true);
-            view.hits.Add(new BarHit{area=main,action=action,tip=resume?"Resume everyone still paused":"Stop all · Esc"});
-            float x=pill.Left+46,cy=PillTop+24;
-            if(asking){
-                string who=view.askAgent==null?"Keebzy":view.askAgent.label;
-                Write(g,who+"  ·  "+view.askAction+"  ·  "+view.askRisk,name,GoldTop,new RectangleF(x,PillTop,main.X-x-8,48));
-                var target=new RectangleF(pill.Left+18,PillTop+42,w-36,h-94);
-                int fitted,lines;
-                using(var format=new StringFormat{Trimming=StringTrimming.None})
-                    g.MeasureString(view.askSubject,body,target.Size,format,out fitted,out lines);
-                bool visible=fitted==view.askSubject.Length;
-                DrawTarget(g,visible?view.askSubject:"Destination does not fit. Decline this request.",body,target);
-                float bottom=pill.Bottom-42;
-                Write(g,"Expires after 25 seconds",button,Muted,new RectangleF(pill.Left+16,bottom,169,30));
-                if(visible)Decision(g,view,new RectangleF(pill.Right-116,bottom,102,30),button,"Allow once","allow","Allow this action once");
-                if(visible&&view.askRisk=="Access")
-                    Decision(g,view,new RectangleF(pill.Right-222,bottom,98,30),button,"Remember","remember","Always allow this destination");
-                Decision(g,view,new RectangleF(pill.Right-(view.askRisk=="Access"?312:206),bottom,82,30),button,"Decline","deny","Decline this request");
-                return image;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            view.pillRect=new RectangleF(ShadowX,ShadowTop,width,60);
+            DrawCapsule(g,view.pillRect,30,false);
+            var hits=view.hits;
+            hits.Add(new BarHit{area=RectangleF.Inflate(view.pillRect,-6,-5),action="expand",tip=view.expanded?"Close activity":"Show activity"});
+            float x=ShadowX+10,y=ShadowTop+10;
+            if(idle){
+                Write(g,text,font,view.allHeld?Coral:Text,new RectangleF(x,y,faces,40),true);
+                x+=faces;
             }
-            float cx=main.X-16;
-            if(agents.Count>0)Chevron(g,cx,cy,view.below==view.expanded,view.hover=="expand"?Text:Muted,4.5f,1.65f);
-            float end=cx-10;
-            int count=Math.Min(3,agents.Count);
-            for(int i=count-1;i>=0;i--){
-                float center=cx-18-8*(count-i-1);
-                Color tint=agents[i].AllStopped?Faint:agents[i].ColorPreference.Color;
-                using(var fill=new SolidBrush(tint))
-                using(var edge=new Pen(Surface,1.45f)){
-                    g.FillEllipse(fill,center-5.5f,cy-5.5f,11,11);
-                    g.DrawEllipse(edge,center-5.5f,cy-5.5f,11,11);
-                }
-                end=center-10;
+            var badges=new List<BarHit>();
+            foreach(var a in visible){
+                var face=new RectangleF(x,y,40,40);
+                string badge=a.Badge(view.minimal);
+                Drift.Face(g,x+20,y+20,40,a.Ink,view.allHeld?"stopped":a.Expression,badge,a.Key.GetHashCode(),view.ms,view.reduced);
+                hits.Add(new BarHit{area=face,action="agent:"+a.Key,tip=a.label+" \u00b7 "+a.detail});
+                if(a.reviewId!=null)badges.Add(new BarHit{area=new RectangleF(x+24,y+24,20,20),action="review:"+a.reviewId,tip="Review "+a.label});
+                x+=stride;
             }
-            string head;
-            string tail=Summary(agents,resume,out head);
-            string caption=head+" · "+tail;
-            var area=new RectangleF(x,PillTop,end-x,48);
-            if(!resume&&agents.Count==1&&!String.IsNullOrEmpty(view.toast)){
-                caption=view.toast;Write(g,caption,body,GoldTop,area);
+            hits.AddRange(badges);
+            if(!idle)x+=40-stride;
+            if(hidden>0){
+                x+=8;
+                var more=new RectangleF(x,y,40,40);
+                Circle(g,more,Color.FromArgb(67,81,114),Color.FromArgb(22,31,55));
+                Write(g,"+"+hidden,font,Text,more,true);
+                hits.Add(new BarHit{area=more,action="expand",tip="Show all agents. Wheel or swipe to browse"});
+                x+=40;
+            }
+            if(view.pending>1){
+                x+=8;
+                var bulk=new RectangleF(x,y,40,40);
+                Circle(g,bulk,GoldTop,GoldBottom);
+                for(int n=0;n<=6;n+=6)g.DrawLines(glyph,new[]{new PointF(x+9+n,y+20),new PointF(x+14+n,y+25),new PointF(x+24+n,y+15)});
+                var count=new RectangleF(x+25,y+24,view.pending>=100?25:19,19);
+                Box(g,count,10,Surface,Gold);
+                using(var small=Fonts.Ui(9,true))Write(g,view.pending.ToString(),small,Gold,count,true);
+                hits.Add(new BarHit{area=bulk,action="reviews",tip="Review pending requests"});
+                x+=40;
+            }
+            x+=10;
+            if(view.allHeld&&!idle){
+                Write(g,"Stopped",font,Coral,new RectangleF(x,y,62,40),true);
+                x+=68;
+            }
+            var control=new RectangleF(x,y,40,40);
+            string action=view.allHeld?"resume":"stop";
+            if(view.allHeld){
+                Circle(g,control,GoldTop,GoldBottom);
+                using(var brush=new SolidBrush(Ink))g.FillPolygon(brush,new[]{new PointF(x+15,y+11),new PointF(x+29,y+20),new PointF(x+15,y+29)});
             }else{
-                // Keep double-digit aggregate counts intact. For a single agent,
-                // long names and activity remain available in the hover tip.
-                bool dense=agents.Count!=1&&TextWidth(g,head,name)+TextWidth(g,"·  "+tail,body)>area.Width;
-                using(var compactName=UiFont(12f,FontStyle.Bold))
-                using(var compactText=UiFont(11.5f)){
-                    var titleFont=dense?compactName:name;
-                    float first=Math.Min(TextWidth(g,head,titleFont),area.Width-55);
-                    Write(g,head,titleFont,resume?Coral:Text,new RectangleF(x,PillTop,first,48));
-                    Write(g,"·  "+tail,dense?compactText:body,Muted,new RectangleF(x+first,PillTop,area.Width-first,48));
-                }
+                Circle(g,control,Color.FromArgb(255,165,156),Color.FromArgb(255,102,110));
+                Box(g,new RectangleF(x+14,y+14,12,12),3,Color.FromArgb(93,12,25),Color.Empty);
             }
-            if(agents.Count>0)view.hits.Add(new BarHit{area=new RectangleF(pill.X,pill.Y,main.X-pill.X-1,48),action="expand",tip=caption+" · "+(view.expanded?"Hide":"Show")+" all agents"});
+            hits.Add(new BarHit{area=RectangleF.Inflate(control,4,4),action=action,tip=view.allHeld?"Resume all":"Stop all \u00b7 Esc"});
         }
         return image;
-    }
-    internal static void CrewInto(Bitmap image,float scale,IList<AgentRow> agents,float phase,bool reduced){
-        using(var g=Graphics.FromImage(image)){
-            g.ScaleTransform(scale,scale);
-            g.SmoothingMode=SmoothingMode.AntiAlias;
-            g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-            float cx=ShadowX+24,cy=PillTop+24;
-            bool held=image.Width<(AskPillWidth*scale)&&agents.All(a=>a.AllStopped);
-            float radius=14f+(reduced?0f:0.5f*(float)Math.Sin(phase*2.8));
-            using(var rim=new Pen(Color.FromArgb(165,held?Coral:Gold),1.2f))
-                g.DrawEllipse(rim,cx-radius,cy-radius,radius*2,radius*2);
-            if(held){
-                // The live asset has a green activity indicator. Mirror its clear half
-                // for the resting gold orb, so a held session cannot appear live.
-                var orb=Presence.robot;
-                if(orb!=null){
-                    var save=g.Save();
-                    g.SetClip(new RectangleF(cx-12,cy-12,12,24));
-                    Logo(g,cx-12,cy-12,24);g.Restore(save);
-                    save=g.Save();g.TranslateTransform(2*cx,0);g.ScaleTransform(-1,1);
-                    g.SetClip(new RectangleF(cx-12,cy-12,12,24));
-                    Logo(g,cx-12,cy-12,24);g.Restore(save);
-                }
-            }else Logo(g,cx-12,cy-12,24);
-        }
     }
     internal static void Chevron(Graphics g,float cx,float cy,bool up,Color color,float size=5f,float stroke=1.7f){
         using(var pen=new Pen(color,stroke){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}){
@@ -511,7 +417,7 @@ internal static class DeskStyle {
             float w=TextWidth(g,source.name,font)+12;
             var r=new RectangleF(flip?x-w:x,y,w,21f);
             DrawShadow(g,r,10.5f,layers:3,yOffset:1.5f);
-            Box(g,r,10.5f,Crew.Get(source).Color,Color.FromArgb(96,255,255,255));
+            Box(g,r,10.5f,Presence.cursorColor.IsEmpty?Crew.Get(source).Color:Presence.cursorColor,Color.FromArgb(96,255,255,255));
             Write(g,source.name,font,Crew.Ink,r,true);
         }
     }
@@ -529,7 +435,7 @@ internal static class DeskStyle {
                 g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
                 g.InterpolationMode=InterpolationMode.HighQualityBicubic;
                 DrawCapsule(g,new RectangleF(ShadowX,ShadowTop,capW,capH),capH/2f,warm:true,shadow:true);
-                Logo(g,ShadowX+10,ShadowTop+(capH-20)/2f,20);
+                Drift.Face(g,ShadowX+20,ShadowTop+capH/2f,22,tint,"working","",0,0,true);
                 Write(g,"Background",body,Color.FromArgb(226,226,232),new RectangleF(ShadowX+36,ShadowTop-0.5f,textW+4,capH));
                 DrawGlowDot(g,dotX,ShadowTop+capH/2f,3f,tint);
                 if(click){
@@ -754,7 +660,7 @@ internal sealed class SessionList : Panel {
     internal void Display(List<SessionRow> rows,string[] feed,bool enabled){
         int rowHeight=(int)Math.Round(48*Height/100f),button=(int)Math.Round(26*Height/100f);
         int width=Width-((rows.Count+feed.Length)>2?SystemInformation.VerticalScrollBarWidth:0);
-        string next=Height+"#"+width+"#"+enabled+"#"+string.Join("|",rows.ConvertAll(r=>r.client+"/"+Crew.Get(r.source,r.colorKey).Color.ToArgb()+"/"+r.label+"/"+r.surface+"/"+r.activity+"/"+r.pointer+"/"+r.stopped).ToArray())+"#"+string.Join("|",feed);
+        string next=Height+"#"+width+"#"+enabled+"#"+string.Join("|",rows.ConvertAll(r=>r.client+"/"+r.ink.ToArgb()+"/"+r.label+"/"+r.surface+"/"+r.activity+"/"+r.pointer+"/"+r.stopped).ToArray())+"#"+string.Join("|",feed);
         if(next==signature)return;
         signature=next;SuspendLayout();
         foreach(Control old in Controls.Cast<Control>().ToList()){Controls.Remove(old);old.Dispose();}
@@ -763,7 +669,7 @@ internal sealed class SessionList : Panel {
             Controls.Add(new SessionRowView(null,"No active sessions","","",false,false){Left=0,Top=0,Width=width,Height=rowHeight});
         }
         foreach(var row in rows){
-            var view=new SessionRowView(row.source,row.label,row.surface,row.activity,row.pointer,row.stopped,row.colorKey){Left=0,Top=y,Width=width,Height=rowHeight,
+            var view=new SessionRowView(row.source,row.label,row.surface,row.activity,row.pointer,row.stopped,row.colorKey,row.ink){Left=0,Top=y,Width=width,Height=rowHeight,
                 AccessibleName=row.Accessible,Selected=Selected!=null&&row.client==Selected};
             string client=row.client;var bound=row;
             view.Click+=(o,e)=>{Selected=client;foreach(var v in Controls.OfType<SessionRowView>())v.Selected=v==o;};
@@ -790,7 +696,9 @@ internal sealed class SessionList : Panel {
 internal sealed class SessionRowView : Control {
     readonly Source source;readonly string label,surface,activity,colorKey;readonly bool pointer,stopped;bool selected;
     internal bool Selected {get{return selected;}set{if(selected!=value){selected=value;Invalidate();}}}
-    internal SessionRowView(Source source,string label,string surface,string activity,bool pointer,bool stopped,string colorKey=null){
+    readonly Color tint;
+    internal SessionRowView(Source source,string label,string surface,string activity,bool pointer,bool stopped,string colorKey=null,Color ink=default(Color)){
+        tint=ink.IsEmpty?(source!=null?Crew.Get(source,colorKey).Color:DeskStyle.Gold):ink;
         this.colorKey=colorKey;
         this.source=source;this.label=label;this.surface=surface;this.activity=activity;this.pointer=pointer;this.stopped=stopped;
         DoubleBuffered=true;Font=DeskStyle.UiFont(9.5f,FontStyle.Regular,GraphicsUnit.Point);TabStop=false;AccessibleRole=AccessibleRole.ListItem;
@@ -806,7 +714,7 @@ internal sealed class SessionRowView : Control {
         g.ScaleTransform(scale,scale);
         float w=Width/scale;
         if(selected){
-            Color accent=source!=null?Crew.Get(source,colorKey).Color:DeskStyle.Gold;
+            Color accent=tint;
             DeskStyle.Box(g,new RectangleF(5,3,w-10,42),10f,Color.FromArgb(24,accent),Color.FromArgb(95,accent));
         }
         if(Top>0)using(var line=new Pen(Color.FromArgb(18,255,255,255)))g.DrawLine(line,12,0,w-12,0);
@@ -815,7 +723,7 @@ internal sealed class SessionRowView : Control {
                 DeskStyle.Write(g,label,body,DeskStyle.Muted,new RectangleF(16,0,w-32,48));
             return;
         }
-        DeskStyle.DrawGlowDot(g,24f,24f,5f,source!=null?Crew.Get(source,colorKey).Color:DeskStyle.Gold);
+        Drift.Face(g,24,24,26,tint,stopped?"paused":"working",pointer?"pointer":"",0,0,true);
         float tx=42f;
         float right=w-48f;
         using(var nameFont=DeskStyle.UiFont(12.5f,FontStyle.Bold))
@@ -843,7 +751,11 @@ internal sealed class BarHit {
 }
 // What the pill shows. below: the pill sits at the top, so the drop list opens downward.
 internal sealed class BarView {
-    internal bool expanded,below,allHeld,cooling;
+    internal bool expanded,below,allHeld,cooling,minimal,reduced;
+    internal int capacity=7,offset,pending,collapse;
+    internal long ms;
+    internal float fan;
+    internal string message;
     internal string request="",hover="",toast="",askSubject="",askRisk="",askAction="";
     internal AgentRow askAgent;
     internal RectangleF pillRect;

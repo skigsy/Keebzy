@@ -67,7 +67,7 @@ sealed class SetupWizard : Form {
                 if(!radio.Checked)return;
                 mode=values[index];profile=index==0?"standard":index==1?"custom":"advanced";
                 status.Text=(index==1?"": "Chrome requires debugger access for explicit trusted actions. You choose sites after pairing. ")+
-                    (index==0?"":"Windows allows app observation and reviewed input. ")+"Use Stop all or Esc to interrupt work.";
+                    "Copilot asks before consequential actions. Stop or Esc interrupts work.";
                 next.Enabled=true;
             };
         }

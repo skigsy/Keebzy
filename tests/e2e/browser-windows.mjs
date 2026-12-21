@@ -197,7 +197,7 @@ try {
     const report = cli(['verify', '--root', root, '--json']);
     assert.equal(report.ok, true, JSON.stringify(report.checks));
     assert.deepEqual(report.checks.map((c) => c.name),
-      [...(both ? ['desktop_adapter'] : []), 'extension_files', 'host_manifest', 'browser_registration', 'state_private', 'extension_version', 'client_tools', both ? 'desktop_tools' : 'desktop_tools_absent', 'peer_detection']);
+      [...(!controller ? ['desktop_adapter'] : []), 'extension_files', 'host_manifest', 'browser_registration', 'state_private', 'extension_version', 'client_tools', both ? 'desktop_tools' : 'desktop_tools_absent', 'peer_detection']);
     assert.equal(report.status.paired, false);
     assert.ok(existsSync(join(root, 'extension', 'keebzy-wordmark.svg')), 'wordmark SVG packaged');
     assert.ok(existsSync(join(root, 'extension', 'keebzy-wordmark.png')), 'wordmark PNG packaged');
@@ -238,6 +238,26 @@ try {
     assert.equal(enroll.status,0,enroll.stderr);
   }
   let a = await launch('profile-a');
+  // Explicitly open the toolbar. The worker never creates a second modal.
+  const showReview=async (expected=1)=>{
+    const p=await a.popup();
+    const next=p.locator('.request [data-choice=once]').nth(expected-1);
+    if(expected>1){
+      const refresh=p.getByRole('button',{name:/^Refresh ·/});
+      await next.or(refresh).first().waitFor({timeout:10000});
+      if(await refresh.isVisible())await refresh.click();
+    }
+    await next.waitFor({timeout:10000});
+    return p;
+  };
+  const dismissReview=async p=>{
+    await p.locator('.request').first().waitFor({state:'hidden',timeout:7000});
+    await p.close();
+  };
+  const chooseReview=async (p,choice)=>{
+    await tap(p,'.request [data-choice='+choice+']');
+    await dismissReview(p);
+  };
   await step('the extension ID matches and the first profile pairs itself', async () => {
     assert.equal(new URL(a.worker.url()).host, ID);
     await until('bridge', () => state('bridge.json'));
@@ -336,6 +356,9 @@ try {
       await tap(popup,'#stop');
       await until('shared Stop file',()=>existsSync(join(controller,'desk','hold')));
       await agent.refused('list_pages',{},/stopped/i);
+      // A stale first frame can still show Stop before the popup has ever
+      // rendered the fixture hold. Observe both edges, not the initial state.
+      await until('extension observes managed Stop',async()=>await popup.locator('#stop').isHidden());
       assert.ok(await popup.locator('#resume').isHidden());
       await agent.ok('resume_control');
       await until('resumed from chat',()=>!existsSync(join(controller,'desk','hold')));
@@ -360,13 +383,13 @@ try {
   if (muse) await step('Muse cancels a pending payment review, preserves reads and requires fresh observations', async () => {
     const {pageId} = await agent.ok('new_page', {url:site+'/pay?peer'});
     const snap = await agent.ok('take_snapshot', {pageId});
-    const prompt = a.context.waitForEvent('page', {predicate:p=>p.url().includes('/approve.html'),timeout:10000});
+    const prompt = showReview();
     const pending = agent.call('fill',{pageId,uid:snap.controls.find(c=>c.sensitive).uid,value:'123'});
     const approval = await prompt;
-    await approval.locator('#allow').waitFor();
+    await approval.locator('.request [data-choice=once]').first().waitFor();
     muse.start();
     assert.match((await pending).text,/peer_control/);
-    await until('peer review dismissed',()=>approval.isClosed());
+    await dismissReview(approval);
     await agent.ok('list_pages',{});
     await agent.refused('close_page',{pageId},/peer_control/);
     const other = new Agent('Second client');
@@ -445,9 +468,9 @@ try {
     const redacted = await agent.ok('take_snapshot', {pageId});
     assert.equal(redacted.controls.at(-1).value, '(hidden)');
     assert.ok(!JSON.stringify(redacted).includes('fixture-private-code'));
-    assert.equal(await tab.locator('keebzy-notice .who').textContent(), 'Keebzy e2e is reading');
-    assert.match(await tab.locator('keebzy-notice button').textContent(), /^Stop all/);
-    const [ink, stroke, tagColor, badgeInk] = await tab.locator('keebzy-notice').evaluate(host => {
+    assert.equal(await tab.locator('keebzy-cursor :is(.bar,.edge,button)').count(),0);
+    assert.equal(await tab.locator('keebzy-cursor').evaluate(el=>el.matches(':popover-open')),true);
+    const [ink, stroke, tagColor, badgeInk] = await tab.locator('keebzy-cursor').evaluate(host => {
       const arrow = getComputedStyle(host.shadowRoot.querySelector('svg.pointer path'));
       const tag = getComputedStyle(host.shadowRoot.querySelector('.agent-tag'));
       return [arrow.fill, arrow.stroke, tag.backgroundColor, tag.color];
@@ -455,19 +478,10 @@ try {
     assert.equal(ink,tagColor);
     assert.equal(stroke,'rgb(255, 255, 255)');
     assert.equal(badgeInk,'rgb(9, 14, 26)');
-    assert.ok(await tab.locator('link[rel=icon][href^="data:image/png"]').count(), 'orb marks the active tab');
-    assert.equal(await tab.locator('keebzy-notice .agent-tag').textContent(), 'Keebzy e2e');
-    const noticeBrand = tab.locator('keebzy-notice .brand');
-    assert.equal(await noticeBrand.getAttribute('role'), 'img');
-    assert.equal(await noticeBrand.getAttribute('aria-label'), 'Keebzy');
-    assert.equal(await noticeBrand.locator('svg path').count(), 6, 'approved lettering paths in the page notice');
-    const noticeBox = await noticeBrand.locator('svg').evaluate(el => el.getBoundingClientRect());
-    assert.ok(noticeBox.width > 40 && noticeBox.height >= 18, 'wordmark visible in page notice: ' + JSON.stringify(noticeBox));
-    const edge = tab.locator('keebzy-notice .edge');
-    assert.equal(await edge.isVisible(), true);
-    const first = await edge.elementHandle();
-    await agent.ok('take_snapshot', { pageId });
-    assert.equal(await first.evaluate(el => el.isConnected && getComputedStyle(el).boxShadow !== 'none'), true);
+    assert.equal(await tab.locator('keebzy-cursor .agent-tag').textContent(), 'Keebzy e2e');
+    const first=await tab.locator('keebzy-cursor').elementHandle();
+    await agent.ok('take_snapshot', {pageId});
+    assert.equal(await first.evaluate(el=>el.isConnected && el.matches(':popover-open')),true);
     if (process.env.KEEBZY_VISUAL) await tab.screenshot({path:join(work,'notice.png'),clip:{x:0,y:0,width:880,height:210}});
     assert.equal(await a.badge(), '');
   });
@@ -599,9 +613,9 @@ try {
     const snap=await agent.ok('take_snapshot',{pageId});
     const args=name=>({pageId,uid:snap.controls.find(c=>c.name===name).uid});
     for(const name of ['Checkout','💳 Pay']){
-      const dialog=a.context.waitForEvent('page',{predicate:p=>p.url().includes('/approve.html'),timeout:5000});
+      const dialog=showReview();
       const action=agent.call('click',args(name));
-      await tap(await dialog,'#deny');
+      await chooseReview(await dialog,'deny');
       assert.match((await action).text,/owner declined/);
     }
     await tab.evaluate(()=>{
@@ -611,12 +625,12 @@ try {
       document.body.append(link);
     });
     const pay=(await agent.ok('take_snapshot',{pageId})).controls.find(c=>c.role==='link');
-    const dialog=a.context.waitForEvent('page',{predicate:p=>p.url().includes('/approve.html'),timeout:5000});
+    const dialog=showReview();
     const pending=agent.call('click',{pageId,uid:pay.uid,trusted:true});
     const approval=await dialog;
-    await approval.locator('#allow').waitFor();
+    await approval.locator('.request [data-choice=once]').first().waitFor();
     await tab.locator('a').evaluate(el=>el.href='/changed');
-    await tap(approval,'#allow');
+    await chooseReview(approval,'once');
     assert.match((await pending).text,/changed/);
     await tab.locator('a').evaluate(el=>el.innerHTML='<span role="button">Pay</span>');
     const nested=(await agent.ok('take_snapshot',{pageId})).controls.find(c=>c.role==='button'&&c.name==='Pay');
@@ -780,12 +794,12 @@ try {
     const opened = await client.ok('new_page', { url: site + '/pay?cancel' });
     const args = { pageId: opened.pageId };
     const card = (await client.ok('take_snapshot', args)).controls.find(c => c.sensitive);
-    const prompt = a.context.waitForEvent('page', { predicate: p => p.url().includes('/approve.html'), timeout: 10000 });
+    const prompt = showReview();
     const pending = client.call('fill', { ...args, uid: card.uid, value: '999' });
     const approval = await prompt;
-    await approval.locator('#allow').waitFor();
+    await approval.locator('.request [data-choice=once]').first().waitFor();
     client.cancel(client.lastId);
-    await until('cancelled approval closed', () => approval.isClosed(), 4000);
+    await dismissReview(approval);
     const tab = await a.tab('/pay?cancel');
     await sleep(300);
     assert.equal(await tab.locator('input').inputValue(), '');
@@ -811,22 +825,22 @@ try {
     const byName = name => snapshot.controls.find(c => c.name === name).uid;
     await agent.refused('fill',{pageId,uid:byName('Verification code'),value:'111111'},/owner_input_required/);
     for (const [method, name] of [['fill','cardNumber'],['click','Pay now']]) {
-      const prompt = a.context.waitForEvent('page',{predicate:p=>p.url().includes('/approve.html'),timeout:5000});
+      const prompt = showReview();
       const pending = agent.call(method,{pageId,uid:byName(name),...(method==='fill'?{value:'1111'}:{})});
       const review = await prompt;
-      await review.locator('#deny').waitFor();
-      await tap(review,'#deny');
+      await review.locator('.request [data-choice=deny]').first().waitFor();
+      await chooseReview(review,'deny');
       assert.match((await pending).text,/owner declined/);
     }
     assert.equal(await tab.locator('[name=cardNumber]').inputValue(),'private-card');
     const cardUid = byName('cardNumber');
     await tab.locator('[name=cardNumber]').evaluate(el => { el.setAttribute('aria-label','Card number'); });
-    const dialog = a.context.waitForEvent('page',{predicate:p=>p.url().includes('/approve.html'),timeout:5000});
+    const dialog = showReview();
     const changed = agent.call('fill',{pageId,uid:cardUid,value:'1111'});
     const panel = await dialog;
-    await panel.locator('#allow').waitFor();
+    await panel.locator('.request [data-choice=once]').first().waitFor();
     await tab.locator('[name=cardNumber]').evaluate(el => { el.setAttribute('aria-label','Card security code'); });
-    await tap(panel,'#allow');
+    await chooseReview(panel,'once');
     assert.match((await changed).text,/reviewed control changed/);
     assert.equal(await tab.locator('[name=cardNumber]').inputValue(),'private-card');
     await agent.ok('close_page',{pageId});
@@ -843,14 +857,14 @@ try {
     const foreign = await shared.call('close_page', args, b1);
     assert.match(foreign.text, /tab_busy/);
     const snap = await shared.call('take_snapshot', args, a1);
-    const prompt = a.context.waitForEvent('page', { predicate: p => p.url().includes('/approve.html'), timeout: 10000 });
+    const prompt = showReview();
     const pending = shared.call('fill', { ...args, uid: snap.data.controls.find(c => c.sensitive).uid, value: '123' }, a1);
     const approval = await prompt;
     await approval.getByText('Client A wants to enter payment details').waitFor();
     const opened = await shared.call('new_page', { url: site + '/form?multiplex' }, b1);
     assert.equal(opened.data?.group, 'Keebzy · Client B');
     assert.equal(approval.isClosed(), false);
-    await tap(approval, '#deny');
+    await chooseReview(approval,'deny');
     assert.match((await pending).text, /declined/);
     assert.equal((await shared.call('close_page', args, a1)).error, false);
     assert.equal((await shared.call('close_page', { pageId: opened.data.pageId }, b1)).error, false);
@@ -910,10 +924,10 @@ try {
     const held = await waiting.ok('new_page', { url: site + '/pay?pending' });
     const args = { pageId: held.pageId };
     const card = (await waiting.ok('take_snapshot', args)).controls.find(c => c.sensitive);
-    const prompt = a.context.waitForEvent('page', { predicate: p => p.url().includes('/approve.html'), timeout: 10000 });
+    const prompt = showReview();
     void waiting.call('fill', { ...args, uid: card.uid, value: '123' });
     const approval = await prompt;
-    await approval.locator('#allow').waitFor();
+    await approval.locator('.request [data-choice=once]').first().waitFor();
     await agent.refused('take_snapshot', args, /tab_busy/);
     await Promise.all(others.map(c => c.ok('list_pages')));
     const tabs = await Promise.all(others.map((c, i) => c.ok('new_page', { url: site + '/form?parallel=' + i })));
@@ -931,12 +945,12 @@ try {
     await until('all ten clients visible', async () => await a.badge() === '10');
     const roster = await a.popup();
     await until('all clients listed', async () => (await roster.locator('#last b').count()) === 10);
-    assert.match(await roster.locator('#last').textContent(), /Browser client 0In progressFilling · Pay/);
+    assert.match(await roster.locator('#last').textContent(), /Browser client 0copilot · defaultFilling · Pay/);
     assert.ok(await roster.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.KEEBZY_VISUAL) await roster.locator('main').screenshot({path:join(work,'popup.png')});
     await roster.close();
     waiting.stop();
-    await until('orphan approval dismissed', () => approval.isClosed(), 4000);
+    await dismissReview(approval);
     const tab = await a.tab('/pay?pending');
     assert.equal(await tab.locator('input').inputValue(), '');
     const recovered = await agent.ok('take_snapshot', args);
@@ -953,13 +967,13 @@ try {
     await client.start();
     const args = { pageId: (await client.ok('list_pages', { query: '?shared' })).pages[0].pageId };
     const card = (await client.ok('take_snapshot', args)).controls.find(c => c.sensitive);
-    const prompt = a.context.waitForEvent('page', { predicate: p => p.url().includes('/approve.html'), timeout: 10000 });
+    const prompt = showReview();
     void client.call('fill', { ...args, uid: card.uid, value: '123' });
     const approval = await prompt;
-    await approval.locator('#allow').waitFor();
+    await approval.locator('.request [data-choice=once]').first().waitFor();
     await agent.refused('navigate_page', { ...args, url: site + '/form' }, /tab_busy/);
     client.proc.stdin.end();
-    await until('approval dismissed on EOF', () => approval.isClosed(), 3000);
+    await dismissReview(approval);
     await agent.ok('take_snapshot', args);
     assert.equal(await tab.locator('input').inputValue(), '');
     await tab.close();
@@ -978,31 +992,26 @@ try {
     overflow.stop();
   });
 
-  await step('payment fields need the owner: Deny and a closed window both fail closed', async () => {
+  await step('payment fields need the owner and closing the popup preserves the pending review', async () => {
     await agent.ok('navigate_page', { pageId, url: site + '/pay' });
     const snap = await agent.ok('take_snapshot', { pageId });
     const card = snap.controls.find((c) => c.sensitive === 'payment');
     const pay = snap.controls.find((c) => c.role === 'button' && c.name === 'Pay');
     assert.ok(card && pay, JSON.stringify(snap.controls));
     const tab = await a.tab('/pay');
-    const prompt = () => a.context.waitForEvent('page', { predicate: (p) => p.url().startsWith(`chrome-extension://${ID}/approve.html`), timeout: 10000 });
+    const prompt = () => showReview();
     const number = '4242424242424242';
 
     let window = prompt();
     let pending = agent.call('fill', { pageId, uid: card.uid, value: number });
     let approval = await window;
     await approval.getByText('Keebzy e2e wants to enter payment details').waitFor();
-    const approvalMark = approval.locator('header .wordmark');
-    assert.equal(await approvalMark.getAttribute('alt'), 'Keebzy');
-    await until('approval wordmark loaded', () => approvalMark.evaluate(img => img.complete && img.naturalWidth > 0));
-    assert.equal(await approval.locator('header h1').textContent(), 'Review this action');
-    assert.equal(await approval.getByText('One-time permission').isVisible(), true);
-    assert.equal(await approval.locator('#destination').textContent(),site);
-    assert.match(await approval.locator('#expires').textContent(), /Denied in \d+s/);
+    assert.equal(await approval.locator('.request .destination').textContent(),site);
+    assert.equal(await approval.locator('time,[role=timer]').count(),0);
     await approval.setViewportSize({width:440,height:300});
-    assert.ok(await approval.locator('#allow').isVisible());
+    assert.ok(await approval.locator('.request [data-choice=once]').isVisible());
     if (process.env.KEEBZY_VISUAL) await approval.locator('main').screenshot({path:join(work,'review.png')});
-    await tap(approval, '#deny');
+    await chooseReview(approval,'deny');
     let result = await pending;
     assert.equal(result.error, true);
     assert.match(result.text, /declined/);
@@ -1010,7 +1019,7 @@ try {
 
     window = prompt();
     pending = agent.call('fill', { pageId, uid: card.uid, value: number });
-    await tap(await window, '#allow');
+    await chooseReview(await window,'once');
     result = await pending;
     assert.equal(result.error, false, result.text);
     assert.equal(result.data.value, '(hidden)');
@@ -1019,8 +1028,11 @@ try {
     window = prompt();
     pending = agent.call('click', { pageId, uid: pay.uid });
     await (await window).close();
+    assert.equal(await tab.locator('#out').textContent(), '');
+    // Closing the view leaves the same request pending. Decline it once.
+    await chooseReview(await showReview(),'deny');
     result = await pending;
-    assert.match(result.text, /approval_dismissed/);
+    assert.match(result.text, /declined/);
     assert.equal(await tab.locator('#out').textContent(), '');
   });
 
@@ -1034,14 +1046,15 @@ try {
     for (const [client, id] of [[agent, pageId], [other, own.pageId]]) {
       const args = { pageId: id };
       const card = (await client.ok('take_snapshot', args)).controls.find(c => c.sensitive);
-      const prompt = a.context.waitForEvent('page', { predicate: p => p.url().includes('/approve.html'), timeout: 10000 });
+      const prompt = showReview(prompts.length+1);
       pending.push(client.call('fill', { ...args, uid: card.uid, value: '987' }));
       const approval = await prompt;
-      await approval.locator('#allow').waitFor();
+      await approval.locator('.request [data-choice=once]').first().waitFor();
       prompts.push(approval);
     }
     await popup.locator('#stop').click();
-    await until('stop and both prompts closed', () => control().state === 'stopped' && prompts.every(p => p.isClosed()));
+    await until('stop and both prompts cancelled', () => control().state === 'stopped');
+    await Promise.all(prompts.map(dismissReview));
     for (const result of await Promise.all(pending)) {
       assert.equal(result.error, true);
       assert.match(result.text, /stopped/i);
@@ -1087,9 +1100,9 @@ try {
     const tab = await a.tab('/pay');
     await tab.bringToFront();
     await agent.ok('take_snapshot', { pageId });
-    await tab.locator('keebzy-notice button').click();
+    await tab.keyboard.press('Escape');
     await until('page stop', () => control().state === 'stopped');
-    assert.equal(control().by, 'page');
+    assert.equal(control().by, 'esc');
     await agent.refused('list_pages', {}, /owner stopped/);
     await until('stop badge', async () => (await a.badge()) === 'STOP');
     agent.stop();

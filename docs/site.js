@@ -52,7 +52,7 @@ function render() {
   document.querySelector('#claude').textContent = stopped ? 'Stopped' : 'Reading invoice'
   document.querySelector('#codex').textContent = stopped ? 'Stopped' : step.codex
   document.querySelector('#target').textContent = step.tab
-  stopAll.textContent = stopped ? 'Enable new work' : 'Stop all'
+  stopAll.textContent = stopped ? 'Resume' : 'Stop all'
   stopAll.classList.toggle('stopped', stopped)
   send.textContent = stopped ? 'Try a click while stopped' : step.action
   message.textContent = stopped ? 'New actions are blocked. An action already sent may finish.' : step.text
@@ -64,7 +64,7 @@ stopAll.onclick = () => {
 }
 send.onclick = () => {
   if (stopped) {
-    message.textContent = 'Click blocked. Enable new work to start fresh. Nothing gets replayed.'
+    message.textContent = 'Click blocked. Resume to start fresh. Nothing gets replayed.'
     return
   }
   stage = stages[stage].next

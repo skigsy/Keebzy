@@ -63,6 +63,6 @@ These come from [AGENTS.md](../AGENTS.md#developing-an-adapter):
 - The owner can always see which agent is working.
 - Stop survives reconnects and restarts.
 - Work resumes only after an explicit resume and a fresh look at the screen.
-- Sensitive actions need the owner's approval.
+- Respect the owner’s selected mode. Copilot reviews consequential work, Autopilot acts within existing access, and Passenger never sends input.
 - Nothing is sent twice after an uncertain result.
 - Each adapter detects, plans, applies, verifies and removes its own changes.

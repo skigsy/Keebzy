@@ -13,6 +13,9 @@ fn main() {
         "src/SetupWizard.cs",
         "src/Fonts.cs",
         "src/Protection.cs",
+        "src/Drift.cs",
+        "src/ModePolicy.cs",
+        "src/Reviews.cs",
     ]
     .into_iter()
     .chain(resources.iter().map(|r| r.0))
@@ -59,6 +62,9 @@ fn main() {
     }
     let status = compiler
         .arg(format!("/out:{}", exe.display()))
+        .arg(root.join("src").join("Drift.cs"))
+        .arg(root.join("src").join("ModePolicy.cs"))
+        .arg(root.join("src").join("Reviews.cs"))
         .arg(root.join("src").join("Protection.cs"))
         .arg(root.join("src").join("Desktop.cs"))
         .arg(root.join("src").join("Overlay.cs"))

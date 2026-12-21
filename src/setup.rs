@@ -266,10 +266,12 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
             json!({"schema":1,"mode":mode,"client":{"adapter":"generic","label":opts.label}});
         install["profile"] = json!(opts.profile);
         install["yield_to"] = json!(opts.yield_to);
-        if native {
+        if native || opts.profile != "managed" {
             done.files.push(desktop::HELPER.into());
             done.save(&root)?;
             install["desktop_sha256"] = json!(desktop::build(&root)?);
+        }
+        if native {
             routes.push("desktop");
         }
         if browser {
@@ -278,7 +280,7 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
             for (name, body) in EXTENSION {
                 write(&root, &mut done, &format!("extension/{name}"), body)?;
             }
-            let config = json!({"host": opts.host, "approvalTimeoutMs": 45000});
+            let config = json!({"host": opts.host});
             write(
                 &root,
                 &mut done,
@@ -489,7 +491,7 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     let exe = root.join("keebzy.exe");
     let running_here = exe.exists() && current.canonicalize().ok() == exe.canonicalize().ok();
     let mut items = Vec::new();
-    if native {
+    if native || config["profile"] != "managed" {
         let bytes = desktop::payload().map_err(|e| e.to_string())?;
         config["desktop_sha256"] = json!(state::sha256_hex(bytes));
         items.push((desktop::HELPER.to_owned(), bytes.to_vec()));
@@ -503,7 +505,7 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
         }
         items.push((
             "extension/config.json".into(),
-            json!({"host":host,"approvalTimeoutMs":45000,"blocked_sites":config["blocked_sites"]})
+            json!({"host":host,"blocked_sites":config["blocked_sites"]})
                 .to_string()
                 .into_bytes(),
         ));
@@ -624,10 +626,9 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
                 let current: Value = fs::read(extension.join("config.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_else(|| json!({"host": data["host"], "approvalTimeoutMs": 45000}));
+                    .unwrap_or_else(|| json!({"host": data["host"]}));
                 let updated = json!({
                     "host": current["host"],
-                    "approvalTimeoutMs": 45000,
                     "blocked_sites": list,
                 });
                 items.push((
@@ -995,7 +996,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         .collect();
     let native = routes.iter().any(|r| r == "desktop");
     let browser = routes.iter().any(|r| r == "browser");
-    if native {
+    if native || config["profile"] != "managed" {
         check(
             "desktop_adapter",
             desktop::verified(&core),
@@ -1187,6 +1188,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
             "paired": matches!(core.paired(), Ok(Some(_))),
             "browser_connected": browser && browser_connected,
             "extension_version": loaded_extension,
+            "defaultMode":crate::policy::load(&crate::policy::directory(&core,&config))["default"],
             "control":status,
         },
         "mcp": {"command": exe, "args": mcp_args(&label)},
