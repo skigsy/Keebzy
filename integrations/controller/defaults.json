@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "product": "Keebzy",
+  "sources": [
+    {
+      "id": "unknown",
+      "name": "Unknown",
+      "accent": "#E3C98F",
+      "match": {
+        "kind": "fallback"
+      }
+    },
+    {
+      "id": "local-test",
+      "name": "Local test",
+      "accent": "#6DA8FF",
+      "match": {
+        "kind": "fixture"
+      }
+    }
+  ],
+  "channels": {}
+}

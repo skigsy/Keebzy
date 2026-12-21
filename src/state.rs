@@ -19,15 +19,19 @@ pub const DEFAULT_LABEL: &str = "AI agent";
 /// denies a writer while any reader is active. The remover can delete its handle.
 pub fn installation_guard(root: &Path, removing: bool) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
-    opts.read(true).write(removing);
+    opts.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const SHARE_READ: u32 = 1;
+        const SHARE_READ_WRITE: u32 = 3;
         const SHARE_DELETE: u32 = 4;
-        opts.share_mode(if removing { SHARE_DELETE } else { SHARE_READ });
+        opts.share_mode(if removing {
+            SHARE_DELETE
+        } else {
+            SHARE_READ_WRITE
+        });
     }
-    opts.open(root.join(CONFIG))
+    opts.open(root.join("state/installation.lock"))
 }
 
 pub fn now_ms() -> u64 {

@@ -3,6 +3,7 @@ const id = location.hash.slice(1);
 const actions = {
   payment_field: 'enter payment details',
   payment_submit: 'submit a payment form',
+  commitment: 'perform a potentially consequential action',
 };
 let expiresAt = 0;
 const actionsEl = document.querySelector('.actions');

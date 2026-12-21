@@ -1,13 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Keebzy",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Lets an AI agent work in this browser profile through the Keebzy app on this computer. Shows who is working and lets you stop it.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApqDxjNZ4GHN1t5cQaTxPCI9gFwLTSKwqVgVQbnsM+7kXFIorPfXeLEfv33zUbwt3DGskAYnMOuVOWeG61ohMUp++6+r2YCwDG+aNkvS3WKzUwuwCensSPYvdfiXkH/5Tof7HsQ4LGyxca2NdEXuwuLEefjrGJb2HYHvie4pnvaQAN4FxIQn4wUeRBvkSJoSN5Qmjg9owwhdhoX1ZGhMfvU6ezOxw+xVeAIgBv9azt3A2tF7MvMtoDiAToHkVX2VsQLf1ENiBYWmhpSGtPuWZxy9z4MT6K3REdcRhesvWBrMUprum5QWLDRTdzTaHWXlDNQozEokHlxzoIHzqWwnTaQIDAQAB",
   "minimum_chrome_version": "116",
-  "permissions": ["nativeMessaging", "tabGroups", "scripting", "storage", "alarms"],
-  "host_permissions": ["<all_urls>"],
+  "permissions": ["nativeMessaging", "tabGroups", "scripting", "storage", "alarms", "debugger"],
+  "optional_host_permissions": ["<all_urls>"],
   "background": { "service_worker": "worker.js" },
-  "icons": { "64": "idle.png" },
+  "icons": { "16": "solid.png", "32": "solid.png", "48": "solid.png", "64": "solid.png", "128": "solid.png" },
   "action": { "default_icon": "idle.png", "default_title": "Keebzy", "default_popup": "popup.html" }
 }

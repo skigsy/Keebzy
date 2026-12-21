@@ -50,7 +50,7 @@ function render() {
     : s.paired === 'this' ? 'Connected to this profile'
     : 'Another browser profile is paired with Keebzy.';
   const ready = s.connected && s.paired === 'this';
-  $('control').textContent = !ready ? '' : s.control === 'stopped' ? 'Stopped. No agent can act until you enable new work.'
+  $('control').textContent = !ready ? '' : s.control === 'stopped' ? (s.managed?'Stopped. Resume at the Keebzy desk.':'Stopped. No agent can act until you enable new work.')
     : s.peerBlock === 'peer_control' ? 'Another app is controlling this PC. Agents can only read.'
     : s.peerBlock ? 'Controller status unavailable. Agents can only read.' : 'Agents can work in this profile.';
   $('control').dataset.state = s.control;
@@ -154,7 +154,7 @@ function render() {
     }
   }
   $('stop').hidden = !ready || s.control !== 'running';
-  $('resume').hidden = !ready || s.control !== 'stopped';
+  $('resume').hidden = !ready || s.managed || s.control !== 'stopped';
   $('pair').hidden = !s.connected || s.paired === 'this';
   $('version').textContent = s.version ? 'v' + s.version : '';
 }
@@ -198,3 +198,32 @@ $('remove').addEventListener('click', () => chrome.management.uninstallSelf({ sh
 
 refresh();
 setInterval(refresh, 1000);
+
+async function grants(){
+  const origins=(await chrome.permissions.getAll()).origins||[];
+  $('grants').textContent=origins.includes('<all_urls>')?'All sites. The site blocklist still applies.':
+    origins.length?origins.join(', '):'No sites allowed. Add a site before asking an agent to use it.';
+}
+for(const name of ['allowSite','allowAll','clearAccess']){
+  $(name).addEventListener('click',async event=>{
+    if(!event.isTrusted)return;
+    try{
+      if(name==='clearAccess'){
+        const {origins}=await chrome.permissions.getAll();
+        if(origins?.length)await chrome.permissions.remove({origins});
+      }else{
+        let origin='<all_urls>';
+        if(name==='allowSite'){
+          const url=new URL($('origin').value);
+          if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.hostname.includes('*'))
+            throw Error('Invalid site');
+          origin=url.protocol+'//'+url.hostname+'/*';
+        }
+        const ok=await chrome.permissions.request({origins:[origin]});
+        if(!ok){$('grants').textContent='Site access was declined.';return}
+      }
+      await grants();
+    }catch{$('grants').textContent='Access unchanged. Enter a full HTTP or HTTPS address and check Chrome permissions.'}
+  });
+}
+grants();

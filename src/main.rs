@@ -1,4 +1,5 @@
 mod activity;
+mod authority;
 mod clients;
 mod colors;
 mod desktop;
@@ -11,12 +12,12 @@ mod state;
 
 use std::{env, path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "keebzy plan [browser|desktop|both] [--yield-to auto|muse|off] [--json]
-keebzy setup [browser|desktop|both] [--root DIR] [--label NAME] [--yield-to auto|muse|off] [--json]
-keebzy install browser|desktop|both [--root DIR] [--label NAME] [--yield-to auto|muse|off] [--json]
+const USAGE: &str = "keebzy plan [browser|desktop|both] [--profile standard|advanced|managed] [--yield-to auto|muse|off] [--json]
+keebzy setup [browser|desktop|both] [--profile standard|advanced|managed] [--root DIR] [--label NAME] [--yield-to auto|muse|off] [--json]
+keebzy install browser|desktop|both [--profile standard|advanced|managed] [--root DIR] [--label NAME] [--yield-to auto|muse|off] [--json]
 keebzy upgrade [--root DIR] [--yield-to auto|muse|off] [--json]
 keebzy config [--root DIR] [--json]
-keebzy config set yield-to|protected-apps|blocked-sites VALUE [--root DIR] [--json]
+keebzy config set yield-to|protected-apps|blocked-sites|controller VALUE [--root DIR] [--json]
 keebzy verify [--root DIR] [--json]
 keebzy doctor [--root DIR] [--json]
 keebzy clients [--json]
@@ -61,6 +62,33 @@ fn yield_to(named: &[(String, String)]) -> Result<String, String> {
     Ok(mode)
 }
 
+// Profiles select defaults, never widen a supplied mode or disable safeguards.
+fn profile_mode(
+    mut modes: Vec<String>,
+    named: &[(String, String)],
+) -> Result<(Vec<String>, String), String> {
+    let profile = get(named, "profile").unwrap_or_else(|| "custom".into());
+    if modes.is_empty() {
+        match profile.as_str() {
+            "standard" => modes.push("browser".into()),
+            "advanced" => modes.push("both".into()),
+            "managed" => {
+                return Err(
+                    "Managed installs require an explicit browser, desktop or both role.".into(),
+                )
+            }
+            _ => (),
+        }
+    }
+    match profile.as_str() {
+        "custom" | "managed" => (),
+        "standard" if modes == ["browser"] => (),
+        "advanced" if modes == ["both"] => (),
+        _ => return Err("Unknown profile or conflicting mode. No changes made.".into()),
+    }
+    Ok((modes, profile))
+}
+
 fn run(mut args: Vec<String>) -> Result<(), String> {
     let json = args.last().map(String::as_str) == Some("--json");
     if json {
@@ -81,11 +109,14 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     match command.as_str() {
         "--help" | "-h" => println!("{USAGE}"),
         "plan" => {
-            let (mode, named) = options(rest, &["yield-to"])?;
-            plan::cli(&mode, json, USAGE, yield_to(&named)?)?;
+            let (mode, named) = options(rest, &["yield-to", "profile"])?;
+            let (mode, profile) = profile_mode(mode, &named)?;
+            plan::cli(&mode, json, USAGE, yield_to(&named)?, &profile)?;
         }
         "install" | "setup" => {
-            let (mode, named) = options(rest, &["root", "label", "host-name", "yield-to"])?;
+            let (mode, named) =
+                options(rest, &["root", "label", "host-name", "yield-to", "profile"])?;
+            let (mode, profile) = profile_mode(mode, &named)?;
             let mode = if command == "setup" && mode.is_empty() {
                 plan::choose()?
             } else if let [mode] = mode.as_slice() {
@@ -101,6 +132,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
                 None => None,
             };
             let opts = setup::Options {
+                profile,
                 yield_to: yield_to(&named)?,
                 root: get(&named, "root").map(PathBuf::from),
                 host: get(&named, "host-name").unwrap_or_else(|| setup::DEFAULT_HOST.into()),
@@ -214,8 +246,70 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn interactive_setup() -> Result<(), String> {
+    use std::io::{self, Write};
+    println!("Keebzy {} · Windows setup", env!("CARGO_PKG_VERSION"));
+    let mode = plan::choose()?;
+    let selected = match mode.as_str() {
+        "browser" => "standard",
+        "both" => "advanced",
+        _ => "custom",
+    };
+    run(vec![
+        "plan".into(),
+        mode.clone(),
+        "--profile".into(),
+        selected.into(),
+    ])?;
+    if plan::plan(&mode)["installable"] != true {
+        return Err("Setup prerequisites missing.".into());
+    }
+    if mode != "desktop" {
+        println!("Chrome requires loading the extension and pairing the intended profile.");
+    }
+    print!("Install for this Windows user? Type install to continue or press Enter to cancel. ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    if answer.trim() != "install" {
+        return Err("Cancelled. No changes made.".into());
+    }
+    let profile = match mode.as_str() {
+        "browser" => "standard",
+        "both" => "advanced",
+        _ => "custom",
+    };
+    run(vec![
+        "install".into(),
+        mode,
+        "--profile".into(),
+        profile.into(),
+    ])
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty()
+        && env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .is_some_and(|f| f.eq_ignore_ascii_case("KeebzySetup"))
+    {
+        let result = interactive_setup();
+        if let Err(error) = &result {
+            eprintln!("{error}");
+        }
+        println!("Press Enter to exit.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
+    }
     // The browser starts the host with the extension origin and nothing we control.
     if let Some(origin) = args
         .first()

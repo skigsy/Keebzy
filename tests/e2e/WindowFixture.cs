@@ -47,6 +47,15 @@ class WindowFixture : Form {
         var pub=new TextBox{AccessibleName="Public",Left=10,Top=45};
         var notes=new TextBox{AccessibleName="Notes",Left=10,Top=78};
         increment.Click+=(s,e)=>{value++;count.Text="Count: "+value;File.WriteAllText("count",value.ToString());File.WriteAllText("fields",pub.Text+"|"+notes.Text);};
+        notes.TextChanged+=(s,e)=>File.WriteAllText("note",notes.Text);
+        var flow=new Button{Text="Start",Left=10,Top=105,Width=95};
+        int transitions=0;
+        flow.Click+=(s,e)=>{
+            ++transitions;
+            flow.Text=flow.Text=="Start"?"Ready":"Start";
+            File.WriteAllText("transitions",transitions.ToString());
+        };
+        f.Controls.Add(flow);
         f.Controls.Add(b);
         f.Controls.Add(increment);
         f.Controls.Add(count);

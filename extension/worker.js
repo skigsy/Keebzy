@@ -25,7 +25,11 @@ const checks = new Map();
 // One shared color record per agent lives under the install's state/colors.
 // The host resolves and persists random defaults and the owner's choices;
 // this worker caches the snapshot for the popup, badges and tab groups.
+const agentInk = { blue:'#8ab4f8', purple:'#c58af9', cyan:'#78d9ec', green:'#81c995', orange:'#fcad70', pink:'#ff8bcb', yellow:'#fdd663', red:'#f28b82' };
+const activeOrb = fetch(chrome.runtime.getURL('solid.png')).then(r => r.arrayBuffer())
+  .then(bytes => 'data:image/png;base64,' + btoa(String.fromCharCode(...new Uint8Array(bytes)))).catch(() => null);
 const GROUP_COLORS = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
+const capturing = new Set();
 const colors = new Map();
 const colorRequests = new Map();
 const colorKey = (name) => String(name ?? '').trim().toLowerCase();
@@ -180,14 +184,14 @@ function current(call) {
 }
 
 // The host sends any changed status first, on the same ordered port.
-async function recheck(call) {
+async function recheck(call, site=call.site, listing=false) {
   current(call);
   const id = crypto.randomUUID();
   try {
     await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(fail('peer_unavailable')), 3000);
-      checks.set(id, () => { clearTimeout(timeout); resolve(); });
-      call.port.postMessage({ op: 'check_peer', id });
+      const timeout = setTimeout(() => reject(fail('peer_unavailable')), site ? 32000 : 3000);
+      checks.set(id, (ok,reason) => { clearTimeout(timeout); if(ok)resolve();else reject(fail(reason||'stopped')); });
+      call.port.postMessage({ op: 'check_peer', id, peer:call.peer, call:call.id, site, listing });
     });
     current(call);
   } finally { checks.delete(id); }
@@ -255,7 +259,7 @@ async function connect() {
 }
 
 async function fromHost(msg) {
-  if (msg.checked) return checks.get(msg.checked)?.();
+  if (msg.checked) return checks.get(msg.checked)?.(msg.authorized===true,msg.reason);
   if (msg.colorReply) {
     const finish = colorRequests.get(msg.colorReply.id);
     if (finish) { colorRequests.delete(msg.colorReply.id); finish(msg.colorReply); }
@@ -277,7 +281,7 @@ async function fromHost(msg) {
       for (const session of peers.values()) {
         session.snapshots.clear();
         session.refresh = true;
-        if (session.call && !['pages', 'snapshot', 'screenshot'].includes(session.method)) session.call.peerError ||= reason;
+        if (session.call && !['pages', 'snapshot', 'screenshot','wait'].includes(session.method)) session.call.peerError ||= reason;
       }
       for (const id of approvals.keys()) settleApproval(id, reason);
     }
@@ -309,7 +313,7 @@ function badge() {
   let text = '!', color = '#5f6368', title = 'Keebzy · ' + (link.error || 'connecting');
   if (link.connected && link.paired !== 'this') title = 'Keebzy · another browser profile is paired';
   else if (link.connected && link.control === 'stopped') [text, color, title] = ['STOP', '#c5221f', 'Keebzy · stopped'];
-  else if (link.connected && active.length) [text, color, title] = [active.length === 1 ? 'ON' : String(active.length), '#1a73e8', 'Keebzy · ' + active.map(a => a.client).join(', ')];
+  else if (link.connected && active.length) [text, color, title] = [active.length === 1 ? '' : String(active.length), '#1a73e8', 'Keebzy · ' + active.map(a => a.client).join(', ')];
   else if (link.connected) [text, title] = ['', 'Keebzy · ready'];
   const icon = !link.connected || link.paired !== 'this' ? 'review' :
     link.control === 'stopped' ? 'paused' : active.length ? 'solid' : 'idle';
@@ -333,13 +337,13 @@ async function handle(peer, data) {
   if (!method) return reply({ error: { code: 'unknown_method' } });
   const session = sessionFor(peer, data.client || 'AI agent');
   purgeOwners();
-  const read = ['pages', 'snapshot', 'screenshot'].includes(data.method);
+  const read = ['pages', 'snapshot', 'screenshot','wait'].includes(data.method);
   const revision = link.peerRevision;
   if (!read && (link.peerBlock || session.refresh)) {
     return reply({ error: { code: link.peerBlock || 'observe_first' } });
   }
   const params = data.params || {};
-  const tab = !['open', 'pages'].includes(data.method);
+  const tab = !['open', 'pages','finish'].includes(data.method);
   const id = params.pageId;
   if (session.call) return reply({ error: { code: 'client_busy' } });
   if (data.reset_observations) session.snapshots.clear();
@@ -348,7 +352,7 @@ async function handle(peer, data) {
   if (tab && (busy.has(id) || (owner && owner.session && owner.session !== session))) {
     return reply({ error: { code: 'tab_busy', message: 'Another agent is using this tab. No action sent. Choose another tab.' } });
   }
-  const call = { session, port: channel, client: session.client };
+  const call = { session, peer, id:data.id, port: channel, client: session.client, progress: p=>reply({progress:p}) };
   if (tab) busy.set(id, call);
   session.call = call;
   session.method = data.method;
@@ -359,6 +363,8 @@ async function handle(peer, data) {
     current(call);
     badge();
     const result = await method(params, call);
+    if(data.method==='verified' && result.ok===false) return reply({result});
+    if(link.managed && call.site)await recheck(call);
     current(call);
     const seen = result && (result.title || result.url ? result : result.after);
     if (seen && (seen.title || seen.url)) session.target = seen.title || seen.url;
@@ -372,6 +378,7 @@ async function handle(peer, data) {
     reply({ error: { code: error.code || 'failed', message: String(error.message || error) } });
   } finally {
     if (tab && busy.get(id) === call) busy.delete(id);
+    if (call.created && busy.get(call.created)===call) busy.delete(call.created);
     session.call = null;
     if (!call.cancelled) {
       session.at = Date.now();
@@ -392,7 +399,17 @@ function web(url) {
   return parsed.href;
 }
 
-async function target(pageId) {
+async function requireSite(href) {
+  const url=new URL(href);
+  const permission=url.protocol+'//'+url.hostname+'/*';
+  if(!await chrome.permissions.contains({origins:[permission]}))
+    throw fail('site_permission_required','No site access. Ask the owner to use Site access in the Keebzy popup.');
+}
+async function checkSite(call,url) {
+  call.site=new URL(url).origin;
+  if(link.managed)await recheck(call);
+}
+async function target(pageId,call) {
   const tab = await chrome.tabs.get(pageId).catch(() => null);
   if (!tab) throw fail('no_page', 'No tab has that pageId. Call list_pages.');
   const win = await chrome.windows.get(tab.windowId);
@@ -400,6 +417,14 @@ async function target(pageId) {
     throw fail('unsupported_page', 'Keebzy works only in regular http and https tabs.');
   }
   if (siteBlocked(tab.url || tab.pendingUrl)) throw fail('site_blocked', 'That site is blocked in Keebzy config. Nothing sent.');
+  await requireSite(tab.url||tab.pendingUrl);
+  if(tab.pendingUrl||!tab.url) throw fail('target_changed');
+  await checkSite(call,tab.url);
+  if (link.managed) {
+    const now=await chrome.tabs.get(pageId);
+    current(call);
+    if(now.pendingUrl||now.url!==tab.url||now.windowId!==tab.windowId) throw fail('target_changed');
+  }
   return tab;
 }
 
@@ -433,28 +458,42 @@ async function load(start) {
 }
 
 // Grouping is a convenience. Every window keeps its own group per session.
-async function group(tabId, call) {
+function projectName(project,call){
+  if(project===undefined)return 'Keebzy · '+call.client;
+  if(!project.trim()||project.trim()!==project||/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(project))throw fail('invalid_project');
+  return project;
+}
+async function group(tabId, call, title) {
   try {
     const tab = await chrome.tabs.get(tabId);
-    const title = 'Keebzy · ' + call.client;
-    const known = call.session.groups.get(tab.windowId);
+    const key=tab.windowId+'|'+title;
+    const known = call.session.groups.get(key);
     const existing = known != null ? await chrome.tabGroups.get(known).catch(() => null) : null;
     current(call);
-    if (existing && existing.windowId === tab.windowId) {
+    if (existing && existing.windowId === tab.windowId && existing.title===title &&
+        (await chrome.tabs.query({groupId:existing.id})).every(t=>owns(t.id,call.session))) {
+      current(call);
       await chrome.tabs.group({ groupId: existing.id, tabIds: [tabId] });
       await chrome.tabGroups.update(existing.id, { title, color: agentColor(call.client) }).catch(() => {});
       return;
     }
     const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
     current(call);
-    call.session.groups.set(tab.windowId, groupId);
+    call.session.groups.set(key, groupId);
     await chrome.tabGroups.update(groupId, { title, color: agentColor(call.client) });
   } catch {}
 }
 
 async function page(tabId, action) {
+  const approvedOrigin = busy.get(tabId)?.site;
+  if(action.kind!=='dismiss') {
+    if(!approvedOrigin)throw fail('observe_first');
+    action={...action,approvedOrigin};
+  }
   const [frame] = await chrome.scripting.executeScript({ target: { tabId }, injectImmediately:true, world: 'ISOLATED', func: pageAction, args: [action] });
+  if (frame?.result?.originChanged) throw fail('target_changed');
   if (!frame || frame.result == null) throw fail('page_unavailable', 'The page did not answer. Observe it again.');
+  if (["snapshot","capture"].includes(action.kind) || action.trusted) Object.defineProperty(frame.result,"documentId",{value:frame.documentId});
   return frame.result;
 }
 
@@ -466,7 +505,9 @@ async function notice(tabId, call) {
   }
   const token = crypto.randomUUID();
   call.session.notice = {tabId, token};
-  await page(tabId, { kind: 'notice', label: call.client, state: link.control, token });
+  const orb = await activeOrb;
+  current(call);
+  await page(tabId, { kind: 'notice', label: call.client, color:agentInk[agentColor(call.client)], orb, state: link.control, token });
   current(call);
 }
 
@@ -474,10 +515,70 @@ function invalidateOthers(pageId, session) {
   for (const other of peers.values()) if (other !== session) other.snapshots.delete(pageId);
 }
 
+// A fallback owns one explicitly observed tab for one operation. No raw CDP interface.
+async function scopedFallback(tab, call, action, expected) {
+  const tabId = tab.id;
+  const scope = { tabId };
+  const seen = call.session.snapshots.get(tabId);
+  if (!seen?.documentId) throw fail('observe_first');
+  const guard = async () => {
+    const now = await target(tabId,call);
+    if (now.pendingUrl || now.url !== tab.url || now.windowId !== tab.windowId ||
+        seen !== call.session.snapshots.get(tabId)) throw fail('target_changed');
+    if (link.checkPeer) await recheck(call);
+    current(call);
+  };
+  await guard();
+  await chrome.debugger.attach(scope, '1.3');
+  try {
+    await guard();
+    const capture = action.kind === 'capture';
+    const checked = await page(tabId, action);
+    current(call);
+    if (checked.documentId !== seen.documentId || checked.error || checked.approval ||
+        (!capture && (!expected || JSON.stringify(checked.intent) !== JSON.stringify(expected))))
+      throw fail('target_changed');
+    if (capture && !await chrome.permissions.contains({origins:['<all_urls>']}))
+      throw fail('site_permission_required');
+    current(call);
+    if (capture) {
+      const {data} = await chrome.debugger.sendCommand(scope, 'Page.captureScreenshot',
+        {format:'png',fromSurface:true,captureBeyondViewport:false});
+      await guard();
+      const after = await page(tabId, action);
+      if (after.documentId !== seen.documentId || after.error ||
+          !await chrome.permissions.contains({origins:['<all_urls>']})) throw fail('target_changed');
+      current(call);
+      return { pageId:tabId, url:tab.url, title:tab.title, image:data };
+    }
+    const mouse = action.kind === 'click';
+    const method = mouse ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent';
+    const params = expected.params;
+    // Always finish the single press with its matching release, never retry it.
+    try {
+      await chrome.debugger.sendCommand(scope, method, {...params,type:mouse?'mousePressed':'rawKeyDown'});
+      await chrome.debugger.sendCommand(scope, method, {...params,type:mouse?'mouseReleased':'keyUp'});
+    } catch {
+      throw fail('uncertain_input','Trusted action may have run. Observe the result. Never repeat it automatically.');
+    }
+    return {ok:true,trusted:true};
+  } finally {
+    await chrome.debugger.detach(scope).catch(() => {});
+  }
+}
+
+function remember(view) {
+  const seen = new Set(view.controls.map(c => c.uid));
+  seen.documentId = view.documentId;
+  seen.focus = view.controls.find(c => c.focused)?.uid;
+  return seen;
+}
+
 async function act(pageId, call, action, glide = 160) {
   const snapshots = call.session.snapshots.get(pageId);
   if (action.uid ? !snapshots?.has(action.uid) : !snapshots) throw fail('stale_uid', 'Take a fresh snapshot of this tab before acting.');
-  const tab = await target(pageId);
+  if (action.trusted && action.kind==="key") action.focus=snapshots.focus||null;
+  const tab = await target(pageId,call);
   await notice(pageId, call);
   if (link.checkPeer) await recheck(call);
   invalidateOthers(pageId, call.session);
@@ -485,9 +586,19 @@ async function act(pageId, call, action, glide = 160) {
     // Glide the owner-visible pointer to the target before dispatching.
     const point = await page(pageId, { kind: 'point', uid: action.uid });
     if (point.error) throw fail(point.error, point.message);
+    if (action.expectedName) action.box=point.box;
     if (point.animate) await sleep(glide);
   }
+  current(call);
+  if (link.checkPeer) await recheck(call);
+  current(call);
+  if(action.expectedName) {
+    if(Date.now()>=action.until)throw fail('deadline');
+    call.dispatching=true;
+    call.progress({completed:call.done,uncertain:true});
+  }
   let result = await page(pageId, action);
+  if(action.expectedName && result.error && result.beforeInput)call.dispatching=false;
   if (result.approval) {
     current(call);
     // Keep the edge and Escape live for the whole review, even on slow decisions.
@@ -499,9 +610,11 @@ async function act(pageId, call, action, glide = 160) {
     } finally { clearInterval(pulse); }
     if (link.checkPeer) await recheck(call);
     current(call);
-    result = await page(pageId, { ...action, approved: result.review });
+    action = { ...action, approved: result.review };
+    result = await page(pageId, action);
   }
   if (result.error) throw fail(result.error, result.message);
+  if (action.trusted) return scopedFallback(tab,call,action,result.intent);
   return result;
 }
 
@@ -521,7 +634,7 @@ async function after(pageId, call, result) {
     current(call);
     return { ...result, after: await methods.snapshot({ pageId, ...AFTER }, call) };
   } catch (error) {
-    if (error && error.code === 'stopped') throw error;
+    if (link.managed || ['stopped','target_changed','site_blocked','site_permission_required'].includes(error?.code)) throw error;
     return { ...result, after: null, note: 'The page could not be read after this action. Take a snapshot before continuing.' };
   }
 }
@@ -538,23 +651,196 @@ async function waitLoad(pageId, timeout = 10000) {
   } finally { clearTimeout(timer); chrome.tabs.onUpdated.removeListener(onUpdated); }
 }
 
+// Limit the sequence to a single document and hold the ordinary tab lock.
+// An observer can wake the verifier. Only an exact, unambiguous read can advance it.
+async function verified({pageId,first,steps},call) {
+  let completed=0,uncertain=false,uid=first;
+  const deadline=performance.now()+12000;
+  const until=Date.now()+12000;
+  call.done=0;
+  const stop = reason => ({ok:false,pageId,completed,stoppedAt:completed+1,uncertain,reason,
+    next:'Stop. Never replay. Observe only if still permitted.'});
+  if (!Array.isArray(steps)||!steps.length||steps.length>6||
+      !call.session.snapshots.get(pageId)?.has(first)) return stop('observe_first');
+  const origin=await target(pageId,call);
+  const doc=first.split('-')[0];
+  async function read() {
+    current(call);
+    if (performance.now()>deadline) throw fail('deadline');
+    const tab=await target(pageId,call);
+    if(tab.pendingUrl||tab.url!==origin.url) throw fail('navigation');
+    const view=await page(pageId,{kind:'snapshot',limit:300,textLimit:4000,verified:true});
+    current(call);
+    if(view.doc!==doc||view.controlsTruncated||view.incomplete) throw fail('incomplete_or_changed_document');
+    call.session.snapshots.set(pageId,remember(view));
+    return view;
+  }
+  function exact(view,name) {
+    const hits=view.controls.filter(c=>c.name===name);
+    if(hits.length>1) throw fail('ambiguous_target');
+    return hits[0];
+  }
+  const hasText=(view,text)=>view.lines?.includes(text);
+  try {
+    let view=await read();
+    for(const step of steps){
+      const control=exact(view,step.name);
+      if(!control||control.uid!==uid||control.disabled||control.sensitive) return stop('stale_target');
+      if(step.expect ? exact(view,step.expect) : hasText(view,step.expectText)) return stop('condition_already_true');
+      if(!['click','fill'].includes(step.action)) return stop('unsupported_action');
+      if(step.action==='click'&&!/^(?:start|next|back|continue|open|close|expand|collapse|show|hide|ready|increment|compute|calculate|preview|refresh|filter|sort|search)$/i.test(step.name))
+         return stop('single_action_required');
+      const action={kind:step.action,uid,expectedName:step.name,expectedUrl:origin.url,value:step.value,
+        absent:step.expect,absentText:step.expectText,until};
+      current(call);
+      await act(pageId,call,action,95);
+      uncertain=true;
+      const end=Math.min(performance.now()+2000,deadline);
+      for(;;){
+        view=await read();
+        const hit=step.expect && exact(view,step.expect);
+        if(step.expect ? hit&&!hit.disabled&&!hit.sensitive : hasText(view,step.expectText)){
+          uid=hit?.uid;
+          break;
+        }
+        const remaining=end-performance.now();
+        if(remaining<=0)return stop('condition_timeout');
+        await page(pageId,{kind:'wake',ms:Math.min(remaining,240)});
+      }
+      completed++;uncertain=false;call.done=completed;call.dispatching=false;
+      call.progress({completed,uncertain:false});
+    }
+    return {ok:true,pageId,completed,uncertain:false};
+  }catch(error){uncertain=uncertain||!!call.dispatching;return stop(error.code||'interrupted');}
+}
 const methods = {
-  async pages({ query }, call) {
-    const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
-    const tabs = await chrome.tabs.query({ windowType: 'normal' });
-    const matches = tabs.filter(tab => {
-      if (tab.incognito || !/^https?:/.test(tab.url || '') || siteBlocked(tab.url)) return false;
-      const text = (tab.title + ' ' + tab.url).toLowerCase();
-      return words.every(w => text.includes(w));
-    });
-    return { pages: await Promise.all(matches.map(tab => info(tab, call.session))) };
+  verified,
+  async handoff({pageId},call){
+    const tab=await target(pageId,call);
+    if(!link.managed||!call.session.snapshots.has(pageId))throw fail('observe_first');
+    if(!tab.active||tab.pendingUrl)throw fail('target_changed');
+    await recheck(call);
+    const currentTab=await target(pageId,call);
+    current(call);
+    if(!currentTab.active||currentTab.pendingUrl||currentTab.windowId!==tab.windowId||currentTab.url!==tab.url)
+      throw fail('target_changed');
+    return {ready:true};
   },
-  async open({ url }, call) {
+  async pages({query,windowId,observeTitle}, call) {
+    const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+    const tabs = await chrome.tabs.query({windowType:'normal',...(windowId?{windowId}:{})});
+    let visible=tabs.filter(t=>!t.incognito&&/^https?:/.test(t.url||'')&&!siteBlocked(t.url));
+    if(link.managed){
+      const allowed=new Set();
+      for(const site of new Set(visible.filter(t=>!t.pendingUrl).map(t=>new URL(t.url).origin))){
+        try{await recheck(call,site,true);allowed.add(site)}
+        catch(e){if(e.code!=='blocked_target')throw e}
+      }
+      visible=visible.filter(t=>!t.pendingUrl&&allowed.has(new URL(t.url).origin));
+    }
+    const all=await Promise.all(visible.map(tab=>info(tab,call.session)));
+    const pages=all.filter(t=>words.every(w=>[t.title,t.url,t.group].join(' ').toLowerCase().includes(w)));
+    const out={pages};
+    if(observeTitle){
+      const hits=pages.filter(t=>t.title===observeTitle);
+      if(hits.length===1&&!hits[0].inUseByAnotherAgent&&hits[0].status==='complete'){
+        const {pageId,url}=hits[0];
+        if(busy.has(pageId))return out;
+        busy.set(pageId,call);
+        try{
+          const tab=await target(pageId,call);
+          if(tab.title!==observeTitle||tab.url!==url||tab.pendingUrl||tab.discarded)return out;
+          const snap=await methods.snapshot({pageId},call);
+          const final=await target(pageId,call);
+          if(final.title===observeTitle&&final.url===url&&!final.pendingUrl)out.snapshot=snap;
+          else call.session.snapshots.delete(pageId);
+        }finally{busy.delete(pageId)}
+      }
+    }
+    return out;
+  },
+  async wait({pageId,text,control,role,timeout=5000},call){
+    if(!!text===!!control||role&&!control)throw fail('invalid_arguments');
+    const start=performance.now();
+    const initial=await target(pageId,call);
+    await notice(pageId,call);
+    for(;;){
+      current(call);
+      const tab=await target(pageId,call);
+      if(tab.url!==initial.url||tab.pendingUrl)throw fail('target_changed');
+      const view=await page(pageId,{kind:'snapshot',limit:300,textLimit:20000});
+      current(call);
+      const hits=control?view.controls.filter(c=>c.name===control&&(!role||c.role===role)):[];
+      if(hits.length>1)throw fail('ambiguous_target');
+      if(text?view.text.includes(text):hits.length===1&&!hits[0].disabled&&!view.controlsTruncated){
+        call.session.snapshots.set(pageId,remember(view));
+        return {...await info(tab,call.session),...view};
+      }
+      const left=timeout-(performance.now()-start);
+      if(left<=0)throw fail('condition_timeout');
+      await page(pageId,{kind:'wake',ms:Math.min(left,350)});
+    }
+  },
+  async append({pageId,uid,text},call){
+    return after(pageId,call,await act(pageId,call,{kind:'fill',uid,append:true,value:text}));
+  },
+  async finish({project,resultPages=[],handoffPages=[],temporaryPages=[]},call){
+    const keep=[...resultPages,...handoffPages],all=[...keep,...temporaryPages];
+    if(all.length!==new Set(all).size)throw fail('duplicate_page');
+    const groups=new Set(),closed=[],collapsed=[];
+    const title=projectName(project,call);
+    for(const id of all){
+      if(!owns(id,call.session)||busy.has(id))throw fail('not_owned');
+      const tab=await target(id,call);
+      if(tab.pendingUrl)throw fail('target_changed');
+      if(keep.includes(id)&&tab.groupId>=0&&call.session.groups.get(tab.windowId+'|'+title)===tab.groupId)groups.add(tab.groupId);
+    }
+    try{
+      for(const id of temporaryPages){
+        current(call);
+        if(!owns(id,call.session)||busy.has(id))throw fail('target_changed');
+        busy.set(id,call);
+        try{await methods.close({pageId:id},call);closed.push(id)}finally{busy.delete(id)}
+      }
+      for(const id of groups){
+        const tabs=await chrome.tabs.query({groupId:id});
+        if(!tabs.length||tabs.some(t=>!owns(t.id,call.session)||t.active))continue;
+        if(link.checkPeer)await recheck(call);
+        const group=await chrome.tabGroups.get(id);
+        current(call);
+        if(group.title!==title)continue;
+        await chrome.tabGroups.update(id,{collapsed:true});
+        if((await chrome.tabGroups.get(id)).collapsed)collapsed.push(id);
+      }
+      current(call);
+      for(const id of keep){
+        if(owns(id,call.session))owners.delete(id);
+        call.session.snapshots.delete(id);
+      }
+      if(call.session.notice){
+        const {tabId,token}=call.session.notice;
+        await page(tabId,{kind:'dismiss',token}).catch(()=>{});
+        call.session.notice=null;
+      }
+      return {project:title,resultPages,handoffPages,closed,collapsed,uncollapsed:[...groups].filter(id=>!collapsed.includes(id))};
+    }catch(e){
+      return {ok:false,closed,collapsed,reason:e.code||'interrupted',uncertain:true,next:'Stop. Verify prior effects. Never replay.'};
+    }
+  },
+  async open({url,project,visualWindow=false},call){
+    const title=projectName(project,call);
     const href = web(url);
+    await requireSite(href);
+    await checkSite(call,href);
+    if(link.checkPeer)await recheck(call);
+    current(call);
     const id = await load(async () => {
-      const tab = await chrome.tabs.create({ url: href, active: false });
+      const tab = visualWindow?(await chrome.windows.create({url:href,focused:false,type:'normal'})).tabs?.[0]:await chrome.tabs.create({url:href,active:false});
+      if(!tab?.id)throw fail('open_uncertain','Check list_pages. Never reopen an uncertain tab.');
       try {
         current(call);
+        if(busy.has(tab.id))throw fail("tab_busy");
+        call.created=tab.id;busy.set(tab.id,call);
         owners.set(tab.id, { session: call.session, client: call.client, expires: 0 });
         return tab;
       } catch (error) {
@@ -563,13 +849,16 @@ const methods = {
       }
     });
     current(call);
-    await group(id, call);
+    await target(id,call);
+    await group(id, call,title);
     await notice(id, call);
-    return after(id, call, await info(await target(id), call.session));
+    return after(id, call, await info(await target(id,call), call.session));
   },
   async navigate({ pageId, url }, call) {
     const href = web(url);
-    const tab = await target(pageId);
+    await requireSite(href);
+    current(call);
+    const tab = await target(pageId,call);
     if (link.checkPeer) await recheck(call);
     current(call);
     if (!owns(pageId, call.session) && (!call.session.snapshots.has(pageId) || tab.pendingUrl)) {
@@ -577,20 +866,23 @@ const methods = {
     }
     invalidateOthers(pageId, call.session);
     call.session.snapshots.delete(pageId);
+    await checkSite(call,href);
+    current(call);
     await load(() => chrome.tabs.update(pageId, { url: href }));
+    await target(pageId,call);
     await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId), call.session));
+    return after(pageId, call, await info(await target(pageId,call), call.session));
   },
   async snapshot({ pageId, offset, limit, textOffset, textLimit }, call) {
-    const tab = await target(pageId);
+    const tab = await target(pageId,call);
     await notice(pageId, call);
     const snapshot = await page(pageId, { kind: 'snapshot', offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
     current(call);
-    call.session.snapshots.set(pageId, new Set(snapshot.controls.map(c => c.uid)));
+    call.session.snapshots.set(pageId, remember(snapshot));
     return { ...(await info(tab, call.session)), ...snapshot };
   },
-  async click({ pageId, uid }, call) {
-    return after(pageId, call, await act(pageId, call, { kind: 'click', uid: String(uid) }));
+  async click({ pageId, uid, trusted }, call) {
+    return after(pageId, call, await act(pageId, call, { kind: 'click', uid: String(uid), trusted:trusted===true }));
   },
   async fill({ pageId, uid, value }, call) {
     return after(pageId, call, await act(pageId, call, { kind: 'fill', uid: String(uid), value: String(value ?? '') }));
@@ -628,11 +920,11 @@ const methods = {
     if (uid != null) action.uid = String(uid);
     return act(pageId, call, action);
   },
-  async key({ pageId, key }, call) {
-    return after(pageId, call, await act(pageId, call, { kind: 'key', key: String(key) }));
+  async key({ pageId, key, trusted }, call) {
+    return after(pageId, call, await act(pageId, call, { kind: 'key', key: String(key), trusted:trusted===true }));
   },
   async back({ pageId }, call) {
-    const tab = await target(pageId);
+    const tab = await target(pageId,call);
     if (link.checkPeer) await recheck(call);
     current(call);
     if (!owns(pageId, call.session) && !call.session.snapshots.has(pageId)) {
@@ -643,11 +935,12 @@ const methods = {
     await page(pageId, { kind: 'history' });
     await sleep(80);
     await waitLoad(pageId, 8000);
+    await target(pageId,call);
     await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId), call.session));
+    return after(pageId, call, await info(await target(pageId,call), call.session));
   },
   async reload({ pageId }, call) {
-    const tab = await target(pageId);
+    const tab = await target(pageId,call);
     if (link.checkPeer) await recheck(call);
     current(call);
     if (!owns(pageId, call.session) && !call.session.snapshots.has(pageId)) {
@@ -658,36 +951,58 @@ const methods = {
     await chrome.tabs.reload(pageId);
     await sleep(80);
     await waitLoad(pageId, 8000);
+    await target(pageId,call);
     await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId), call.session));
+    return after(pageId, call, await info(await target(pageId,call), call.session));
   },
-  async screenshot({ pageId }, call) {
-    const tab = await target(pageId);
+  async screenshot({ pageId, allowDebugger }, call) {
+    const tab = await target(pageId,call);
     await notice(pageId, call);
     if (link.checkPeer) await recheck(call);
     current(call);
-    const previous = await chrome.tabs.query({ windowId: tab.windowId, active: true })
-      .then(list => list.find(t => t.id !== pageId) || null).catch(() => null);
-    let data;
-    try {
-      if (!tab.active) {
-        await chrome.tabs.update(pageId, { active: true });
-        await sleep(140);
-      }
+    // captureVisibleTab accepts a window, never a tab. Do not change user focus.
+    if (!await chrome.permissions.contains({origins:['<all_urls>']}))
+      throw fail('site_permission_required','Tab screenshots need all-sites permission. No capture taken.');
+    if (allowDebugger===true) return scopedFallback(tab,call,{kind:'capture'});
+    if (!tab.active) throw fail('background_tab', 'Use take_snapshot for an inactive tab.');
+    if (capturing.has(tab.windowId)) throw fail('capture_busy');
+    capturing.add(tab.windowId);
+    let changed = false;
+    const switchTab = event => { if (event.windowId === tab.windowId) changed = true; };
+    const navigate = (id, delta) => { if (id === pageId && (delta.url || delta.status === 'loading')) changed = true; };
+    const verify = async () => {
+      const now = await target(pageId,call);
       current(call);
-      data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      if (changed || !now.active || now.windowId !== tab.windowId || now.url !== tab.url || now.pendingUrl)
+        throw fail('target_changed', 'Discarded capture. Observe the intended tab again.');
+    };
+    chrome.tabs.onActivated.addListener(switchTab);
+    chrome.tabs.onUpdated.addListener(navigate);
+    try {
+      await verify();
+      current(call);
+      const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      await verify();
+      if (changed) throw fail('target_changed');
+      return { pageId, url: tab.url, title: tab.title, image: data.slice(data.indexOf(',') + 1) };
     } finally {
-      if (previous) await chrome.tabs.update(previous.id, { active: true }).catch(() => {});
+      chrome.tabs.onUpdated.removeListener(navigate);
+      chrome.tabs.onActivated.removeListener(switchTab);
+      capturing.delete(tab.windowId);
     }
-    current(call);
-    const fresh = await chrome.tabs.get(pageId).catch(() => tab);
-    return { pageId, url: fresh.url || tab.url, title: fresh.title || tab.title, image: data.slice(data.indexOf(',') + 1) };
   },
   async close({ pageId }, call) {
     const owner = owners.get(pageId);
     const mine = owner && owner.session === call.session;
     const reclaim = owner && !owner.session && call.session.snapshots.has(pageId);
     if (!mine && !reclaim) throw fail('not_owned', 'Only the connection that opened a tab (or observed an orphaned one) can close it.');
+    const tab=await target(pageId,call);
+    if(tab.pendingUrl)throw fail('target_changed');
+    if(link.checkPeer)await recheck(call);
+    const latest=await target(pageId,call);
+    current(call);
+    if(latest.pendingUrl||latest.url!==tab.url||latest.windowId!==tab.windowId||owners.get(pageId)!==owner)
+      throw fail('target_changed');
     await chrome.tabs.remove(pageId);
     forgetTab(pageId);
     return { closed: pageId };
@@ -743,7 +1058,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       stop(fromPopup ? 'popup' : msg.via === 'esc' ? 'esc' : 'page').then(() => respond({ ok: true }));
       return true;
     case 'resume':
-      if (fromPopup && link.connected && link.paired === 'this') {
+      if (fromPopup && !link.managed && link.connected && link.paired === 'this') {
         chrome.storage.local.remove('stopRequested').then(() => {
           port?.postMessage({ op: 'resume', via: 'popup' });
           respond({ ok: true });
@@ -812,9 +1127,11 @@ connect();
 // ---- Runs inside the page's isolated world. Must be self-contained. ----
 
 function pageAction(a) {
+  if(a.approvedOrigin && a.approvedOrigin!==location.origin)return {originChanged:true};
   const S = globalThis.__keebzy || (globalThis.__keebzy = {
     doc: Math.random().toString(36).slice(2, 8), n: 0, ids: new Map(), uids: new WeakMap(), host: null, timer: 0,
   });
+  if (a.kind==='capture') return {ok:true};
   const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
   const autocomplete = el => el.getAttribute('autocomplete') || '';
   const field = el => el.matches('input,textarea,select,[role=textbox],[role=combobox]') || el.isContentEditable;
@@ -830,15 +1147,27 @@ function pageAction(a) {
         if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
         if (field(node) || node.matches('script,style,template,noscript,[hidden],[inert]') ||
             view(node).getComputedStyle(node).display === 'none') return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_SKIP;
+        return NodeFilter.FILTER_ACCEPT;
       }
     });
-    let value = '', node;
+    let value = '', node, boundary=false, previous;
+    const blockOf=el=>{
+      while(el&&el!==root&&/^(inline|contents)/.test(view(el).getComputedStyle(el).display))el=el.parentElement;
+      return el;
+    };
     while (value.length <= limit && (node = walker.nextNode())) {
+      if(node.nodeType===Node.ELEMENT_NODE){
+        if(node.tagName==='BR')boundary=true;
+        continue;
+      }
       const parent = node.parentElement || root;
       if (view(parent).getComputedStyle(parent).visibility === 'visible') {
         const part = node.textContent.replace(/\s+/g, ' ').trim();
-        if (part) value += (value ? ' ' : '') + part.slice(0, limit + 1);
+        if (part) {
+          const block=blockOf(parent);
+          value += (value ? (boundary||previous!==block?'\n':' ') : '') + part.slice(0, limit + 1);
+          boundary=false;previous=block;
+        }
       }
     }
     return value;
@@ -871,7 +1200,7 @@ function pageAction(a) {
     (field(el) && /\b(?:pass ?(?:word|code|phrase)|otp|two factor code|one time (?:code|pin)|(?:verification|authentication|login|2fa|mfa|sms|security|backup|recovery) code|api ?key|access token|secret key|recovery phrase|seed phrase|private key|security answer|security question|social security|ssn|pin)\b/.test(hints(el)));
   const hidden = el => secret(el) || payment(el);
   const review = (el, kind) => {
-    const identity = JSON.stringify([location.href, kind, el.localName, el.type, label(el), el.form?.action, el.formAction]);
+    const identity = JSON.stringify([location.href, kind, el.localName, el.type, label(el), el.form?.action, el.formAction, el.href, el.target, el.form?.method, el.formMethod, el.formTarget]);
     if (!a.approved) return { approval: kind, review: identity, origin: location.origin };
     if (a.approved !== identity) return { error: 'target_changed', message: 'The reviewed control changed. Observe again.' };
   };
@@ -895,9 +1224,15 @@ function pageAction(a) {
   const stale = { error: 'stale_uid', message: 'That control is gone or the page changed. Take a new snapshot.' };
   const stopNow = (via) => chrome.runtime.sendMessage({ type: 'stop', via }).catch(() => {});
 
+  function clearMark() {
+    S.host?.shadowRoot?.querySelector('svg.pointer')?.style.setProperty('display','none');
+    S.orb?.remove();
+    S.orb = null;
+    S.host?.shadowRoot?.querySelector('.agent-tag')?.style.setProperty('display','none');
+  }
   const arm = () => {
     clearTimeout(S.timer);
-    S.timer = setTimeout(() => { S.host.style.setProperty('display', 'none', 'important'); }, 15000);
+    S.timer = setTimeout(() => { clearMark(); S.host.style.setProperty('display', 'none', 'important'); }, 15000);
   };
   // Translate viewport coordinates inside same-origin frames to the top viewport.
   const frameOffset = (doc) => {
@@ -929,11 +1264,18 @@ function pageAction(a) {
       const bar = root.querySelector('.bar');
       bar.style.top = y < 76 ? 'auto' : '12px';
       bar.style.bottom = y < 76 ? '12px' : 'auto';
+      const tag = root.querySelector('.agent-tag');
+      if (tag) {
+        tag.style.left = Math.max(4, Math.min(x + 20, innerWidth - 155)) + 'px';
+        tag.style.top = Math.max(4, Math.min(y + 26, innerHeight - 29)) + 'px';
+        tag.style.display = 'block';
+      }
       pointer.style.display = 'block';
       pointer.style.transform = 'translate(' + x + 'px,' + y + 'px)';
       return { x: x + 12, y: y + 14 };
     }
     pointer.style.display = 'none';
+    root.querySelector('.agent-tag')?.style.setProperty('display','none');
     return null;
   };
   const ripple = (pt) => {
@@ -952,12 +1294,15 @@ function pageAction(a) {
       else {
         clearTimeout(S.timer);
         S.host.style.setProperty('display', 'none', 'important');
+        clearMark();
         S.token = null;
       }
     }
     return { ok: true };
   }
   if (a.kind === 'notice') {
+    if (S.agent !== a.label) clearMark();
+    S.agent = a.label;
     S.token = a.token;
     if (!S.host) {
       const host = document.createElement('keebzy-notice');
@@ -1005,7 +1350,11 @@ function pageAction(a) {
         '<path fill="url(#gold)" stroke="#392913" stroke-width="1" d="M.82 3.58C.3 1.28 1.53 .42 3.52 1.69L17.04 9.31C18.87 10.35 18.75 12.63 16.71 13.2C14.19 13.87 11.85 13.68 10.54 14.59C9.23 15.51 8.62 17.77 7.13 19.92C5.89 21.64 3.71 20.96 3.36 18.89Z"/>';
       addEventListener('scroll', () => { pointer.style.display = 'none'; }, true);
       addEventListener('resize', () => { pointer.style.display = 'none'; });
-      root.append(edge, pointer);
+      const tag = document.createElement('span');
+      tag.className = 'agent-tag';
+      tag.style.cssText = 'display:none;position:fixed;max-width:138px;padding:3px 8px;border-radius:12px;font:600 12px/1.25 system-ui;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:#16151d;pointer-events:none';
+      for (const event of ['scroll','resize']) addEventListener(event, () => { tag.style.display = 'none'; }, true);
+      root.append(edge, pointer, tag);
       const bar = document.createElement('div');
       bar.className = 'bar';
       bar.setAttribute('role', 'status');
@@ -1045,6 +1394,20 @@ function pageAction(a) {
     if (!S.host.isConnected) document.documentElement.append(S.host);
     S.stopped = a.state === 'stopped';
     const root = S.host.shadowRoot;
+    if (a.orb && !S.stopped && !S.orb?.isConnected && document.head) {
+      S.orb = document.createElement('link');
+      S.orb.rel = 'icon';
+      S.orb.href = a.orb;
+      document.head.append(S.orb);
+    }
+    if (S.stopped) clearMark();
+    const ink = a.color || '#fdd663';
+    const tag = root.querySelector('.agent-tag');
+    tag.textContent = a.label;
+    tag.style.backgroundColor = ink;
+    tag.style.boxShadow = '0 0 14px ' + ink + '88';
+    root.querySelector('svg.pointer stop:last-child').setAttribute('stop-color', ink);
+    root.querySelector('svg.pointer').style.filter = 'drop-shadow(0 0 7px ' + ink + ')';
     root.querySelector('.who').textContent = S.stopped ? 'Stopped' : a.label + ' is working';
     root.querySelector('button').style.display = S.stopped ? 'none' : '';
     S.host.style.setProperty('display', 'block', 'important');
@@ -1052,16 +1415,25 @@ function pageAction(a) {
     return { ok: true };
   }
 
+  if (a.kind === 'wake') {
+    return new Promise(resolve=>{
+      const done=()=>{observer.disconnect();clearTimeout(timer);resolve({ok:true});};
+      const observer=new MutationObserver(done);
+      const timer=setTimeout(done,Math.min(250,a.ms));
+      observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
+    });
+  }
   if (a.kind === 'snapshot') {
     const selector = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=option],[contenteditable=""],[contenteditable=true]';
     // Open shadow roots and same-origin frames are visible to the page itself,
     // so include them. Cross-origin frames remain outside this isolated world.
+    let incomplete=false;
     const scopes = [document];
     for (let i = 0; i < scopes.length && scopes.length < 200; i++) {
       const scope = scopes[i];
       let nodes = [];
       try { nodes = scope.querySelectorAll('*'); } catch {}
-      if (nodes.length > 4000) continue;
+      if (nodes.length > 4000) {incomplete=true;continue;}
       for (const node of nodes) {
         if (node.shadowRoot && node.localName !== 'keebzy-notice') scopes.push(node.shadowRoot);
         if (node.localName === 'iframe') {
@@ -1087,6 +1459,7 @@ function pageAction(a) {
             S.ids.set(uid, new WeakRef(el));
           }
           const control = { uid, role: role(el), name: label(el) };
+          if(document.activeElement===el) control.focused=true;
           if (el.disabled || el.getAttribute('aria-disabled') === 'true') control.disabled = true;
           if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) control.checked = el.checked;
           else if (el instanceof HTMLSelectElement) control.value = hidden(el) ? '(hidden)' : clean(el.selectedOptions[0]?.label);
@@ -1108,10 +1481,11 @@ function pageAction(a) {
       try { combined += (combined ? ' ' : '') + safeText(root, wanted); } catch {}
       if (combined.length > wanted) break;
     }
+    const lines=a.verified ? combined.split(/\r?\n/).map(s=>s.trim()).filter(Boolean) : null;
     const text = combined.replace(/\s+/g, ' ').trim();
     const slice = text.slice(textOffset, textOffset + textLimit);
     const textTruncated = text.length > textOffset + textLimit;
-    return { text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
+    return { ...(a.verified?{doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated}:{}),text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
   }
 
   if (a.kind === 'point') {
@@ -1122,7 +1496,8 @@ function pageAction(a) {
     pointAt(a.uid);
     let animate = true;
     try { animate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch {}
-    return { ok: true, animate };
+    const {x,y,width,height}=el.getBoundingClientRect();
+    return { ok: true, animate, box:[x,y,width,height] };
   }
 
   if (a.kind === 'settle') {
@@ -1148,24 +1523,73 @@ function pageAction(a) {
     return { ok: true };
   }
 
+  const verifiedTarget = () => {
+    const check=pageAction({kind:'snapshot',limit:300,textLimit:4000,verified:true});
+    const matches=check.controls.filter(c=>c.name===a.expectedName);
+    if(check.incomplete||check.controlsTruncated||matches.length!==1||matches[0].uid!==a.uid||
+        matches[0].sensitive||matches[0].disabled||location.href!==a.expectedUrl||
+        (a.absent?check.controls.some(c=>c.name===a.absent):check.lines.includes(a.absentText)))return false;
+    const el=find(a.uid);
+    if(!el||!visible(el)||el.ownerDocument!==document||hidden(el)||el.disabled||el.readOnly)return false;
+    if(a.kind==='click'&&(el.localName!=='button'||(el.form&&el.type!=='button')))return false;
+    const box=el.getBoundingClientRect();
+    return !!a.box && a.box.every((v,i)=>Math.abs(v-[box.x,box.y,box.width,box.height][i])<=1)&&Date.now()<a.until;
+  };
+  const refused={...stale,beforeInput:true};
+  if (a.expectedName) {
+    if(!verifiedTarget())return refused;
+    const el=find(a.uid);
+    if(!el||!visible(el)||location.href!==a.expectedUrl||label(el)!==a.expectedName||
+       hidden(el)||el.ownerDocument!==document||el.disabled||el.getAttribute('aria-disabled')==='true')
+      return stale;
+    if(a.kind==='click'&&(el.localName!=='button'||(el.form&&el.type!=='button')||
+       /\b(pay|purchase|confirm|transfer|delete|submit|send|buy|publish|authorize|approve|install|order|remove)\b/i.test(a.expectedName)))
+      return {error:'single_action_required',beforeInput:true};
+    if(a.kind==='fill'&&!el.matches('textarea,input[type=text],input:not([type])'))return {error:'single_action_required',beforeInput:true};
+    const box=el.getBoundingClientRect();
+    if(a.box&&a.box.some((v,i)=>Math.abs(v-[box.x,box.y,box.width,box.height][i])>1))return stale;
+  }
   if (a.kind === 'click') {
     const el = find(a.uid);
     if (!el) return stale;
     if (!visible(el)) return { error: 'not_visible', message: 'That control is not visible. Take a new snapshot.' };
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { error: 'disabled', message: 'That control is disabled.' };
     const button = el.closest('button,input,[role=button]') || el;
+    const anchor=el.closest('a[href],area[href]');
+    if(anchor && anchor!==button)return {error:'ambiguous_activation',message:'Use the enclosing link from a fresh snapshot.',beforeInput:true};
     const form = button.form || button.closest('form');
-    const checkout = /^(?:pay|place order|buy now|(?:confirm|submit|complete) (?:payment|purchase|order))\b/i.test(label(button));
+    const commitment = node => /\b(?:pay|checkout|place (?:order|bid)|buy|purchase|transfer|subscribe|publish|delete|send|submit|approve|authorize|(?:confirm|complete) (?:payment|purchase|order))\b/i.test(
+      label(node).normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu,' ').trim());
+    const checkout = commitment(button);
+    const identity = node => JSON.stringify([location.href,label(node),node.localName,node.type,node.form?.action,node.formAction,node.href]);
+    const observed=identity(button);
     const submit = ['submit', 'image'].includes(button.type) && form &&
       ([...form.elements].some(payment) || [...form.querySelectorAll('[contenteditable],[role=textbox]')].some(payment));
+    const reviewKind=submit||/\b(pay|payment|checkout|purchase|buy|order)\b/i.test(label(button))?'payment_submit':'commitment';
     if (submit || checkout) {
-      const pending = review(button, 'payment_submit');
+      const pending = review(button,reviewKind);
       if (pending) return pending;
     } else if (a.approved) return stale;
     el.scrollIntoView({ block: 'center', inline: 'center' });
-    el.focus?.({ preventScroll: true });
+    if (!a.expectedName) el.focus?.({ preventScroll: true });
     const pt = pointAt(a.uid);
     ripple(pt);
+    if(a.expectedName&&!verifiedTarget())return refused;
+    if(find(a.uid)!==el||!visible(el)||el.disabled||el.getAttribute('aria-disabled')==='true'||
+       (el.closest('button,input,[role=button]')||el)!==button||identity(button)!==observed||
+       (button.form||button.closest('form'))!==form||el.closest('a[href],area[href]')!==anchor||commitment(button)!==checkout||
+       (!!form && ['submit','image'].includes(button.type) &&
+         ([...form.elements].some(payment)||[...form.querySelectorAll('[contenteditable],[role=textbox]')].some(payment)))!==!!submit||
+       ((submit||checkout)&&review(button,reviewKind)))return refused;
+    if (a.trusted) {
+      const rect=el.getBoundingClientRect();
+      const x=rect.x+rect.width/2, y=rect.y+rect.height/2;
+      const hit=document.elementFromPoint(x,y);
+      if(el.ownerDocument!==document || !hit || !(hit===el || el.contains(hit)) ||
+          (hit.closest('button,input,a,[role=button]') && hit.closest('button,input,a,[role=button]')!==button) ||
+          hidden(el) || hidden(hit)) return refused;
+      return {intent:{uid:a.uid,observed,params:{x,y,button:'left',clickCount:1}}};
+    }
     el.click();
     return { ok: true };
   }
@@ -1178,6 +1602,8 @@ function pageAction(a) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
+    const fieldId=()=>JSON.stringify([location.href,label(el),el.localName,el.type,el.form?.action,el.isContentEditable]);
+    const observed=fieldId();
     const isPayment = payment(el);
     if (!isPayment && secret(el)) return { error: 'owner_input_required', message: 'Ask the owner to enter this private value directly.' };
     if (isPayment) {
@@ -1185,6 +1611,7 @@ function pageAction(a) {
       if (pending) return pending;
     } else if (a.approved) return stale;
     el.scrollIntoView({ block: 'center', inline: 'center' });
+    if(a.expectedName&&!verifiedTarget())return refused;
     if (el instanceof HTMLSelectElement) {
       const option = [...el.options].find((o) => o.label === a.value || o.value === a.value);
       if (!option) return { error: 'no_option', message: 'No option has that exact label or value.' };
@@ -1195,8 +1622,16 @@ function pageAction(a) {
     const text = el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement &&
       !['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'range', 'color', 'hidden'].includes(el.type));
     if (!text && !el.isContentEditable) return { error: 'not_editable', message: 'That control does not take text.' };
-    el.focus({ preventScroll: false });
+    if(!a.expectedName)el.focus({ preventScroll: false });
     pointAt(a.uid);
+    if(a.expectedName&&!verifiedTarget())return refused;
+    if(find(a.uid)!==el||!visible(el)||fieldId()!==observed||el.readOnly||el.disabled||
+       payment(el)!==isPayment||secret(el)||(isPayment&&review(el,'payment_field')))return refused;
+    if(a.append){
+      if(isPayment||!text||typeof el.value!=='string'||el.value.length+a.value.length>10000)
+        return {error:'unsupported_append'};
+      a.value=el.value+a.value;
+    }
     if (el.isContentEditable) el.textContent = a.value;
     else Object.getOwnPropertyDescriptor((el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement).prototype, 'value').set.call(el, a.value);
     notify();
@@ -1267,6 +1702,18 @@ function pageAction(a) {
       ctrlKey: mods.has('ctrl') || mods.has('control'), shiftKey: mods.has('shift'), altKey: mods.has('alt'),
       metaKey: mods.has('meta') || mods.has('win'),
     };
+    if (a.trusted) {
+      if (!a.focus || target !== find(a.focus) || target.ownerDocument !== document ||
+          target !== document.activeElement || !visible(target) || hidden(target) ||
+          target.disabled || target.shadowRoot || target.closest('iframe') ||
+          mods.size || !Object.hasOwn(named,main.toLowerCase()) ||
+          !['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown','Tab','Enter',' '].includes(spec.key))
+        return {error:'unsafe_key',message:'Observe a focused ordinary control. Use a named navigation key without modifiers.'};
+      if (['Enter',' '].includes(spec.key) && (target.form || target.closest('form') ||
+          !target.matches('textarea,input[type=text]') || target.closest('button,a,[role=button]')))
+        return {error:'use_click',message:'Use the exact button uid so its approval checks run.'};
+      return {intent:{uid:a.focus,params:{key:spec.key,code:spec.code,windowsVirtualKeyCode:spec.keyCode}}};
+    }
     const down = new KeyboardEvent('keydown', init);
     const allowed = target.dispatchEvent(down);
     if (allowed && spec.key.length === 1) target.dispatchEvent(new KeyboardEvent('keypress', init));

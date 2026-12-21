@@ -65,3 +65,6 @@ details[open] button { margin:12px 0 6px; width:100%; }
   @keyframes breathe { 50% { filter:drop-shadow(0 1px 10px #e3c98f66); transform:translateY(-1px); } }
 }
 @media(prefers-reduced-motion:reduce) { button { transition:none; } button:active { transform:none; } }
+
+#access input { width:100%; font:inherit; padding:8px; margin-top:5px; border-radius:6px; border:1px solid var(--line); background:#101318; }
+#access button { margin-top:7px; width:100% }

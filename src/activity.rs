@@ -24,6 +24,8 @@ fn action(tool: &str) -> &'static str {
         "list_windows" => "Finding windows",
         "get_window_state" => "Reading a window",
         "desktop_action" => "Acting in an app",
+        "clipboard_write" => "Writing plain text to clipboard",
+        "run_verified" => "Checking each step",
         "focus_window" => "Bringing up a window",
         _ => "Working",
     }

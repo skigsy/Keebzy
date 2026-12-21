@@ -1,0 +1,89 @@
+// Isolated contract checks using an actual Windows pipe and a read-only test server.
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {mkdirSync,copyFileSync,writeFileSync,readFileSync} from 'node:fs';
+import {randomUUID,createHash} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+
+const [root,js,catalog]=process.argv.slice(2);
+const sources=JSON.parse(readFileSync(catalog));
+sources.sources.push({id:'test-node',name:'Adapter',accent:'#6070ff',
+  match:{kind:'image',image:process.execPath,client:'uuid'}});
+writeFileSync(join(root,'sources.json'),JSON.stringify(sources));
+const hash=file=>createHash('sha256').update(readFileSync(file)).digest('hex');
+const pins={'sources.json':hash(join(root,'sources.json'))};
+for(const name of ['driver','desk','verified','cua-pointer','route','profile','handoff']){
+  const filename=name+'.mjs',file=join(root,filename);
+  copyFileSync(join(js,filename),file);
+  pins[filename]=hash(file);
+}
+for(const name of ['T3PresenceOverlay.exe','T3CuaDesktop.exe']){
+  const file=join(root,name);
+  writeFileSync(file,'fixture');
+  pins[name]=hash(file);
+}
+const pipe='T3Presence-'+randomUUID().replaceAll('-','');
+mkdirSync(join(root,'desk'));
+writeFileSync(join(root,'desk','pipe'),pipe);
+const config=join(root,'fixture.json');
+const profile={controller:root,state:root,driver:join(root,'never-run.exe'),version:'0.73.7',pins};
+const save=patch=>writeFileSync(config,JSON.stringify({...profile,...patch}));
+save({});
+process.env.KEEBZY_CUA_PROFILE=config;
+process.env.T3CODE_THREAD_ID=randomUUID();
+const load=name=>import(pathToFileURL(join(root,name+'.mjs')));
+const {readProfile}=await load('profile');
+for(const change of [{trial:true},{version:'0.82.1'},{controller:js},
+    ...Object.keys(pins).map(k=>({pins:{...pins,[k]:'0'.repeat(64)}}))]){
+  save(change);
+  assert.throws(()=>readProfile(config));
+}
+save({});
+const {classify,bindThread,begin}=await load('desk');
+const {permitted,driverCommand,publicTools}=await load('driver');
+assert.throws(()=>driverCommand({...profile,version:'0.82.1'}),/Unqualified/);
+assert.throws(()=>bindThread(randomUUID()),/mismatch/);
+bindThread(process.env.T3CODE_THREAD_ID);
+for(const name of ['set_value','bring_to_front','clipboard_write'])assert.ok(classify(name).input);
+for(const [args,risk] of [[{text:'dummy'},'clipboard_text'],[{image_path:'image'},'clipboard'],[{file_path:'file'},'clipboard']]){
+  assert.ok(permitted('clipboard_write',args));
+  assert.equal(classify('clipboard_write',args,'Cua').risk,risk);
+}
+assert.equal(classify('hotkey',{keys:['Ctrl','V']}).risk,'paste');
+assert.equal(classify('clipboard_read').risk,'clipboard');
+assert.ok(!permitted('clipboard_write',{text:'dummy',file_path:'file'}));
+assert.ok(!permitted('get_window_state',{pid:1,window_id:2,capture_mode:'x'}));
+const step={tool:'click',args:{delivery_mode:'background'}};
+const one={steps:[step],foreground_fallback:false};
+assert.ok(permitted('run_steps',one));
+for(const patch of [{observe:{}},{steps:[step,step]},{foreground_fallback:true},{steps:[{...step,args:{observe:{}}}]}])
+  assert.ok(!permitted('run_steps',{...one,...patch}));
+assert.equal(publicTools([{name:'run_script'}]).length,0);
+const {handoff}=await load('handoff');
+const session='tc-'+randomUUID().replaceAll('-','');
+assert.ok(handoff('list_windows',{session}));
+assert.throws(()=>handoff('list_windows',{session,observe_title:'other'}));
+assert.throws(()=>handoff('clipboard_write',{session}));
+assert.throws(()=>handoff('run_verified',{session}));
+assert.throws(()=>handoff('click',{session:'tc-'}));
+const proc=spawn(join(root,'checks.exe'),[pipe],{windowsHide:true,stdio:['ignore','pipe','inherit']});
+const exit=once(proc,'exit');
+try{
+  const {createInterface}=await import('node:readline');
+  const lines=createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+  async function ready(){assert.equal((await lines.next()).value,'ready')}
+  await ready();
+  const start=()=>begin('list_windows',{},'Cua',err=>{throw err});
+  const lease=await start();
+  assert.equal(lease.options.source,'test-node');
+  await ready();await lease.verify();
+  await ready();await lease.end(true);
+  await ready();
+  const interrupted=await start();
+  await ready();await assert.rejects(interrupted.verify(),/stopped/);
+  await ready();await interrupted.end(false);
+  assert.equal((await exit)[0],0);
+  console.log('Adapter checks passed including catalog, tool restrictions, thread withdrawal, enrollment and Stop.');
+}finally{if(proc.exitCode===null)proc.kill()}

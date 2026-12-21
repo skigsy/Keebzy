@@ -15,6 +15,15 @@
   <button id="stop" class="danger" hidden>Stop all agents</button>
   <button id="resume" class="primary" hidden>Enable new work</button>
   <button id="pair" hidden>Use this profile instead</button>
+  <details id="access">
+    <summary>Site access</summary>
+    <p class="muted" id="grants" role="status">Checking access…</p>
+    <label for="origin">Website address</label>
+    <input id="origin" type="url" autocomplete="off" placeholder="https://example.org">
+    <button id="allowSite">Allow this site</button>
+    <button id="allowAll">Allow all sites and tab screenshots</button>
+    <button id="clearAccess">Remove site access</button>
+  </details>
   <details>
     <summary>Remove</summary>
     <button id="remove">Remove Keebzy from this browser</button>

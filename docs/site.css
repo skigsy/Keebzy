@@ -27,10 +27,7 @@ i {
   width: 32px;
   height: 32px;
   border-radius: 100%;
-  background:
-    radial-gradient(ellipse 6% 16% at 38% 46%, #251603 84%, transparent),
-    radial-gradient(ellipse 6% 16% at 62% 46%, #251603 84%, transparent),
-    radial-gradient(circle at 34% 20%, #fff9e1, #f7cf86 45%, #c78439);
+  background: url("media/keebzy-orb.png") center / contain no-repeat;
   box-shadow: 0 0 22px #f9c36240;
 }
 nav, button, .controls, .actions, aside, footer, summary { font-size: 15px }

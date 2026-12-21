@@ -9,6 +9,9 @@ use std::{
 };
 
 const BROWSER_TOOLS: &[&str] = &[
+    "wait_for",
+    "type_text",
+    "presence_finish",
     "list_pages",
     "new_page",
     "navigate_page",
@@ -21,9 +24,11 @@ const BROWSER_TOOLS: &[&str] = &[
     "scroll",
     "go_back",
     "reload_page",
+    "take_screenshot",
     "screenshot",
     "press_key",
     "resume_control",
+    "run_verified",
 ];
 
 fn root(name: &str, routes: Value) -> PathBuf {
@@ -119,7 +124,13 @@ fn clients_can_distinguish_observations_from_changes() {
         let name = tool["name"].as_str().unwrap();
         let read = matches!(
             name,
-            "list_pages" | "take_snapshot" | "list_windows" | "get_window_state" | "screenshot"
+            "wait_for"
+                | "list_pages"
+                | "take_snapshot"
+                | "list_windows"
+                | "get_window_state"
+                | "screenshot"
+                | "take_screenshot"
         );
         assert_eq!(tool["annotations"]["readOnlyHint"], read, "{name}");
     }
@@ -282,6 +293,17 @@ fn tool_arguments_are_validated_before_any_dispatch() {
             json!({"pageId": 1, "fields": (0..11).map(|i| json!({"uid": format!("ab-{i}"), "value": "x".repeat(10_000)})).collect::<Vec<_>>()}),
             "100,000 bytes",
         ),
+        (
+            "clipboard_write",
+            json!({"text":"only", "files":[]}),
+            "unknown argument",
+        ),
+        (
+            "clipboard_write",
+            json!({"text":"only", "image":"payload"}),
+            "unknown argument",
+        ),
+        ("clipboard_write", json!({"text":42}), "string"),
         ("list_windows", json!({"unexpected": 1}), "unknown argument"),
         (
             "desktop_action",

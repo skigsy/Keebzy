@@ -1,22 +1,45 @@
-# Build a portable Windows release executable (no VC runtime DLL requirement)
-# and stage it with the license, README and docs for signing/publication.
-param([string]$Output = "dist")
-$ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $true
+# Stage only the artifact Cargo actually produced. Never reuse an old distribution.
+[CmdletBinding()]
+param([string]$Output = 'dist')
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$true
 Push-Location (Split-Path $PSScriptRoot -Parent)
+$previous=$env:RUSTFLAGS
 try {
-    $previous = $env:RUSTFLAGS
-    $env:RUSTFLAGS = if ($previous) { "$previous -C target-feature=+crt-static" } else { "-C target-feature=+crt-static" }
-    cargo build --release --locked --offline
-    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path (Get-Location) 'target' }
-    New-Item -ItemType Directory -Force $Output | Out-Null
-    Copy-Item (Join-Path $target 'release\keebzy.exe') "$Output\keebzy.exe" -Force
-    Copy-Item README.md, LICENSE "$Output" -Force
+    if ((Test-Path -LiteralPath $Output) -and (Get-ChildItem -Force -LiteralPath $Output)) { throw 'Choose a fresh output directory.' }
+    $env:RUSTFLAGS=("$previous -C target-feature=+crt-static").Trim()
+    $artifacts = cargo build --release --locked --offline --message-format=json-render-diagnostics |
+        ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'keebzy' -and $_.executable }
+    if ($LASTEXITCODE -or @($artifacts).Count -ne 1 -or $artifacts.features -contains 'test-harness') { throw 'Cannot verify release artifact.' }
+    $manifest = Get-Content extension/manifest.json -Raw | ConvertFrom-Json
+    $pkg = (cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'keebzy'
+    if ($pkg.version -ne $manifest.version) { throw 'Extension version drift' }
+    if ((Get-FileHash extension/solid.png).Hash -ne (Get-FileHash docs/media/keebzy-orb.png).Hash) { throw 'Website icon drift' }
+    if ((Get-FileHash extension/keebzy-wordmark.svg).Hash -ne (Get-FileHash docs/media/logo.svg).Hash) { throw 'Wordmark drift' }
+    if ((Get-Content -Raw README.md) -notmatch [regex]::Escape($pkg.version) -or (Get-Content -Raw docs/reference.md) -notmatch [regex]::Escape($pkg.version)) {throw 'Manual version drift'}
     $docs = Join-Path $Output 'docs'
     New-Item -ItemType Directory -Force $docs | Out-Null
-    Copy-Item 'docs\*' $docs -Recurse -Force
-    Write-Host "Staged release files in $Output. Sign and publish separately."
+    Copy-Item -LiteralPath $artifacts.executable -Destination "$Output/keebzy.exe"
+    Copy-Item -LiteralPath "$Output/keebzy.exe" -Destination "$Output/KeebzySetup.exe"
+    Copy-Item README.md, LICENSE, scripts/stage-managed.ps1, scripts/test-release.ps1 -Destination $Output
+    Copy-Item docs/reference.md,docs/porting.md,docs/trials.md -Destination $docs
+    Copy-Item assets/fonts/OFL.txt -Destination "$Output/Inter-OFL.txt"
+    $dest = (Resolve-Path -LiteralPath $Output).ProviderPath
+    & "$PSScriptRoot/build-controller.ps1" -Output (Join-Path $dest 'managed')
+    $files = [ordered]@{}
+    Get-ChildItem $dest -File -Recurse | Sort-Object FullName | ForEach-Object {
+        $files[[IO.Path]::GetRelativePath($dest,$_.FullName).Replace('\','/')] = (Get-FileHash -LiteralPath $_.FullName).Hash
+    }
+    $browser = [ordered]@{}
+    Get-ChildItem extension -File | Sort-Object Name | ForEach-Object {
+        $browser[$_.Name] = (Get-FileHash -LiteralPath $_.FullName).Hash
+    }
+    [ordered]@{ version=$pkg.version; files=$files; extension=$browser; cargoLock=(Get-FileHash Cargo.lock).Hash } |
+        ConvertTo-Json -Depth 5 | Set-Content "$Output/manifest.json" -Encoding utf8NoBOM
+    & "$PSScriptRoot/test-release.ps1" -Distribution $dest
+    Write-Host "Staged release files in $dest"
 } finally {
-    $env:RUSTFLAGS = $previous
+    $env:RUSTFLAGS=$previous
     Pop-Location
 }

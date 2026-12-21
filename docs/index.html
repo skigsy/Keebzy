@@ -18,7 +18,7 @@
   <meta property="og:image:alt" content="Keebzy connects agents from Claude, Codex, T3 Code, Antigravity, Orca and OpenCode.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://skigsy.github.io/Keebzy/media/social.png">
-  <link rel="icon" href="media/keebzy-icon-crew.png">
+  <link rel="icon" href="media/keebzy-orb.png">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -85,7 +85,7 @@
     <section id="install">
       <div>
         <h2>Try it on <em>Windows.</em></h2>
-        <p>Paste the setup prompt into an agent that can run commands on your PC. You choose browser control, desktop control or both.</p>
+        <p>Open KeebzySetup.exe from a verified build or use the setup prompt to build from source. Choose browser control, desktop control or both.</p>
         <div class="actions">
           <button id="copy" class="gold" hidden>Copy setup prompt</button>
           <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md">Manual setup ↗</a>
@@ -97,14 +97,15 @@ Read AGENTS.md and docs/reference.md first. Check the build requirements
 and tell me what's missing. Ask whether I want browser control, desktop
 control or both. Build it, show me the plan and install only what I choose.
 For browser control, guide me through loading the extension in the Chrome
-profile I choose. With my permission, connect this app, run verify and
+profile I choose and granting site access. Explain the required debugger permission and its scoped use first. With my permission, connect
+this app, run verify and
 show me Stop, Esc, Enable new work, approvals and removal.</pre>
         </details>
       </div>
       <aside>
         <h3>What you’ll need</h3>
-        <p>Windows x64, Rust (MSVC), Visual Studio C++ Build Tools, a Windows SDK and an AI app with local MCP support.</p>
-        <p>Browser control uses Chrome 116+. Desktop control needs the .NET Framework compiler and an interactive, non-elevated session.</p>
+        <p>Windows x64 and an AI app with local MCP support. Source builds also use Rust (MSVC), Visual Studio C++ Build Tools, a Windows SDK and the .NET Framework compiler.</p>
+        <p>Browser control uses Chrome 116+. Choose which websites to allow in the Keebzy popup. Desktop control needs an interactive, non-elevated session.</p>
         <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md#access-and-local-data">What agents can access ↗</a>
       </aside>
     </section>

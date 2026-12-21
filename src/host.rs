@@ -33,12 +33,17 @@ fn colors_due(has_sent: bool, checked: Option<Instant>, now: Instant, force: boo
 /// The only methods the extension implements. Anything else drops the client.
 pub const METHODS: &[&str] = &[
     "pages",
+    "wait",
+    "append",
+    "finish",
+    "handoff",
     "open",
     "navigate",
     "snapshot",
     "click",
     "fill",
     "fill_form",
+    "verified",
     "close",
     "hover",
     "scroll",
@@ -51,6 +56,7 @@ pub const METHODS: &[&str] = &[
 
 enum Event {
     Browser(io::Result<Option<Value>>),
+    Site(String, String, Value, &'static str),
     Joined(String, TcpStream),
     Line(String, Value),
     Left(String),
@@ -153,6 +159,10 @@ fn serve(listener: TcpListener, key: String, open: Arc<AtomicBool>, tx: mpsc::Se
 }
 
 struct Host {
+    desk: Option<crate::authority::Desk>,
+    leases: HashMap<String, (String, Value)>,
+    last_check: Option<Instant>,
+    paused: bool,
     monitor: crate::peer::Monitor,
     root: Root,
     tx: mpsc::Sender<Event>,
@@ -185,6 +195,7 @@ impl Host {
     }
 
     fn drop_peer(&mut self, id: &str) {
+        self.leases.remove(id);
         if let Some(stream) = self.peers.remove(id) {
             let _ = stream.shutdown(Shutdown::Both);
             let _ = write_native(&json!({"peer": id, "op": "disconnect"}));
@@ -235,7 +246,26 @@ impl Host {
                 self.monitor = crate::peer::Monitor::new(&config);
             }
         }
-        let control = self.root.control();
+        let mut control = self.root.control();
+        if let Some(desk) = &self.desk {
+            if self
+                .last_check
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(125))
+            {
+                self.last_check = Some(Instant::now());
+                self.paused = desk.signal("keebzy-host", "gate", None).is_err();
+                let revoked: Vec<_> = self
+                    .leases
+                    .iter()
+                    .filter(|(_, (_, stamp))| self.paused || !desk.witness(stamp))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in revoked {
+                    self.drop_peer(&id);
+                }
+            }
+            control.stopped |= self.paused;
+        }
         let paired = match (&self.profile, self.root.paired()) {
             (None, _) => "unknown",
             (Some(mine), Ok(Some(p))) if state::same(mine, &p) => "this",
@@ -264,7 +294,7 @@ impl Host {
             None
         };
         let status = json!({"status": {
-            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":self.monitor.enabled(),
+            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":self.monitor.enabled()||self.desk.is_some(),"managed":self.desk.is_some(),
             "paired": paired,
             "control": if control.stopped { "stopped" } else { "running" },
             "version": env!("CARGO_PKG_VERSION"),
@@ -364,7 +394,36 @@ impl Host {
             // Recheck after a human decision, before the extension sends input.
             Some("check_peer") => {
                 self.refresh()?;
-                write_native(&json!({"checked": msg["id"]}))?;
+                if let (Some(desk), Some(site), Some(peer)) =
+                    (&self.desk, msg["site"].as_str(), msg["peer"].as_str())
+                {
+                    if let Some((id, stamp)) = self.leases.get(peer) {
+                        if msg["call"] == *id && !site.is_empty() && site.len() <= 512 {
+                            let (tx, desk, stamp) = (self.tx.clone(), desk.clone(), stamp.clone());
+                            let (peer, id, checked, site, listing) = (
+                                peer.to_owned(),
+                                id.clone(),
+                                msg["id"].clone(),
+                                site.to_owned(),
+                                msg["listing"] == true,
+                            );
+                            thread::spawn(move || {
+                                let decision = desk.site(&stamp, &site, listing);
+                                let _ = tx.send(Event::Site(peer, id, checked, decision));
+                            });
+                            return Ok(());
+                        }
+                    }
+                    write_native(&json!({"checked":msg["id"],"authorized":false}))?;
+                    return Ok(());
+                }
+                let authorized = self.desk.as_ref().is_none_or(|desk| {
+                    msg["peer"]
+                        .as_str()
+                        .and_then(|p| self.leases.get(p))
+                        .is_some_and(|(id, stamp)| msg["call"] == *id && desk.witness(stamp))
+                });
+                write_native(&json!({"checked": msg["id"],"authorized":authorized}))?;
                 return Ok(());
             }
             // Any owner surface may stop. Stopping is always allowed.
@@ -373,10 +432,15 @@ impl Host {
                     .as_str()
                     .filter(|v| matches!(*v, "popup" | "page" | "esc"));
                 let via = via.unwrap_or("owner");
-                self.root.set_control(true, via)?;
+                if let Some(desk) = &self.desk {
+                    self.last_check = None;
+                    desk.stop()?;
+                } else {
+                    self.root.set_control(true, via)?;
+                }
                 let _ = self.root.audit("host", "owner", "stop", via);
             }
-            Some("resume") if self.paired == "this" => {
+            Some("resume") if self.paired == "this" && self.desk.is_none() => {
                 self.root.audit("host", "owner", "resume", "popup")?;
                 self.root.set_control(false, "popup")?;
             }
@@ -401,6 +465,19 @@ impl Host {
             _ => {
                 if let (Some(peer), Some(data)) = (msg["peer"].as_str(), msg.get("data")) {
                     let (peer, data) = (peer.to_owned(), data.clone());
+                    if let Some(desk) = &self.desk {
+                        let valid = self
+                            .leases
+                            .get(&peer)
+                            .is_some_and(|(id, stamp)| data["id"] == *id && desk.witness(stamp));
+                        if !valid {
+                            self.drop_peer(&peer);
+                            return Ok(());
+                        }
+                        if data.get("progress").is_none() {
+                            self.leases.remove(&peer);
+                        }
+                    }
                     self.send_peer(&peer, &data);
                 }
                 return Ok(());
@@ -431,7 +508,7 @@ impl Host {
                 "hostVersion": env!("CARGO_PKG_VERSION"),
                 "extensionVersion": self.extension_version,
                 "paired": self.paired,
-                "control": if self.root.control().stopped { "stopped" } else { "running" },
+                "control": if self.paused||self.root.control().stopped { "stopped" } else { "running" },
                 "peerBlock": self.sent["status"]["peerBlock"],
             });
             self.send_peer(id, &json!({"id": call, "result": result}));
@@ -446,7 +523,7 @@ impl Host {
             self.send_peer(id, &refuse("stopped"));
         } else if !self.serving() {
             self.send_peer(id, &refuse("not_paired"));
-        } else if !matches!(method, "pages" | "snapshot" | "screenshot")
+        } else if !matches!(method, "pages" | "snapshot" | "screenshot" | "wait")
             && self.sent["status"]["peerBlock"].is_string()
         {
             let error = refuse(self.sent["status"]["peerBlock"].as_str().unwrap());
@@ -458,6 +535,14 @@ impl Host {
         {
             self.send_peer(id, &refuse("audit_unavailable"));
         } else {
+            if let Some(desk) = &self.desk {
+                if self.leases.contains_key(id) || !desk.witness(&msg["lease"]) {
+                    self.send_peer(id, &refuse("control_offline"));
+                    return Ok(());
+                }
+                self.leases
+                    .insert(id.to_string(), (call.to_string(), msg["lease"].clone()));
+            }
             let data = json!({"op": "command", "id": call, "method": method,
                 "params": msg["params"], "client": client,
                 "reset_observations": msg["reset_observations"] == true});
@@ -488,6 +573,10 @@ pub fn run(origin: &str) -> io::Result<()> {
         }
     });
     let mut host = Host {
+        desk: crate::authority::Desk::configured(&config)?,
+        last_check: None,
+        paused: false,
+        leases: HashMap::new(),
         monitor: crate::peer::Monitor::new(&config),
         root,
         tx,
@@ -507,7 +596,11 @@ pub fn run(origin: &str) -> io::Result<()> {
     };
     let result = (|| -> io::Result<()> {
         loop {
-            match rx.recv_timeout(Duration::from_millis(300)) {
+            match rx.recv_timeout(Duration::from_millis(if host.leases.is_empty() {
+                300
+            } else {
+                125
+            })) {
                 Ok(Event::Browser(Ok(Some(msg)))) => host.on_browser(msg)?,
                 Ok(Event::Browser(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(Event::Joined(id, mut stream)) => {
@@ -526,6 +619,15 @@ pub fn run(origin: &str) -> io::Result<()> {
                     host.refresh()?;
                     host.on_peer(&id, msg)?;
                     continue;
+                }
+                Ok(Event::Site(peer, id, checked, decision)) => {
+                    host.refresh()?;
+                    let live = host.leases.get(&peer).is_some_and(|(current, stamp)| {
+                        *current == id && host.desk.as_ref().is_some_and(|desk| desk.witness(stamp))
+                    });
+                    write_native(
+                        &json!({"checked":checked,"authorized":live&&decision=="ok","reason":if live { decision } else {"stopped"}}),
+                    )?;
                 }
                 Ok(Event::Left(id)) => host.drop_peer(&id),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}

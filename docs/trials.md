@@ -1,0 +1,65 @@
+# Windows fixture measurements
+
+Development snapshot before the final dispatch checks. These are historical measurements of intermediate debug builds. Rerun against a proposed release before making performance claims.
+
+Each cell shows median elapsed milliseconds, MCP calls and serialized response bytes, in that order. Three repetitions per scenario and build, one Windows machine, the same client script and end-state checks. All 54 cases passed. The previous build is the portable 0.3.0 source. The baseline is an intermediate 0.4.0 build before verified plans. The last column uses verified sequences only for the two changing controls.
+
+| Scenario | Previous | Baseline | With verified plans |
+| --- | ---: | ---: | ---: |
+| Delayed Chrome dialog | 1562 / 5 / 4183 | 1575 / 5 / 4193 | 916 / 1 / 161 |
+| Two Windows buttons | 885 / 3 / 5977 | 664 / 3 / 5977 | 870 / 2 / 2162 |
+| HTML sum | 494 / 1 / 880 | 486 / 1 / 882 | 500 / 1 / 882 |
+| Windows form | 1010 / 2 / 4001 | 520 / 2 / 4001 | 497 / 2 / 4001 |
+| Two browser lanes | 447 / 4 / 3047 | 452 / 4 / 3055 | 456 / 4 / 3055 |
+| Chrome to Windows | 3570 / 7 / 11299 | 2270 / 7 / 11475 | 2272 / 7 / 11475 |
+
+Use ordinary desktop actions when latency matters. Additional UI Automation checks cost time. On Chrome the largest difference appeared while waiting for a changing dialog. The other four scenarios used identical tool strategies. Variation in those rows cannot be attributed to verified plans.
+
+## Same-build comparison
+
+A final run against the 0.4.0 release candidate (including tab-origin binding, nested-link refusal and embedded tray icons) compared single-action and verified strategies across six fixtures, three repetitions each (all 36 end-state checks passed). Values are median milliseconds alongside the earlier previous (0.3.0) and pre-verified baseline executables.
+
+| Scenario | Previous | Baseline | 0.4.0 singles | 0.4.0 verified |
+| --- | ---: | ---: | ---: | ---: |
+| Delayed Chrome dialog | 1565 | 1590 | 1582 | 940 |
+| Two Windows buttons | 902 | 746 | 672 | 859 |
+| HTML sum | 488 | 491 | 511 | 488 |
+| Windows form | 684 | 554 | 503 | 666 |
+| Two browser lanes | 447 | 447 | 454 | 461 |
+| Chrome to Windows | 3308 | 2295 | 2273 | 2399 |
+
+The delayed Chrome dialog dropped from five calls and 4,200 bytes to one call and 161 bytes (1,582 ms to 940 ms at the median). The Windows sequence dropped from three calls and 5,977 bytes to two calls and 2,162 bytes, but took longer (672 ms to 859 ms), so single actions remain recommended on Windows. Parallel and cross-app results varied within noise even without strategy changes. These measurements exclude model inference. No overall latency or model-cost benefit is established.
+
+## Reproduction
+
+Use an isolated Windows test account, Playwright Chromium, Node and the build prerequisites in [the manual](reference.md). Set `PLAYWRIGHT_MODULE` if necessary. Use separate test executables for each build and a new directory for every run. Never ship a test-harness build.
+
+```powershell
+cargo build --locked --features test-harness
+node tests/e2e/trials.mjs target/debug/keebzy.exe "$work/single" single 3
+node tests/e2e/trials.mjs target/debug/keebzy.exe "$work/verified" verified 3
+```
+
+The timer covers the named operation, MCP round trips and independent checks. Setup and fixture creation are excluded. The script records individual samples in `metrics.json`, including elapsed MCP time and the executable digest. It inspects the DOM and fixture-written files, including action counters. Parallel MCP durations can overlap. The grid is a local HTML fixture. It does not measure Excel or a drawing editor. No model was called, so there are no token, model-cost or client-adoption results. Response size is a byte count. The trials cannot establish a general speedup or a failure probability.
+
+## Editor checks
+
+Three further rounds per build used Jspreadsheet CE 5.0.4 and Excalidraw 0.18.1 in a disposable loopback Chromium profile. All 18 runs passed. An entry form updated two spreadsheet cells. The test checked the stored values, the displayed multiplication result and the number of updates. The drawing test selected Rectangle on the real toolbar and read the active tool from the editor API. It did not draw a shape.
+
+| Operation | Previous (ms) | Baseline (ms) | Candidate (ms) |
+| --- | ---: | ---: | ---: |
+| Spreadsheet form | 472 | 492 | 473 |
+| Excalidraw tool selection | 450 | 460 | 453 |
+
+The spreadsheet used one MCP call and the drawing editor used two on every build. These medians provide no evidence of a speedup. In preliminary setup, the spreadsheet displayed an error until the fixture loaded its formula dependency. The first successful editor smoke run also entered an unrelated scenario with the wrong HTTP handler. The table uses the corrected separate suite.
+
+To reproduce, create an empty dependency folder outside the checkout. Install the following exact versions there and retain its lockfile. Run the second command from the source checkout with the dependency folder as the last argument.
+
+```powershell
+npm install --ignore-scripts --save-exact @excalidraw/excalidraw@0.18.1 react@18.3.1 react-dom@18.3.1 esbuild@0.28.2 jspreadsheet-ce@5.0.4
+node tests/e2e/trials.mjs target/debug/keebzy.exe "$work/editors" verified 3 "$work/dependencies"
+```
+
+## Upstream context
+
+The [Hermes execution changes](https://github.com/NousResearch/hermes-agent/pull/173479), [delayed controls](https://github.com/NousResearch/hermes-agent/pull/173893) and [moving targets](https://github.com/NousResearch/hermes-agent/pull/173937) informed the tests. The [design discussion](https://github.com/NousResearch/hermes-agent/issues/112639) and [driver update proposal](https://github.com/NousResearch/hermes-agent/pull/174000) supply no Windows Keebzy measurements. Check the [Cua release channel](https://github.com/trycua/cua/releases) and [removed parameters](https://github.com/trycua/cua/pull/9903) before changing an optional backend.

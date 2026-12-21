@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** developer preview 0.3.0. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.4.0. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -10,9 +10,22 @@ This preview supports **browser**, **desktop** and **both** on Windows. Desktop 
 
 Paste the [one-prompt install](../README.md#install-in-one-prompt) into your agent's chat. The agent handles the build, setup, client configuration and verification. You answer its scope and privacy questions and do the Chrome **Load unpacked** step it prints.
 
+## Setup profiles
+
+The same Windows executable runs the command line and the guided setup. Launch `KeebzySetup.exe` without arguments to review the scope before installation. Cancel with Enter.
+
+| Choice | Preview command | Access |
+| --- | --- | --- |
+| Standard | `keebzy plan --profile standard` | One paired Chrome profile |
+| Desktop only | `keebzy plan desktop` | Windows UI Automation |
+| Advanced | `keebzy plan --profile advanced` | Both |
+| Managed | `keebzy plan desktop --profile managed` | Explicit mode required. No remote enrollment or additional privileges. |
+
+Substitute `install` for `plan` after choosing. Inspect local choices with `keebzy config`. Use `config set protected-apps example.exe` to extend the built-in exclusions and `config set blocked-sites example.org` for a browser block. Each setting replaces its previous custom list. Keep settings, pairing data and the installation root private.
+
 ## Setup commands (what the agent runs)
 
-This preview ships as source. Use a standard Windows x64 account, stable Rust with the MSVC toolchain, and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The C compiler builds bundled SQLite. Browser modes also need Google Chrome 116 or newer. Your agent client must support local MCP servers over standard input and output.
+For source builds, use a standard Windows x64 account, stable Rust with the MSVC toolchain, and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The C compiler builds bundled SQLite. Building the embedded desktop helper also requires the .NET Framework 4.x compiler. Run `cargo fetch --locked` once before an offline build. Browser modes also need Google Chrome 116 or newer. Your agent client must support local MCP servers over standard input and output.
 
 Open PowerShell in the checkout. Build a self-contained executable once, check the mode you want, then install. Replace `browser` with `desktop` for Windows apps only or `both` for both routes.
 
@@ -25,14 +38,14 @@ Before installing, review [access and local data](#access-and-local-data). Brows
 
 The release script links the C runtime statically and stages `dist\keebzy.exe`, README and LICENSE, so the installed copy does not need a separate Visual C++ runtime DLL. If you prefer building directly, `cargo build --release --locked` produces `target\release\keebzy.exe`; use that path in place of `.\dist\keebzy.exe` below.
 
-If the plan says **Ready**, install that same mode. Running `keebzy setup` without a mode walks through the same choice; `keebzy setup browser` installs the named mode directly. This creates a per-user installation in `%LOCALAPPDATA%\Keebzy`. Desktop setup builds a local helper from embedded source. Desktop-only installs skip Chrome registration and steps 1 and 2 below.
+If the plan says **Ready**, install that same mode. Running `keebzy setup` without a mode walks through the same choice; `keebzy setup browser` installs the named mode directly. This creates a per-user installation in `%LOCALAPPDATA%\Keebzy`. Desktop setup installs the embedded helper and verifies its bytes. Desktop-only installs skip Chrome registration and steps 1 and 2 below.
 
 ```powershell
 .\dist\keebzy.exe setup browser
 ```
 
 1. In the Chrome profile the agent should use, open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and select the printed `extension` folder.
-2. Pin Keebzy. Its popup should say **Connected to this profile**. The first profile to connect is the paired one.
+2. Chrome requires debugger access at install time. Ordinary actions use extension APIs. Only an explicit trusted click, trusted key or exact-tab screenshot can attach the debugger to a single observed tab. Chrome may show a debugging banner during that action. Pin Keebzy. Its popup should say **Connected to this profile**. The first profile to connect is the paired one. Open **Site access**, enter the full HTTP or HTTPS address and click **Allow this site**. Chrome grants access to that scheme and host across ports. Only choose **Allow all sites and tab screenshots** if you want the broader grant. **Remove site access** revokes grants. The blocklist still applies. Check existing grants after an upgrade.
 3. Add the printed MCP entry to your agent client, or let Keebzy patch a known client's config with a backup:
    ```powershell
    .\dist\keebzy.exe clients
@@ -65,15 +78,45 @@ Each connection gets its own tabs, grouped under its name in its own color. The 
 
 Agents can work on different tabs at the same time. On an existing shared tab, a conflicting request gets `tab_busy` before any action is sent. Take a snapshot before navigating a shared tab or using its controls. If another agent changes that tab, take a fresh snapshot. A full host returns `client_limit` before dispatch. Invalid or oversized tool arguments return `invalid_arguments` before reaching the browser or desktop.
 
+### Managed installations
+
+A managed profile records your choice of scope. It starts with no enrolled controller. For a local UI Automation install, use desktop or both. If an existing Windows controller will arbitrate Chrome and a separate Cua client, choose browser mode and stage the controller in its own folder. Enrolling a controller on an installation that also exposes local UI Automation is refused.
+
+The release manifest covers the app, setup, controller, renderer and adapter modules. Verify its digest against the reviewed release before running scripts. For a new inactive slot use PowerShell 7.
+
+```powershell
+.\stage-managed.ps1 -Distribution . -ExpectedManifest $approvedSha256 -Destination $newSlot -Sources $privateCatalog
+```
+
+The catalog lives outside the checkout. It must contain a fallback, the reserved fixture entry and at least one real source. Give each source a short name, an accent and an exact executable path. Start with `integrations/controller/defaults.json` from the source tree and append a source like this to its `sources` array. Replace the example path with the absolute path to your installed executable.
+
+```json
+{"id":"browser","name":"Browser","accent":"#6DA8FF","match":{"kind":"image","image":"C:\\Apps\\Keebzy\\keebzy.exe"}}
+```
+
+For the optional desktop adapter, pass `-Driver` with the approved x64 Cua executable. The release adapter accepts only the pinned 0.73.7 executable. For a combined source, set `match.kind` to `adapter`, `match.client` to `uuid`, `match.image` to the absolute Node executable, `match.browserImage` to the absolute installed Keebzy executable and `match.host` to the expected ancestor. The two entry points cannot substitute for each other. Use a separate exact `image` source for the native Chrome host without the agent ancestor. Avoid granting a general-purpose interpreter unrestricted access. Keep local client and recovery settings, channels and all private metadata outside the distribution.
+
+Optional integrations are disabled by default. In the private source catalog add a top-level `integrations` object. Set `allowKvm` to the boolean `true` only on a host using a trusted remote keyboard and mouse. Injected approval input is refused while automation owns the seat. A supervisor can supply an activity indicator via `activityFile` and `activitySchema`, or a remote session indicator via `sessionsFile` and `sessionsSchema`. Use an absolute local JSON path and the matching schema name for each feed. Neither feed grants access.
+
+Staging verifies the local catalog and file hashes. It creates no live pipe, service, startup task or session. A controller operator must preserve the previous desk state and its Stop records, provision the local pipe, supervise the desk and test peer detection and recovery before activation. With the controller online and browser connections closed, the installed executable accepts `config set controller <absolute-slot-path>`. The separate desktop client uses Node 24, the staged `route.mjs Cua` and `KEEBZY_CUA_PROFILE` set to the private slot’s `profile.json`. Do not start a second owner desk.
+
+In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. This route grants no extra permissions.
+
 ### Browser tools
 
-`list_pages`, `new_page`, `navigate_page`, `take_snapshot`, `click`, `fill`, `fill_form`, `close_page`, `hover`, `scroll`, `go_back`, `reload_page`, `screenshot`, `press_key` and `resume_control`.
+- Pass `project` on `new_page` to group task tabs. For a separate unfocused window use `visualWindow: true`. Leave existing user tabs in place.
+- `list_pages` accepts `query`, `windowId` and `observeTitle`. An exact unique title can return a snapshot. Reuse its fresh controls. Use `wait_for` with either a visible text fragment or an exact enabled control name and optional role. The wait is bounded to 20 seconds.
+- `type_text` appends to an observed ordinary text field. Use `fill` for replacement. Check the returned page before continuing.
+- `presence_finish` accepts separate arrays of IDs for retained results, owner decisions and temporary pages. Only list tabs this session opened. It closes the explicit temporary set and reports which owned groups it could collapse. Active or mixed groups stay open.
+
+`list_pages`, `new_page`, `navigate_page`, `take_snapshot`, `click`, `fill`, `fill_form`, `close_page`, `hover`, `scroll`, `go_back`, `reload_page`, `take_screenshot`, `screenshot`, `press_key` and `resume_control`.
 
 - Built for few round trips. `new_page`, `navigate_page`, `click`, `fill`, `fill_form`, `hover`, `press_key`, `go_back` and `reload_page` wait for the page to load or go quiet, then return it in `after` (the same shape as `take_snapshot`, trimmed to 150 controls and 4,000 characters). That counts as a fresh observation, so an agent can open a page, fill it and confirm the result without separate snapshots. Results are compact JSON.
 - `fill_form` fills up to 30 fields in order and can click a submit control in the same call. Each field gets the same checks as `fill`, including payment review. If a field fails, the call stops, nothing further is sent, and the error lists the fields already filled so the agent never fills them twice.
 
 - `take_snapshot` reads visible text and controls from the main document, open shadow roots and same-origin frames. Use `offset`/`limit` (up to 300 controls per page) and `textOffset`/`textLimit` (up to 20,000 characters) for large pages. Password and payment values are hidden.
-- `screenshot` returns an MCP image block. On the browser route it briefly brings the tab forward, captures the visible tab and restores the previous tab. The `<all_urls>` host permission is used for this capture; Keebzy still acts only on regular HTTP and HTTPS tabs.
+- `take_screenshot` and the browser route of `screenshot` require the all-sites grant. Normal capture reads the visible tab without changing focus. For an exact tab, take a fresh snapshot and explicitly set `allowDebugger: true`. The same site and capture rules apply.
+- For a known trusted-only control, use `click` with its current uid and `trusted: true`. For a named navigation key, check `focused` on a top-level control before using `press_key` with `trusted: true`. Modifier combinations and form submission via trusted Enter are refused. Verify the effect before continuing. No automatic fallback, arbitrary commands or replay are available.
 - `press_key` accepts a key or combination such as `Enter`, `Tab`, `Escape`, `ArrowDown` or `Ctrl+A`.
 - Optional `blocked-sites` in [configuration](#commands) excludes matching host names (and subdomains) from listing and refuses actions on them.
 
@@ -104,6 +147,23 @@ Independent apps that send no recognizable signal can go undetected. A foregroun
 - After `input_busy`, a stale token or an interrupted action, inspect the window again. Never replay an uncertain action. If the helper exits, start again with `list_windows`.
 - Combined mode starts in the browser. `list_windows` switches that conversation to the desktop, and `list_pages` or `take_snapshot` switch it back; `desktop_handoff` with `to` set to `desktop` or `browser` also switches explicitly. Every switch invalidates the earlier route's observations, so read again before acting there. Changing routes grants no access and never clears a Stop.
 
+### Verified actions
+
+Use `after` before requesting another snapshot. For a changing Chrome page use `run_verified` with an observed `pageId`, the latest control UID in `first`, and one to six ordinary steps. For example, after observing Start, supply these steps.
+
+```json
+[
+  {"action":"click","name":"Start","expect":"Ready"},
+  {"action":"click","name":"Ready","expectText":"Complete"}
+]
+```
+
+The next control must appear uniquely and be enabled. Text checks match a new complete line. Use only familiar, non-consequential controls. Never use a plan to authorize a submission or handle a secret. On Windows, supply a window token and first element instead. Single actions remain preferable for uncertain targets. For static forms, use `fill_form` or `desktop_fill`. If the result is partial, `completed` counts confirmed steps and `stoppedAt` is one-based. Never replay uncertain input. Stop or Esc ends the turn.
+
+### Clipboard
+
+After a current desktop window observation, `clipboard_write` replaces the Windows clipboard with supplied plain text without asking, even for sensitive text. It returns a status only. It cannot read the clipboard, transfer files or images, or paste. Other applications may see the text. Keep secrets out of agent prompts and tool logs. A separate paste requires a new observation and review.
+
 ## Access and local data
 
 Use a dedicated Chrome profile for the first trial. The extension can read and change HTTP and HTTPS pages in its paired profile, group tabs, capture screenshots of the active tab and connect to the local app. Browser setup registers a native messaging host for the current Windows user. Only enable trusted MCP clients. Labels identify what a client calls itself and do not establish their identity.
@@ -126,10 +186,10 @@ The installation's private `state` directory stores pairing, connection and Stop
 Close active work and the paired browser profile, then run the installed command:
 
 ```powershell
-& "$env:LOCALAPPDATA\Keebzy\keebzy.exe" upgrade
+.\dist\keebzy.exe upgrade
 ```
 
-`upgrade` keeps pairing, the Stop hold and audit history, replaces the executable and helper, refreshes extension files and checks the Chrome registration. When the running copy upgrades itself, the new executable replaces the running copy a few seconds after the command exits. Restart MCP clients afterwards. Reopen the paired profile; if Chrome kept the previous extension build loaded, press Reload on Keebzy in `chrome://extensions`. `verify` reports any mismatch between the loaded extension and the installed host. To change a setting during an upgrade, append `--yield-to auto`, `muse` or `off`.
+`upgrade` keeps pairing, the Stop hold and audit history, replaces the executable and helper, refreshes extension files and checks the Chrome registration. Run upgrade from the new distribution to replace the installed program. The installed command can repair only its own build. Keep the previous distribution for rollback. Updates stage files and restore earlier bytes on a failed replacement. If restoration fails, preserve the recovery folder and stop. Restart MCP clients afterwards. Reopen the paired profile; if Chrome kept the previous extension build loaded, press Reload on Keebzy in `chrome://extensions`. `verify` reports any mismatch between the loaded extension and the installed host. To change a setting during an upgrade, append `--yield-to auto`, `muse` or `off`.
 
 To remove, use **Remove** in the popup or remove the card in `chrome://extensions`. Then run `& "$env:LOCALAPPDATA\Keebzy\keebzy.exe" remove` from PowerShell (or use the printed custom path), and delete the `keebzy` entry from your client. `remove` undoes everything `install` recorded, including the browser registration. Removal clears the local audit history, pairing and Stop state. Keep clients disconnected until you are ready for new work.
 
@@ -161,8 +221,8 @@ node tests/e2e/browser-windows.mjs target\release\keebzy.exe "$work\both" both
 `tests/e2e/desktop-windows.mjs` exercises desktop observation, approvals, Stop, crash recovery and helper replacement. The last step covers real `invoke`, `set_value`, lease approval, screenshots and readback through a test-only desktop mode. Build with `--features test-harness` and set `KEEBZY_TEST_DESKTOP_MODE` only on the disposable MCP process when running that step; normal builds never read it.
 
 ```powershell
-cargo build --release --offline --locked --features test-harness
-node tests/e2e/desktop-windows.mjs target\release\keebzy.exe "$work\desktop"
+cargo build --offline --locked --features test-harness
+node tests/e2e/desktop-windows.mjs target\debug\keebzy.exe "$work\desktop"
 ```
 
 For repeatable crash and concurrency checks set `KEEBZY_STRESS` to a round count from 1 to 100 and optionally set `KEEBZY_SEED`. The browser suite terminates its own fixture host during review. Set `KEEBZY_VISUAL=1` to save screenshots of the test pages and owner UI in the fixture directory.

@@ -134,3 +134,32 @@ fn guided_and_explicit_choices_match() {
         );
     }
 }
+
+#[test]
+fn setup_profiles_do_not_expand_scope() {
+    for (profile, mode) in [("standard", "browser"), ("advanced", "both")] {
+        let output = cli()
+            .args(["plan", "--profile", profile, "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["profile"], profile);
+        assert_eq!(result["mode"], mode);
+    }
+    for args in [
+        vec!["--profile", "managed"],
+        vec!["--profile", "unknown"],
+        vec!["desktop", "--profile", "advanced"],
+        vec!["both", "--profile", "standard"],
+    ] {
+        assert!(!cli()
+            .arg("plan")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}

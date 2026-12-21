@@ -52,11 +52,40 @@ sealed class Overlay : PresenceWindow {
     // below other topmost windows, whatever SetWindowPos asks.
     protected override CreateParams CreateParams {get{var cp=base.CreateParams;cp.Parent=IntPtr.Zero;cp.ExStyle|=0x8;return cp;}}
 
+    internal static Color AgentInk(string name){
+        Color ink;
+        return name!=null&&Dots.TryGetValue(name,out ink)?ink:GoldTop;
+    }
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+    static Icon TrayOrb(){
+        using(var stream=typeof(Overlay).Assembly.GetManifestResourceStream("KeebzyOrb.png"))
+        using(var bitmap=new Bitmap(stream)){
+            IntPtr icon=bitmap.GetHicon();
+            try{return (Icon)Icon.FromHandle(icon).Clone();}finally{DestroyIcon(icon);}
+        }
+    }
+    void StopAll(){
+        long ms=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        Write(control,"{\"state\":\"stopped\",\"by\":\"overlay\",\"changed_ms\":"+ms+"}");
+        Poll();
+    }
     public static void Run(string seatName){
         bool mine;
         using(var seat=new Mutex(true,seatName,out mine)){
             if(!mine)return;
-            try{var overlay=new Overlay();Application.Run();}
+            try{
+                using(var overlay=new Overlay())
+                using(var icon=TrayOrb())
+                using(var menu=new ContextMenuStrip())
+                using(var tray=new NotifyIcon{Text="Keebzy",Icon=icon,ContextMenuStrip=menu}){
+                    menu.Items.Add("Stop all agents",null,(s,e)=>{
+                        try{overlay.StopAll();}catch{tray.ShowBalloonTip(5000,"Keebzy","Stop could not be saved. Use Esc.",ToolTipIcon.Error);}
+                    });
+                    tray.Click+=(s,e)=>{overlay.expanded=true;overlay.Render();};
+                    tray.Visible=true;
+                    try{Application.Run();}finally{tray.Visible=false;}
+                }
+            }
             finally{try{File.Delete(status);}catch{}seat.ReleaseMutex();}
         }
     }
@@ -343,7 +372,7 @@ sealed class Overlay : PresenceWindow {
         string h=Hit(e.Location);
         long ms=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         try{
-            if(h=="button"&&!stopped)Write(control,"{\"state\":\"stopped\",\"by\":\"overlay\",\"changed_ms\":"+ms+"}");
+            if(h=="button"&&!stopped)StopAll();
             else if(h=="button"){
                 // Only the owner's own mouse resumes: never injected input.
                 InputSource src;

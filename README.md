@@ -8,7 +8,7 @@
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.3.0
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.4.0
 
 [**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 
@@ -86,18 +86,9 @@ On a combined install, use the same connection to enter data in a desktop app, e
 
 ## Speed
 
-**A seven-field web form took 18.6 seconds with Keebzy and 71.1 seconds with native Codex.** Keebzy can fill the fields and press Apply in one call, then return the updated page. The Windows tasks were essentially tied.
+Use `fill_form` or `desktop_fill` for ordinary static fields. Both return an observation after the action. When a button appears only after the previous step finishes, `run_verified` can wait for the exact control and check the result locally.
 
-Median time from launch to verified result, five runs per task on the same Windows 11 PC with the same model and checks.
-
-| Task | Keebzy 0.3.0 | Native Codex | Result |
-| --- | ---: | ---: | --- |
-| Read a web page | **14.0 s** | 53.5 s | 3.8× faster |
-| Fill a web form and press Apply | **18.6 s** | 71.1 s | 3.8× faster |
-| Read a Windows app | 19.5 s | 19.5 s | Even |
-| Fill a Windows form and press Apply | 37.6 s | 38.1 s | Even |
-
-These were synthetic tasks on one machine. All 60 runs passed, including a third set with the previous preview. In that earlier preview, the web form took 21 calls and 33.0 seconds. The measured build used two calls, one to open the page and one to fill and submit.
+In [controlled Windows trials](docs/trials.md), a synthetic Chrome dialog needed one MCP call instead of five. A two-step Windows interaction used fewer calls but took longer. These measurements exclude model time.
 
 ## Controls
 
@@ -105,7 +96,7 @@ These were synthetic tasks on one machine. All 60 runs passed, including a third
 
 <img src="docs/media/keebzy-stop.png" width="100%" alt="Esc stops new Keebzy actions from Claude, Codex, Orca and T3 Code together.">
 
-<img src="docs/media/keebzy-icon-ask.png" width="26" align="absmiddle" alt=""> **Review purchases and desktop changes.** Recognized card fields and checkout buttons ask for approval. Check the amount yourself. Custom or translated checkouts can go unrecognized. The first Windows change asks too. **Allow 5 min** covers ordinary actions in that conversation while the bar is visible.
+<img src="docs/media/keebzy-icon-ask.png" width="26" align="absmiddle" alt=""> **Review purchases and desktop changes.** Recognized card fields and checkout buttons ask for approval. Check the amount yourself. Custom or translated checkouts can go unrecognized. Windows app edits ask for review. Agent-supplied plain text can replace your clipboard without a prompt, including sensitive text. Pasting is a separate action. **Allow 5 min** covers ordinary actions in that conversation while the bar is visible.
 
 <img src="docs/media/keebzy-approval.png" width="100%" alt="Codex requests permission to place an $84.20 order. Allow once, deny, or let the request expire after 45 seconds.">
 
@@ -117,7 +108,9 @@ These were synthetic tasks on one machine. All 60 runs passed, including a third
 
 ## Install in one prompt
 
-Use a **Windows x64** PC with stable Rust (MSVC), Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. Browser control also needs Chrome 116 or newer. Desktop control needs a non-elevated, interactive Windows session and the .NET Framework compiler. Your AI app must support local MCP servers over standard input and output.
+On Windows x64, open **KeebzySetup.exe** from a verified build. Choose browser, desktop or both. Review the plan and type `install` to confirm. Browser control requires Chrome 116+ and a separate extension pairing step. Desktop control requires an interactive, non-elevated Windows session. Use an AI app with local MCP support.
+
+For source builds, follow the [prerequisites and commands](docs/reference.md). Choose a [setup profile](docs/reference.md#setup-profiles) or configure protected apps, blocked sites and controller coexistence individually.
 
 Paste this into an agent that can run commands on your PC. For manual setup, follow the [build and install guide](docs/reference.md).
 
@@ -127,11 +120,14 @@ Read AGENTS.md and docs/reference.md first. Check the build requirements
 and tell me what's missing. Ask whether I want browser control, desktop
 control or both. Build it, show me the plan and install only what I choose.
 For browser control, guide me through loading the extension in the Chrome
-profile I choose. With my permission, connect this app, run verify and
+profile I choose and granting site access. With my permission, connect
+this app, run verify and
 show me Stop, Esc, Enable new work, approvals and removal.
 ```
 
-For browser control, you’ll click **Load unpacked** in Chrome. Your agent can show you which folder to select.
+Chrome requires debugger access at install time. Ordinary actions use extension APIs. Only an explicit trusted click, trusted key or exact-tab screenshot can attach the debugger to a single observed tab. Chrome may show a debugging banner during that action.
+
+For browser control, you’ll click **Load unpacked** in Chrome. Pin Keebzy and open **Site access**. Enter a website address and choose **Allow this site**. Tab screenshots require **Allow all sites and tab screenshots**.
 
 ## Questions
 

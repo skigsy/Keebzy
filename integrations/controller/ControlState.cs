@@ -1,0 +1,779 @@
+// Owner decisions live here. No page text, clipboard contents, key names or screenshots enter this protocol.
+// There is no pause state. Stop and Esc are the only owner holds. The owner clears them with Resume
+// (one unit or all) by hardware input at the desk, or an agent clears its own unit after the owner
+// directs it in chat. Stopped units stay listed, persisted, so the owner can always find Resume.
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Web.Script.Serialization;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+
+internal sealed class ControlRequest {
+    public string op, client, route, action, site, risk, id, thread;
+    internal int caller;
+    public string transfer {get;set;}
+    public string scope {get;set;}
+    public string turn {get;set;}
+    // Display-only thread facts from the launcher's own T3 lookup. Never authorization.
+    public string title {get;set;}
+    public string environment {get;set;}
+    public bool question {get;set;}
+    public long hwnd {get;set;}
+    public int pid {get;set;}
+    public bool observe;
+    public bool input {get;set;}
+    public bool physicalPointer {get;set;}
+}
+internal sealed class Work {
+    public string client, route, action, id, subject, risk, thread;
+    public long hwnd, until, seq;
+    public int pid;
+    public bool active, input, physicalPointer, contender, fullDisplay, siteChecked;
+    public Source source;
+    public string transfer;
+    public string Key {get {return client+"."+id;}}
+    public string Label {get {return route+"   /   "+(active?action:"Waiting for next step");}}
+}
+internal sealed class Preferences {
+    public bool reducedMotion, quiet, ask, compact;
+    public bool transfers=true;
+    public string color="Gold";
+    public Dictionary<string,string> permissions=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+}
+// A stopped unit the owner can resume: one agent thread on one route family, or one
+// thread-less client. Kept for display so Resume stays reachable after work expires.
+internal sealed class Parked {
+    public string key, client, source, thread, route, last;
+    public long seq;
+}
+// Persisted stops. A stopped client stays stopped. A fenced unit (thread and route family)
+// or fenced source cannot open a replacement session. After Stop All is partly resumed,
+// the gate keeps every arrival not explicitly allowed stopped until nothing remains stopped.
+internal sealed class SessionHolds {
+    public List<string> clients=new List<string>(), sources=new List<string>(), allowed=new List<string>(), units=new List<string>();
+    public List<Parked> parked=new List<Parked>();
+    public bool all;
+    internal bool Empty {get{return clients.Count==0&&sources.Count==0&&units.Count==0&&!all;}}
+    internal SessionHolds Copy(){
+        return new SessionHolds{clients=new List<string>(clients),sources=new List<string>(sources),allowed=new List<string>(allowed),
+            units=new List<string>(units),parked=parked.Select(p=>new Parked{key=p.key,client=p.client,source=p.source,thread=p.thread,route=p.route,last=p.last,seq=p.seq}).ToList(),all=all};
+    }
+}
+internal sealed class ThreadMeta {
+    internal string title="",environment="";
+    internal bool question;
+    internal long at;
+}
+internal sealed class ControlState {
+    internal readonly string root;
+    internal readonly Dictionary<string,Work> jobs=new Dictionary<string,Work>();
+    // Requests waiting for the single physical seat, keyed like jobs. Never a queued action.
+    internal readonly Dictionary<string,Work> contenders=new Dictionary<string,Work>();
+    internal readonly HashSet<string> observeFirst=new HashSet<string>();
+    internal readonly HashSet<string> released=new HashSet<string>();
+    readonly Dictionary<string,long> firstSeen=new Dictionary<string,long>();
+    readonly Dictionary<string,Source> clientSource=new Dictionary<string,Source>();
+    // Launcher-provided thread per client and display facts per thread.
+    internal readonly Dictionary<string,string> clientThread=new Dictionary<string,string>();
+    internal readonly Dictionary<string,ThreadMeta> threads=new Dictionary<string,ThreadMeta>(StringComparer.OrdinalIgnoreCase);
+    // When the last stop landed. Resume ignores clicks inside the following 0.9 s.
+    internal long stoppedAt=-100000;
+    sealed class Probe {
+        internal string owner,turn;
+        internal long started;
+        internal bool ready;
+    }
+    readonly Dictionary<Guid,Probe> probes=new Dictionary<Guid,Probe>();
+    internal SessionHolds scoped=new SessionHolds();
+    internal Preferences settings;
+    internal string hold="", note="Ready", pending="", show="", deciding="", pendingAction="", pendingRisk="";
+    // Key of the one request allowed to move the real pointer or send keys.
+    internal string seat;
+    internal long revision;
+    internal string generation=Guid.NewGuid().ToString("N");
+    long sequence;
+    internal bool valid=true;
+    internal Func<string,string,string,string> askOwner;
+    // Name of an outside peer that is driving this PC on its own right now (Muse for Windows
+    // computer control), or "". Keebzy observes it and never controls it.
+    internal Func<string> peer;
+    internal string Peer {get{var p=peer;return p==null?"":p()??"";}}
+    internal Action<string> notify;
+    internal Action changed;
+    internal readonly Stopwatch clock=Stopwatch.StartNew();
+    internal long Now {get{return clock.ElapsedMilliseconds;}}
+    internal ControlState(string dir){
+        privateDesktop=VisibleVault;
+        root=dir;Directory.CreateDirectory(root);
+        settings=new Preferences();
+        try {
+            if(File.Exists(FileName("settings.json")))settings=new JavaScriptSerializer().Deserialize<Preferences>(File.ReadAllText(FileName("settings.json")));
+            if(settings==null||settings.permissions==null)throw new InvalidDataException();
+            // Earlier releases also persisted a soft pause. Pausing no longer exists.
+            if(File.Exists(FileName("hold"))){
+                if(File.ReadAllText(FileName("hold")).Trim()=="paused")File.Delete(FileName("hold"));
+                else hold="stopped";
+            }
+            if(File.Exists(FileName("sessions.json"))){
+                scoped=new JavaScriptSerializer().Deserialize<SessionHolds>(File.ReadAllText(FileName("sessions.json")));
+                if(scoped==null||scoped.clients==null||scoped.sources==null||scoped.allowed==null)throw new InvalidDataException();
+                // 0.5.x files have no units, parked or gate.
+                if(scoped.units==null)scoped.units=new List<string>();
+                if(scoped.parked==null)scoped.parked=new List<Parked>();
+                if(scoped.parked.Count>64||scoped.parked.Any(p=>p==null||!Safe(p.client)||!(Unit(p.key)||p.key==p.client)))throw new InvalidDataException();
+                foreach(var p in scoped.parked)if(p.thread!=null)clientThread[p.client]=p.thread;
+                sequence=scoped.parked.Count==0?0:scoped.parked.Max(p=>p.seq);
+            }
+            if(File.Exists(FileName("observe")))observeFirst.Add("*");
+        }catch{valid=false;hold="stopped";settings=new Preferences();scoped=new SessionHolds();note="Settings unavailable. Review before enabling.";}
+    }
+    string FileName(string name){return Path.Combine(root,name);}
+    void Write(string name,string text){
+        string path=FileName(name),tmp=path+".new";
+        File.WriteAllText(tmp,text,new UTF8Encoding(false));
+        if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
+    }
+    internal void Save(){Write("settings.json",new JavaScriptSerializer().Serialize(settings));valid=true;Change();}
+    internal void Change(bool invalidateApproval=true){if(invalidateApproval)revision++;if(changed!=null)changed();}
+    void Release(){seat=null;contenders.Clear();}
+    internal void RevokeForPeer(){
+        generation=Guid.NewGuid().ToString("N");
+        foreach(var j in jobs.Values){j.active=false;j.input=false;}
+        Release();released.Clear();observeFirst.Add("*");Change();
+    }
+    // Stop everything on this PC. Persist first, then invalidate every grant and waiter.
+    bool ReconcileStop(){
+        string marker=FileName("pending-stop");
+        if(!File.Exists(marker))return false;
+        Hold("stopped");
+        try{if(valid&&File.Exists(FileName("hold")))File.Delete(marker);}catch{valid=false;}
+        return true;
+    }
+    internal void Hold(string why){
+        generation=Guid.NewGuid().ToString("N");
+        if(why!="stopped"||hold=="stopped")return;
+        try{Write("hold","stopped");Write("observe","1");}catch{valid=false;note="Storage error. Control locked.";}
+        probes.Clear();hold="stopped";note="Paused by owner";stoppedAt=Now;
+        var next=scoped.Copy();
+        foreach(var j in jobs.Values.Concat(contenders.Values).OrderBy(j=>FirstSeen(j.client)))Park(next,j.client,j.route,j.source,j.active?DeskProjection.Activity(j):"");
+        foreach(var j in jobs.Values){j.active=false;j.input=false;}
+        try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));scoped=next;}catch{}
+        Release();released.Clear();observeFirst.Add("*");
+        Change();
+        if(notify!=null)notify(note);
+    }
+    internal Source SourceOf(string client){Source s;return clientSource.TryGetValue(client??"",out s)?s:Sources.Unknown;}
+    internal static string Family(string route){return route=="Chrome"?"Chrome":"Desktop";}
+    internal static bool Unit(string key){
+        var parts=(key??"").Split('|');Guid g;
+        return parts.Length==2&&Guid.TryParseExact(parts[0],"D",out g)&&(parts[1]=="Chrome"||parts[1]=="Desktop");
+    }
+    // A T3 thread is the unit of work. Its route families stop and resume independently,
+    // and a replacement transport for the same thread inherits the stop.
+    internal string UnitOf(string client,string route){
+        string thread;Guid g;
+        if(!clientThread.TryGetValue(client??"",out thread)||!Guid.TryParseExact(thread,"D",out g))return "";
+        return thread.ToLowerInvariant()+"|"+Family(route);
+    }
+    static string UnitOf(ControlRequest r){
+        Guid g;
+        return r!=null&&r.client!="workstation"&&Guid.TryParseExact(r.thread??"","D",out g)?r.thread.ToLowerInvariant()+"|"+Family(r.route):"";
+    }
+    void Park(SessionHolds next,string client,string route,Source source,string last=""){
+        if(String.IsNullOrEmpty(client))return;
+        string unit=UnitOf(client,route),key=unit!=""?unit:client;
+        var existing=next.parked.FirstOrDefault(p=>p.key==key);
+        if(existing!=null){
+            if(!String.IsNullOrEmpty(last)&&String.IsNullOrEmpty(existing.last))existing.last=Clean(last,120);
+            return;
+        }
+        if(next.parked.Count>=64)return;
+        string thread;clientThread.TryGetValue(client,out thread);
+        if(String.IsNullOrEmpty(last)){
+            var activeJob=jobs.Values.FirstOrDefault(j=>j.client==client&&j.active);
+            if(activeJob!=null)last=DeskProjection.Activity(activeJob);
+        }
+        next.parked.Add(new Parked{key=key,client=client,source=(source??Sources.Unknown).id,thread=unit!=""?thread:null,route=route,last=Clean(last,120),seq=++sequence});
+    }
+    // Pause every route of one agent (one thread across Chrome+Windows, or one thread-less client).
+    internal void PauseAgent(AgentRow agent){
+        if(agent==null||agent.routes.Count==0)return;
+        foreach(var r in agent.routes)if(!r.stopped)StopSession(r.client,r.route);
+    }
+    // End a paused agent: drop its parked entries, scoped holds and expired jobs.
+    // Returns true if anything was removed.
+    internal bool EndAgent(AgentRow agent){
+        if(agent==null||!agent.AllStopped||!valid||pending!="")return false;
+        var keys=new HashSet<string>(agent.routes.Select(r=>r.key),StringComparer.Ordinal);
+        var clients=new HashSet<string>(agent.routes.Select(r=>r.client),StringComparer.Ordinal);
+        string thread=agent.thread;
+        var next=scoped.Copy();
+        bool changed=false;
+        changed|=next.parked.RemoveAll(p=>keys.Contains(p.key)||clients.Contains(p.client)||(!String.IsNullOrEmpty(thread)&&String.Equals(p.thread,thread,StringComparison.OrdinalIgnoreCase)))>0;
+        // Ending a roster entry never authorizes this or another agent to resume.
+        foreach(var k in jobs.Where(x=>clients.Contains(x.Value.client)||(!String.IsNullOrEmpty(thread)&&String.Equals(ThreadOf(x.Value.client),thread,StringComparison.OrdinalIgnoreCase))).Select(x=>x.Key).ToList()){
+            jobs.Remove(k);changed=true;
+        }
+        foreach(var k in contenders.Where(x=>clients.Contains(x.Value.client)).Select(x=>x.Key).ToList()){
+            contenders.Remove(k);changed=true;
+        }
+        if(seat!=null&&!jobs.ContainsKey(seat))seat=null;
+        Forget();
+        try{
+            Write("sessions.json",new JavaScriptSerializer().Serialize(next));
+            scoped=next;
+        }catch{valid=false;note="Storage error. Control locked.";Change();return false;}
+        note=agent.label+" ended";
+        Change();
+        return changed;
+    }
+    // Owner Stop on one listed route.
+    internal void StopSession(string client){StopSession(client,null);}
+    internal void StopSession(string client,string route){
+        generation=Guid.NewGuid().ToString("N");
+        if(String.IsNullOrEmpty(client))return;
+        var source=SourceOf(client);
+        if(route==null)route=jobs.Values.Concat(contenders.Values).Where(j=>j.client==client).Select(j=>j.route).FirstOrDefault()??"Desktop";
+        string unit=UnitOf(client,route);
+        var next=scoped.Copy();
+        if(!next.clients.Contains(client))next.clients.Add(client);
+        if(unit!=""){
+            if(!next.units.Contains(unit))next.units.Add(unit);
+            next.allowed.Remove(unit);
+        }else if(source!=Sources.Unknown&&!next.sources.Contains(source.id)){
+            next.sources.Add(source.id);
+            foreach(var other in clientSource.Where(x=>x.Value==source&&x.Key!=client&&!next.allowed.Contains(x.Key)))next.allowed.Add(other.Key);
+        }
+        next.allowed.Remove(client);
+        Park(next,client,route,source);
+        try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));Write("observe","1");}
+        catch{Hold("stopped");return;}
+        scoped=next;stoppedAt=Now;
+        probes.Clear();
+        foreach(var j in jobs.Values.Where(j=>j.client==client)){j.active=false;j.input=false;}
+        if(seat!=null&&seat.StartsWith(client+".",StringComparison.Ordinal))seat=null;
+        foreach(var k in contenders.Keys.Where(k=>k.StartsWith(client+".",StringComparison.Ordinal)).ToList())contenders.Remove(k);
+        note=source.name+" "+(unit!=""?Family(route)+" ":"")+"stopped";Change();
+        if(notify!=null)notify(note);
+    }
+    internal bool Stopped {get{return hold!=""||!scoped.Empty;}}
+    // Whether a listed route is stopped, for display.
+    internal bool IsStopped(string client,string route){
+        if(hold!="")return true;
+        return Scoped(client,SourceOf(client),UnitOf(client,route))!="";
+    }
+    // Resume one stopped unit, by owner hardware input or by the stopped agent after the
+    // owner directs it in chat. A global Stop All becomes a gate so every other stopped
+    // unit, and anything new, stays stopped. When nothing remains stopped, all clears.
+    internal string ResumeUnit(string key,string reason){
+        if(ReconcileStop())return "stopped";
+        generation=Guid.NewGuid().ToString("N");
+        if(!valid||pending!="")return "approval_pending";
+        if(String.IsNullOrEmpty(key))return "invalid_request";
+        var next=scoped.Copy();
+        if(hold!=""){
+            foreach(var j in jobs.Values.Concat(contenders.Values))Park(next,j.client,j.route,j.source);
+            foreach(var p in next.parked){
+                if(Unit(p.key)){if(!next.units.Contains(p.key))next.units.Add(p.key);}
+                else if(!next.clients.Contains(p.client))next.clients.Add(p.client);
+            }
+            next.all=true;
+        }
+        var parked=next.parked.FirstOrDefault(p=>p.key==key);
+        string client=parked!=null?parked.client:key;
+        next.parked.RemoveAll(p=>p.key==key);
+        if(Unit(key)){
+            string family=key.Split('|')[1],thread=key.Split('|')[0];
+            next.units.Remove(key);
+            // Clients bound to this thread on this family, and none still parked elsewhere.
+            foreach(var c in clientThread.Where(x=>x.Value==thread).Select(x=>x.Key).ToList())
+                if(!next.parked.Any(p=>p.client==c)&&!jobs.Values.Concat(contenders.Values).Any(j=>j.client==c&&Family(j.route)!=family))next.clients.Remove(c);
+            if(parked!=null&&!next.parked.Any(p=>p.client==parked.client))next.clients.Remove(parked.client);
+            if(next.all&&!next.allowed.Contains(key))next.allowed.Add(key);
+        }else{
+            next.clients.Remove(client);
+            var source=parked!=null?Sources.Get(parked.source):SourceOf(client);
+            if(!next.parked.Any(p=>p.source==source.id&&!Unit(p.key)))next.sources.Remove(source.id);
+            if((next.all||next.sources.Contains(source.id))&&!next.allowed.Contains(client))next.allowed.Add(client);
+        }
+        bool done=next.clients.Count==0&&next.units.Count==0&&next.sources.Count==0&&next.parked.Count==0;
+        try{
+            Write("observe","1");
+            if(done){if(File.Exists(FileName("sessions.json")))File.Delete(FileName("sessions.json"));}
+            else Write("sessions.json",new JavaScriptSerializer().Serialize(next));
+            if(File.Exists(FileName("hold")))File.Delete(FileName("hold"));
+        }catch{valid=false;note="Storage error. Control locked.";Change();return "storage_error";}
+        scoped=done?new SessionHolds():next;hold="";
+        released.Remove(client);observeFirst.Add("*");probes.Clear();
+        note=reason;Change();
+        return "ok";
+    }
+    // The unit an agent may resume for itself: its thread on this route family, else its client.
+    internal string ResumeKey(ControlRequest r){
+        string unit=UnitOf(r);
+        if(unit!="")return unit;
+        var parked=scoped.parked.FirstOrDefault(p=>p.client==r.client);
+        return parked!=null?parked.key:r.client;
+    }
+    string Scoped(string client,Source source,string unit=""){
+        if(scoped.clients.Contains(client))return "stopped";
+        if(unit!=""&&scoped.units.Contains(unit))return "stopped";
+        bool allowed=scoped.allowed.Contains(client)||unit!=""&&scoped.allowed.Contains(unit);
+        if(scoped.sources.Contains(source.id)&&!allowed)return "stopped";
+        if(scoped.all&&!allowed)return "stopped";
+        return "";
+    }
+    // Resume All: the owner's local control clears every stop.
+    internal void Resume(string reason="Ready for a fresh observation"){
+        if(ReconcileStop())return;
+        generation=Guid.NewGuid().ToString("N");
+        if(!valid||pending!="")return;
+        Write("observe","1");File.Delete(FileName("hold"));File.Delete(FileName("sessions.json"));
+        scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();
+        released.Clear();observeFirst.Add("*");hold="";jobs.Clear();firstSeen.Clear();note=reason;Change();
+    }
+    internal void Expire(long now){
+        ReconcileStop();
+        foreach(var id in probes.Where(p=>now-p.Value.started>=5000).Select(p=>p.Key).ToList())probes.Remove(id);
+        // The approval dialog pumps timer ticks. Dropping an unrelated waiting
+        // row must refresh the roster without revoking the pending decision.
+        bool dirty=false,invalidate=false;
+        foreach(var k in jobs.Where(x=>x.Value.until<now).Select(x=>x.Key).ToList()){
+            invalidate|=jobs[k].active||k==deciding;
+            jobs.Remove(k);dirty=true;
+        }
+        foreach(var k in contenders.Where(x=>x.Value.until<now).Select(x=>x.Key).ToList()){
+            invalidate|=k==deciding;
+            contenders.Remove(k);dirty=true;
+        }
+        if(seat!=null&&!jobs.ContainsKey(seat)){seat=null;dirty=invalidate=true;}
+        if(dirty){Forget();if(hold=="")note="Activity expired";Change(invalidate);}
+    }
+    void Forget(){
+        foreach(var c in firstSeen.Keys.Where(c=>!jobs.Values.Any(j=>j.client==c)&&!contenders.Values.Any(j=>j.client==c)).ToList())firstSeen.Remove(c);
+    }
+    internal long FirstSeen(string client){long n;return firstSeen.TryGetValue(client,out n)?n:long.MaxValue;}
+    void Seen(string client,Source source){
+        if(!firstSeen.ContainsKey(client))firstSeen[client]=++sequence;
+        clientSource[client]=source;
+    }
+    void Bind(ControlRequest r){
+        Guid g;
+        if(r.client!="workstation"&&Guid.TryParseExact(r.thread??"","D",out g)&&(clientThread.Count<256||clientThread.ContainsKey(r.client)))
+            clientThread[r.client]=r.thread.ToLowerInvariant();
+    }
+    internal static string Clean(string s,int max){
+        if(String.IsNullOrEmpty(s))return "";
+        var t=new string(s.Where(c=>!Char.IsControl(c)&&!(c>='\u202A'&&c<='\u202E')&&!(c>='\u2066'&&c<='\u2069')).ToArray()).Trim();
+        return t.Length>max?t.Substring(0,max-1).TrimEnd()+"\u2026":t;
+    }
+    internal string ThreadOf(string client){string t;return clientThread.TryGetValue(client??"",out t)?t:null;}
+    internal ThreadMeta Meta(string thread){ThreadMeta m;return threads.TryGetValue(thread??"",out m)?m:null;}
+    static bool Safe(string s){return s!=null&&Regex.IsMatch(s,@"^[a-zA-Z0-9_-]{1,90}$");}
+    // The elected adapter runs its own launcher. A sample is display lifecycle
+    // information only: it never grants a lease, unblocks input or consumes Show.
+    internal object SampleTurn(ControlRequest r,Source source,long now){
+        Guid thread;
+        if(source!=Sources.T3||!Safe(r.client)||!Safe(r.id)||!Guid.TryParseExact(r.thread,"D",out thread))
+            return new {result="invalid_request"};
+        if(hold!=""||Scoped(r.client,source,UnitOf(r))!="")return new {result="stopped"};
+        if(pending!="")return new {result="approval_pending"};
+        string key=r.client+"."+r.id;
+        Probe p;
+        if(!probes.TryGetValue(thread,out p)||now-p.started>=5000){
+            if(r.op!="probe")return new {result="expired"};
+            probes[thread]=new Probe{owner=key,started=now};
+            return new {result="lookup"};
+        }
+        if(r.op=="publish"){
+            if(p.owner!=key||p.ready)return new {result="expired"};
+            if(r.turn!=null&&(r.turn.Length==0||r.turn.Length>512))return new {result="invalid_request"};
+            p.turn=r.turn;p.ready=true;
+            if(r.title!=null||r.environment!=null){
+                string env=r.environment!=null&&Regex.IsMatch(r.environment,"^[A-Za-z0-9_-]{1,64}$")?r.environment:"";
+                string id=thread.ToString("D");
+                if(threads.Count>=256&&!threads.ContainsKey(id))threads.Remove(threads.OrderBy(x=>x.Value.at).First().Key);
+                threads[id]=new ThreadMeta{title=Clean(r.title,120),environment=env,question=r.question,at=now};
+                Change();
+            }
+        }
+        if(!p.ready)return new {result="pending"};
+        return new {result="sample",turn=p.turn,age=now-p.started};
+    }
+    static string Friendly(string s){
+        switch(s){
+            case "take_snapshot":case "browser_snapshot":return "Reading page";
+            case "evaluate_script":return "Running page script";
+            case "screenshot":case "take_screenshot":case "browser_take_screenshot":return "Reading screen";
+            case "type_text":case "fill":case "browser_type":case "browser_fill_form":return "Typing";
+            case "press_keys":case "press_key":return "Using keyboard";
+            case "mouse_move":case "hover":return "Moving pointer";
+            case "wait":return "Waiting";
+            case "new_page":case "navigate_page":case "browser_navigate":return "Opening page";
+            case "click":case "click_at":case "browser_click":return "Clicking";
+            case "verified_input":return "Editing control";
+            default:return s.Replace('_',' ');
+        }
+    }
+    [DllImport("user32.dll")] internal static extern int GetWindowThreadProcessId(IntPtr h,out int pid);
+    [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+    // Full-display capture can include an unrelated 1Password window even
+    // when a browser handoff is bound to the right tab. Never read window text.
+    delegate bool VisitWindow(IntPtr window,IntPtr context);
+    [DllImport("user32.dll")] static extern bool EnumWindows(VisitWindow callback,IntPtr context);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    internal Func<bool> privateDesktop;
+    bool VisibleVault(){
+        try{
+            return !EnumWindows(delegate(IntPtr window,IntPtr unused){
+                if(!IsWindowVisible(window)||IsIconic(window))return true;
+                int pid;
+                if(GetWindowThreadProcessId(window,out pid)==0)return false;
+                if(pid==Process.GetCurrentProcess().Id)return true;
+                string image;
+                if(WindowIdentity(window.ToInt64(),pid,out image)!="ok")return false;
+                string name=Path.GetFileNameWithoutExtension(image).ToLowerInvariant(),decision;
+                return !Protection.builtinProtected.Contains(name)&&!Protection.passwordApps.Contains(name)&&
+                    !(settings.permissions.TryGetValue(image,out decision)&&decision=="block");
+            },IntPtr.Zero);
+        }catch{return true;}
+    }
+    internal static string App(long hwnd,int expected){
+        string image;
+        return WindowIdentity(hwnd,expected,out image)=="ok"?image:"";
+    }
+    static string WindowIdentity(long hwnd,int expected,out string image){
+        image="";
+        int pid;long created;
+        if(hwnd==0||expected<=0||GetWindowThreadProcessId((IntPtr)hwnd,out pid)==0||pid!=expected)return "target_changed";
+        // MainModule needs memory access that hardened apps can deny.
+        bool known=Sources.Describe((uint)pid,out image,out created);
+        if(GetWindowThreadProcessId((IntPtr)hwnd,out pid)==0||pid!=expected)return "target_changed";
+        return known&&!String.IsNullOrEmpty(image)?"ok":"identity_unavailable";
+    }
+    static string Site(ControlRequest r){
+        if(String.IsNullOrEmpty(r.site))return "";
+        Uri url;
+        if(r.site.Length>512||!Uri.TryCreate(r.site,UriKind.Absolute,out url)||!(url.Scheme=="http"||url.Scheme=="https")||url.UserInfo!="")return "";
+        return url.GetLeftPart(UriPartial.Authority);
+    }
+    internal string Permit(string subject,string risk,Work job){
+        string decision="";
+        if(subject!=""&&settings.permissions.TryGetValue(subject,out decision)&&decision=="block")return "blocked_target";
+        if(job.route=="Desktop"&&job.action=="Reading screen"&&settings.permissions.Any(p=>p.Value=="block"&&Path.IsPathRooted(p.Key)))return "blocked_target";
+        // A label or shortcut is not evidence of a transaction. The T3 agent owns
+        // action authorization. Keep this at the desk so existing MCP clients agree.
+        bool inferred=(job.route=="Chrome"||job.route=="Cua")&&risk=="possible_submit";
+        // Cua distinguishes text locally. The enrolled Workstation clipboard_set
+        // accepts only Unicode text. Never infer the format of an older Cua call.
+        bool workstation=job.route=="Desktop"&&job.client=="workstation";
+        bool textWrite=(job.route=="Cua"&&job.action=="clipboard write"&&risk=="clipboard_text")||
+            (workstation&&job.action=="clipboard set"&&(String.IsNullOrEmpty(risk)||risk=="clipboard"));
+        if(textWrite&&subject==""){
+            if(settings.permissions.TryGetValue(job.route+" / "+job.action,out decision)&&decision=="block")return "blocked_target";
+            return "ok"; // No new site or application to authorize.
+        }
+        if(workstation&&job.action=="clipboard get"&&String.IsNullOrEmpty(risk))risk="clipboard";
+        bool sensitive=(!textWrite&&(risk=="clipboard"||risk=="paste"||risk=="upload"||risk=="download"))||
+            (settings.transfers&&!inferred&&!textWrite&&!String.IsNullOrEmpty(risk));
+        if(!sensitive&&(!settings.ask||decision=="allow"))return "ok";
+        if(askOwner==null||pending!="")return "approval_required";
+        // Never open a prompt over a peer's session. Ask once it has ended.
+        if(Peer!="")return "peer_control";
+        if(subject==""){
+            subject=job.route+" / "+job.action;
+            if(settings.permissions.TryGetValue(subject,out decision)&&decision=="block")return "blocked_target";
+            if(!sensitive&&decision=="allow")return "ok";
+        }
+        pending=subject;deciding=job.client+"."+job.id;pendingAction=job.action;pendingRisk=sensitive?risk:"Access";long before=revision;
+        try{
+            string answer=askOwner(subject,sensitive?risk:"Access",job.action);
+            if(ReconcileStop()||hold!=""||revision!=before)return "interrupted";
+            if(Peer!=""||answer=="peer_control")return "peer_control";
+            if(answer=="interrupted")return "interrupted";
+            if(answer=="timeout")return "approval_timeout";
+            if(answer=="dismissed")return "approval_dismissed";
+            if(answer=="block"||(!sensitive&&answer=="allow")){
+                settings.permissions[subject]=answer;Save();
+            }
+            return answer=="once"||(!sensitive&&answer=="allow")?"ok":"owner_declined";
+        } finally {pending="";deciding="";pendingAction="";pendingRisk="";}
+    }
+    internal bool HasDesktopLease(ControlRequest r){
+        Work item;
+        return r!=null&&r.route=="Desktop"&&r.op=="enter"&&
+            jobs.TryGetValue(r.client+"."+r.id,out item)&&item.active&&item.route=="Desktop";
+    }
+    // Physical pointer, keyboard and foreground effects share one owner per signed-in desktop.
+    // Browser DOM work and observation never take the seat.
+    static bool NeedsSeat(ControlRequest r){
+        return (r.op=="enter"||r.op=="target")&&(r.physicalPointer||(r.input&&(r.route=="Desktop"||r.route=="Cua")));
+    }
+    // FIFO among live waiters. A waiter only earns permission to re-observe and ask again.
+    bool SeatFree(string key){
+        if(seat!=null&&seat!=key)return false;
+        var first=contenders.Values.OrderBy(c=>c.seq).FirstOrDefault();
+        return first==null||first.Key==key;
+    }
+    string Contend(ControlRequest r,Source source,string key){
+        Work c;
+        if(!contenders.TryGetValue(key,out c)){
+            Seen(r.client,source);
+            c=new Work{client=r.client,route=r.route,id=r.id,thread=r.thread,source=source,contender=true,seq=++sequence,action=Friendly(r.action)};
+            contenders[key]=c;Change();
+        }
+        c.until=Now+900;
+        return "input_busy";
+    }
+    // An attributed agent that arrives while stopped is listed so the owner can resume it.
+    void Arrive(ControlRequest r,Source source){
+        if(source==Sources.Unknown||!Safe(r.client))return;
+        string unit=UnitOf(r),key=unit!=""?unit:r.client;
+        if(scoped.parked.Any(p=>p.key==key)||scoped.parked.Count>=64)return;
+        var next=scoped.Copy();
+        Seen(r.client,source);
+        if(hold==""){
+            if(unit!=""){if(!next.units.Contains(unit))next.units.Add(unit);}
+            else if(!next.clients.Contains(r.client))next.clients.Add(r.client);
+        }
+        Park(next,r.client,r.route,source);
+        try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));scoped=next;Change();}catch{}
+    }
+    // A browser grants liveness only. The Cua request still needs its own
+    // process attribution, target, owner decision, input seat and generation.
+    sealed class Handoff {
+        internal string browser,desktop,thread,epoch;
+        internal long until,created;
+        internal int caller;
+    }
+    readonly Dictionary<string,Handoff> offers=new Dictionary<string,Handoff>();
+    bool Live(Handoff offer){
+        string image;long created;
+        return Sources.Describe((uint)offer.caller,out image,out created)&&created==offer.created&&offer.epoch==generation&&offer.until>Now&&hold==""&&valid&&
+            !IsHeldBrowser(offer.browser);
+    }
+    bool IsHeldBrowser(string client){
+        return Scoped(client,SourceOf(client),UnitOf(client,"Chrome"))!="";
+    }
+    string Transfer(ControlRequest r,Source source,Work item){
+        if(source==Sources.Unknown)return "unattributed_source";
+        if(!Regex.IsMatch(r.transfer??"","^tc-[0-9a-f]{32}$"))return "withdrawn";
+        foreach(var id in offers.Where(x=>!Live(x.Value)).Select(x=>x.Key).ToList())offers.Remove(id);
+        Handoff link;
+        if(r.op=="offer"){
+            if(String.IsNullOrEmpty(ThreadOf(r.client))||r.route!="Chrome"||item==null||!item.active||item.action!="desktop handoff"||
+               item.route!="Chrome"||item.source!=source||item.until<Now||Peer!=""||
+               offers.Count>=32||offers.ContainsKey(r.transfer))return "withdrawn";
+            string image;long created;
+            if(r.caller<=0||!Sources.Describe((uint)r.caller,out image,out created))return "withdrawn";
+            offers[r.transfer]=new Handoff{caller=r.caller,created=created,browser=r.client,thread=ThreadOf(r.client),epoch=generation,until=Now+120000};
+            return "ok";
+        }
+        if(!offers.TryGetValue(r.transfer,out link))return "withdrawn";
+        if(r.op=="withdraw"&&r.route=="Chrome"&&r.client==link.browser){
+            offers.Remove(r.transfer);
+            if(link.desktop!=null&&deciding.StartsWith(link.desktop+".",StringComparison.Ordinal)){
+                Change();return "withdrawn";
+            }
+            return "ok";
+        }
+        if(r.route!="Cua"||ThreadOf(r.client)!=link.thread||
+           (link.desktop!=null&&link.desktop!=r.client))return "withdrawn";
+        link.desktop=r.client;
+        return "ok";
+    }
+    internal string Handle(ControlRequest r,Source source){
+        if(ReconcileStop())return "stopped";
+        if(r==null||!Safe(r.client)||!Safe(r.id)||!Safe(r.route))return "invalid_request";
+        string key=r.client+"."+r.id;
+        Work item; jobs.TryGetValue(key,out item);
+        if(r.thread!=null&&ThreadOf(r.client)!=null&&!String.Equals(r.thread,ThreadOf(r.client),StringComparison.OrdinalIgnoreCase))return "unattributed_source";
+        Bind(r);
+        // A native witness has no launcher thread. Use the enrollment bound at enter.
+        string unit=r.op=="witness"?UnitOf(r.client,r.route):UnitOf(r);
+        if(r.op=="stop"){Hold("stopped");return hold;}
+        if(r.op=="withdraw")return Transfer(r,source,item);
+        if(r.op=="enter"&&r.route=="Chrome"&&r.action=="desktop_handoff"&&String.IsNullOrEmpty(ThreadOf(r.client)))return "unattributed_source";
+        if(r.op=="failed"&&source!=Sources.Unknown&&r.route=="Chrome"&&deciding==key&&item!=null&&item.source==source){
+            // The requesting MCP client disconnected during the site prompt.
+            jobs.Remove(key);Change();return "withdrawn";
+        }
+        if(r.op=="cancel"&&source!=Sources.Unknown){
+            if(deciding==key){Change();return "withdrawn";}
+            contenders.Remove(key);
+            return "ok";
+        }
+        if(!valid)return "stopped";
+        if(r.op=="gate")return hold==""?"ok":"stopped";
+        // Chat pause_control: twin of resume_control. Scope "all" pauses everyone; default pauses own agent.
+        if(r.op=="pause_control"){
+            if(r.scope=="all"){
+                Hold("stopped");
+                note=(source!=Sources.Unknown?source.name:"Chat")+" paused everyone";
+                Change();
+                return "stopped";
+            }
+            if(source==Sources.Unknown)return "unattributed_source";
+            Seen(r.client,source);
+            string thread=ThreadOf(r.client);
+            if(!String.IsNullOrEmpty(thread)){
+                var matching=jobs.Values.Concat(contenders.Values).Where(j=>String.Equals(ThreadOf(j.client),thread,StringComparison.OrdinalIgnoreCase)).Select(j=>new{j.client,j.route}).Distinct().ToList();
+                if(matching.Count>0){
+                    foreach(var m in matching)StopSession(m.client,m.route);
+                    if(!matching.Any(m=>Family(m.route)==Family(r.route)))StopSession(r.client,r.route);
+                }else StopSession(r.client,r.route);
+            }else StopSession(r.client,r.route);
+            return "stopped";
+        }
+        // An agent resumes only its own unit, after the owner directs it in chat.
+        if(r.op=="resume"){
+            if(source==Sources.Unknown)return "unattributed_source";
+            if(!valid||pending!="")return "approval_pending";
+            if(hold==""&&Scoped(r.client,source,unit)=="")return "ok";
+            return ResumeUnit(ResumeKey(r),source.name+" resumed by owner via chat");
+        }
+        // Owner activity interrupts the single action that saw it. It never pauses the PC.
+        if(r.op=="pause")return hold==""?"ok":hold;
+        if(r.op=="status"){
+            if(hold!="")return hold;
+            string held=Scoped(r.client,source,unit);if(held!="")return held;
+            if(show==r.client){show="";return "show";}
+            return pending!=""?"approval_pending":"ok";
+        }
+        if(hold!=""){if(r.op=="enter"||r.op=="target")Arrive(r,source);return hold;}
+        string scope=Scoped(r.client,source,unit);
+        if(scope!=""&&r.op!="leave"&&r.op!="failed"&&r.op!="finish"){if(r.op=="enter"||r.op=="target")Arrive(r,source);return scope;}
+        if(source==Sources.Unknown&&(r.op=="enter"||r.op=="target"))return "unattributed_source";
+        if(pending!=""&&!((r.op=="poll"||(r.op=="witness"&&String.IsNullOrEmpty(r.site)))&&deciding==key))return "approval_pending";
+        // Typed command and file reads already have Workstation policy. They are not desktop input.
+        if(r.route=="Desktop"&&r.op=="enter"&&!settings.ask&&
+            (r.action=="run_command"||r.action=="list_dir"||r.action=="read_file"))return "ok";
+        // A warm executor reuses its PID. A background operation completing
+        // under that PID must not renew the preceding desktop step.
+        if(r.route=="Desktop"&&(item==null||!item.active)&&(r.op=="leave"||r.op=="failed")){
+            contenders.Remove(key);if(seat==key)seat=null;return "ok";
+        }
+        if(r.op=="finish"){
+            foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList())jobs.Remove(k);
+            foreach(string k in contenders.Keys.Where(k=>k.StartsWith(r.client+".",StringComparison.Ordinal)).ToList())contenders.Remove(k);
+            if(seat!=null&&!jobs.ContainsKey(seat))seat=null;
+            Forget();
+            note=r.route+" work finished";Change();
+            // T3 already reports chat completion. Keep attention and stop alerts.
+            if(r.route!="Chrome"&&notify!=null)notify(note);
+            return "ok";
+        }
+        if(r.op=="offer")return Transfer(r,source,item);
+        if(r.op=="enter"&&r.route=="Chrome"){
+            foreach(var id in offers.Where(x=>x.Value.browser==r.client).Select(x=>x.Key).ToList())offers.Remove(id);
+        }
+        if(item!=null&&item.transfer!=null)r.transfer=item.transfer;
+        if(r.transfer!=null&&r.op!="failed"){
+            string status=Transfer(r,source,item);
+            if(status!="ok"){
+                // A withdrawn poll starts cancellation. Only the driver completion
+                // (failed/leave) or expiry can relinquish a still-active seat.
+                if(seat==key&&item!=null&&item.active&&r.op!="leave")return status;
+                if(seat==key)seat=null;
+                jobs.Remove(key);return status;
+            }
+        }
+        if(r.op=="leave"||r.op=="failed"){
+            contenders.Remove(key);
+            if(seat==key)seat=null;
+            if(item==null){Forget();Change();return "expired";}
+            if(item.transfer!=null&&item.action=="end session")offers.Remove(item.transfer);
+            item.active=false;item.input=false;item.until=Now+20000;
+            // The adapter withholds the response until the final desk check.
+            if(r.op=="leave"&&item.fullDisplay&&privateDesktop()){
+                jobs.Remove(key);Forget();Change();return "sensitive_desktop";
+            }
+            if(r.op=="leave"&&r.observe)released.Add(r.client);
+            if(r.op=="failed"){note="Action needs attention";if(notify!=null)notify(note);}
+            Change();return "ok";
+        }
+        if(r.op=="poll"||r.op=="witness"){
+            if(item==null||!item.active||item.route!=r.route||item.until<Now)return "expired";
+            if(r.op=="witness"&&(source==Sources.Unknown||r.route!="Chrome"))return "unattributed_source";
+            if(item.input&&Peer!=""){RevokeForPeer();return "peer_control";}
+            if(item.active&&item.fullDisplay&&privateDesktop())return "sensitive_desktop";
+            if(r.op=="witness"&&!String.IsNullOrEmpty(r.site)){
+                var origin=Site(r);
+                if(origin=="")return "target_changed";
+                string decision;
+                settings.permissions.TryGetValue(origin,out decision);
+                if(decision=="block")return "blocked_target";
+                if(r.observe){
+                    // Inventory never opens one approval per tab.
+                    if(settings.ask&&decision!="allow")return "blocked_target";
+                }else if(item.subject!=origin||!item.siteChecked){
+                    var outcome=Permit(origin,null,item);
+                    if(outcome!="ok")return outcome;
+                    if(!item.active||!jobs.ContainsKey(key)||item.until<Now)return "expired";
+                    item.subject=origin;item.siteChecked=true;
+                }
+            }
+            item.until=Now+8000;
+            if(show==r.client){show="";return "show";}
+            return "ok";
+        }
+        if((r.op!="enter"&&r.op!="target")||!Safe(r.action))return "invalid_request";
+        if(observeFirst.Contains("*")&&!released.Contains(r.client)&&!r.observe)return "observe_first";
+        if(r.op=="target"&&item==null)return "expired";
+        string subject;
+        if(r.hwnd!=0){
+            string status=WindowIdentity(r.hwnd,r.pid,out subject);
+            if(status!="ok")return status;
+            string app=Path.GetFileNameWithoutExtension(subject).ToLowerInvariant();
+            if(Protection.builtinProtected.Contains(app)||Protection.passwordApps.Contains(app))return "blocked_target";
+        }else{
+            subject=Site(r);
+            if(!String.IsNullOrEmpty(r.site)&&subject=="")return "target_changed";
+        }
+        if(r.hwnd!=0&&r.pid==Process.GetCurrentProcess().Id)return "protected_control";
+        if(!String.IsNullOrEmpty(r.risk)&&!Safe(r.risk))return "invalid_risk";
+        bool physical=NeedsSeat(r);
+        // A live peer session holds this desktop. Keebzy input of any route waits for it
+        // to end without queueing anything; observation continues. Not an owner hold.
+        if((physical||r.input)&&Peer!="")return "peer_control";
+        if(physical&&!SeatFree(key))return Contend(r,source,key);
+        if(item==null)item=new Work{client=r.client,route=r.route,id=r.id,thread=r.thread};
+        item.source=source;
+        item.action=Friendly(r.action);item.subject=subject;item.risk=r.risk;
+        item.transfer=r.transfer;
+        item.physicalPointer=r.physicalPointer;
+        item.hwnd=r.hwnd;item.pid=r.pid;
+        if(r.op=="target"||subject!=""||!String.IsNullOrEmpty(r.risk)||r.route=="Desktop"||r.route=="Cua"){
+            string outcome=Permit(subject,r.risk,item);
+            if(outcome!="ok")return outcome;
+            if(r.hwnd!=0){
+                string current;
+                string status=WindowIdentity(r.hwnd,r.pid,out current);
+                if(status!="ok")return status;
+                if(current!=subject)return "target_changed";
+            }
+        }
+        if(hold!="")return hold;
+        scope=Scoped(r.client,source,unit);if(scope!="")return scope;
+        // An approval prompt runs a nested message loop. Recheck before granting.
+        if((physical||r.input)&&Peer!="")return "peer_control";
+        if(r.op=="enter")item.fullDisplay=(r.route=="Cua"&&r.action=="get_desktop_state")||
+            (r.route=="Desktop"&&r.action=="screenshot");
+        if(item.fullDisplay&&privateDesktop())return "sensitive_desktop";
+        if(r.transfer!=null&&Transfer(r,source,item)!="ok")return "withdrawn";
+        if(physical){
+            if(!SeatFree(key))return Contend(r,source,key);
+            seat=key;contenders.Remove(key);
+        }
+        Seen(r.client,source);
+        foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList())jobs.Remove(k);
+        item.active=true;item.input=r.input;item.until=Now+Math.Max(8000,r.route=="Desktop"?125000:8000);
+        item.seq=FirstSeen(r.client);
+        jobs[key]=item;note=item.Label;Change();return hold==""?"ok":hold;
+    }
+}

@@ -88,7 +88,7 @@ try {
   const init = await request('initialize', { clientInfo: { name: 'Fixture' } });
   assert.match(init.instructions, /list_windows/);
   assert.deepEqual((await request('tools/list', {})).tools.map(t => t.name),
-    ['list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'focus_window', 'screenshot', 'press_key', 'resume_control']);
+    ['list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'clipboard_write', 'focus_window', 'screenshot', 'press_key', 'resume_control', 'run_verified']);
   await call('a', 'list_pages', {}, /Unknown tool/);
   const [a, b] = await Promise.all([find('a'), find('b')]);
   assert.match(run(exe, ['remove', '--root', root]).stderr, /still in use/);
@@ -98,7 +98,14 @@ try {
   const old = await button('a', a);
   const other = await button('b', b);
   await call('b', 'desktop_action', { ...old, window: b }, /stale_element/);
-  writeFileSync(join(root, 'state', 'desktop-generation'), 'peer-write');
+  assert.ok(readFileSync(join(root,'KeebzyDesktop.exe')).includes(Buffer.from('--test-auto-approve','utf16le')),
+    'clipboard test requires a fixture-only helper');
+  const clip=await call('a','clipboard_write',{text:'synthetic text only'});
+  assert.deepEqual(clip,{written:true,fixture:true});
+  await call('a','clipboard_write',{text:'no observation'},/observe_windows_first/);
+  await call('b','clipboard_write',{text:'test',files:[]},/invalid_arguments/);
+  assert.ok(!JSON.stringify(clip).includes('synthetic'));
+  console.log('ok  isolated clipboard sink, no review, no readback, no approval of mixed types');
   await call('a', 'desktop_action', old, /stale_element/);
   await call('b', 'desktop_action', other, /stale_element/);
   console.log('ok  desktop only, isolated window and element tokens, password exclusion, stale snapshots');
@@ -119,10 +126,18 @@ try {
   }
   const first = await button('a', muse ? await find('a') : a);
   const second = await button('b', muse ? await find('b') : b);
+  await button('c',await find('c'));
   const wait = call('a', 'desktop_action', first, /stopped/i);
-  await sleep(700);
-  const checkFrame = mode => assert.equal(run(target, [join(root,'KeebzyDesktop.exe'),mode]).status, 0, 'desktop edge ' + mode);
-  checkFrame('visible');
+  // Surface the original frame assertion even if cleanup disconnects this pending review.
+  wait.catch(() => {});
+  const sampleFrame = mode => run(target, [join(root,'KeebzyDesktop.exe'),mode]).status;
+  const checkFrame = mode => assert.equal(sampleFrame(mode), 0, 'desktop edge ' + mode);
+  // A peer transition can move the frame between helpers. Wait for the first
+  // visible frame, then require the fixture's full 25-sample stability check.
+  const deadline = performance.now() + 5000;
+  let frame;
+  while ((frame = sampleFrame('visible')) === 4 && performance.now() < deadline) await sleep(90);
+  assert.equal(frame, 0, 'stable desktop frame before both pending reviews');
   let peerSettled = false;
   const peerReview = call('b', 'desktop_action', second, /stopped/i);
   peerReview.then(() => { peerSettled = true; }, () => { peerSettled = true; });
@@ -133,10 +148,13 @@ try {
   await wait;
   await peerReview;
   await call('b', 'list_windows', {}, /stopped/i);
-  await call('c', 'list_windows', {}, /stopped/i);
+  // c stays idle across another agent's Stop and resume.
   await sleep(400);
   checkFrame('hidden');
-  await call('c', 'resume_control');
+  await call('b', 'resume_control');
+  await call('c','clipboard_write',{text:'stale'},/observe_windows_first/);
+  mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/keebzy/session_closed',
+    params:{_meta:{'keebzy.dev/session':'c'}}})+'\n');
   await call('a', 'desktop_action', first, /observe_windows_first/);
   await find('a');
   assert.ok(!existsSync(join(work, 'acted')));
@@ -181,6 +199,7 @@ try {
   await call('a', 'desktop_action', { ...closingAction, window: reopened }, /stale_element/);
   assert.ok(!existsSync(join(work, 'acted')));
   console.log('ok  closing the target cancels review, same-client observation recovers after reopening, stale input withheld');
+  await call('c','list_pages',{},/Unknown tool/);
   // Only calls to tools reserve a slot. Discovery and closing a lane need none.
   for (let i = 0; i < 13; i++) await call('lane' + i, 'list_pages', {}, /Unknown tool/);
   await call('overflow', 'list_pages', {}, /client_limit/);
@@ -214,7 +233,7 @@ try {
       const text = r.content[0].text;
       if (refusal) {
         assert.equal(r.isError, true, name + ': ' + text);
-        return assert.match(text, refusal);
+        assert.match(text, refusal); return JSON.parse(text.startsWith("{")?text:"null");
       }
       assert.equal(r.isError, false, name + ': ' + text);
       let data = null;
@@ -296,6 +315,30 @@ try {
     await leaseClient.call('desktop_fill', { window: lw.window, fields: [{ element: pick(acted.data.after.elements, 'Public'), value: 'x' }], invoke: pick(ls.data.elements, 'Increment') }, /stale_element/);
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '5');
     console.log('ok  desktop_fill fills and activates in one review, actions return fresh tokens, stale tokens refused');
+    const ready = await leaseClient.call('get_window_state', { window:lw.window });
+    const firstIncrement=pick(ready.data.elements,'Increment');
+    await leaseClient.call('desktop_action',{window:lw.window,element:firstIncrement,action:'invoke',deadlineMs:1},/deadline_before_input/);
+    assert.equal(readFileSync(join(work,'count'),'utf8'),'5');
+    const verified = await leaseClient.call('run_verified',{window:lw.window,first:firstIncrement,
+      steps:[{action:'click',name:'Increment',expectText:'Count: 6'}]});
+    assert.equal(verified.data.completed,1);
+    assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
+    await leaseClient.call('run_verified',{window:lw.window,first:firstIncrement,
+      steps:[{action:'click',name:'Increment',expectText:'Count: 7'}]},/stale_element|observe_windows_first/);
+    assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
+    console.log('ok  verified desktop invoke, postcondition and stale token protection');
+    const flow=async expected=>{
+      const current=await leaseClient.call('get_window_state',{window:lw.window});
+      return leaseClient.call('run_verified',{window:lw.window,first:pick(current.data.elements,'Start'),
+        steps:[{action:'click',name:'Start',expect:'Ready'},{action:'click',name:'Ready',expectText:expected}]},
+        expected==='Start'?undefined:/condition_timeout/);
+    };
+    assert.equal((await flow('Start')).data.completed,2);
+    assert.equal(readFileSync(join(work,'transitions'),'utf8'),'2');
+    const partial=await flow('Never appears');
+    assert.deepEqual([partial.completed,partial.stoppedAt,partial.uncertain],[1,2,true]);
+    assert.equal(readFileSync(join(work,'transitions'),'utf8'),'4');
+    console.log('ok  Windows chains from fresh UIA and never repeats an unconfirmed action');
     // Every conversation appears on the one agents overlay: names, actions and
     // titles only, never typed values.
     const activityDir = join(root, 'state', 'activity');

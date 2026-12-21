@@ -1,9 +1,11 @@
+import {copyFileSync} from 'node:fs';
 // End-to-end check of browser and combined setup on Windows in throwaway browser profiles.
 // Usage: node tests/e2e/browser-windows.mjs <keebzy.exe> <empty work folder> [both]
 // Needs Playwright and its Chromium. Set PLAYWRIGHT_MODULE to the package folder
 // if it is not resolvable from here. The test registers a uniquely named native
 // host for the current Windows user through keebzy install and removes it with
 // keebzy remove. It never touches an existing browser profile.
+import {grantedFixture} from './fixture-extension.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -24,10 +26,12 @@ mkdirSync(work, { recursive: true });
 assert.equal(readdirSync(work).length, 0, 'The work folder must be empty.');
 
 const ID = 'igjgglpigbclamfdcgbncbjiifojkbho';
-const TOOLS = ['list_pages', 'new_page', 'navigate_page', 'take_snapshot', 'click', 'fill', 'fill_form', 'close_page', 'hover', 'scroll', 'go_back', 'reload_page', 'screenshot', 'press_key', 'resume_control'];
+const TOOLS = ['wait_for','type_text','presence_finish','list_pages', 'new_page', 'navigate_page', 'take_snapshot', 'click', 'fill', 'fill_form', 'close_page', 'hover', 'scroll', 'go_back', 'reload_page', 'take_screenshot', 'screenshot', 'press_key', 'resume_control'];
+TOOLS.push('run_verified');
 const both = mode === 'both';
 assert.ok(both || mode === 'browser');
-if (both) TOOLS.splice(15, 0, 'list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'focus_window', 'desktop_handoff');
+if(process.argv[5])TOOLS.push('desktop_handoff');
+if (both) TOOLS.splice(TOOLS.indexOf('run_verified'), 0, 'list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'clipboard_write', 'focus_window', 'desktop_handoff');
 const host = 'keebzy_e2e_' + randomBytes(4).toString('hex');
 const root = join(work, 'install');
 const label = 'Keebzy e2e';
@@ -79,13 +83,16 @@ const server = createServer((req, res) => {
 });
 await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
 const site = `http://127.0.0.1:${server.address().port}`;
+const denied=createServer((req,res)=>{res.setHeader('Content-Type','text/html');res.end('<body>BLOCKED_SENTINEL</body>')});
+await new Promise(ready=>denied.listen(0,'127.0.0.1',ready));
+const deniedSite='http://127.0.0.1:'+denied.address().port;
 
 class Agent {
   constructor(name = label) {
     this.name = name;
     // Hermetic labels: a host app's environment (T3 Code, KEEBZY_CLIENT) would rename the agent.
     const env = { ...process.env };
-    delete env.T3CODE_THREAD_ID;
+    if(controller)env.T3CODE_THREAD_ID=crypto.randomUUID();else delete env.T3CODE_THREAD_ID;
     delete env.KEEBZY_CLIENT;
     this.proc = spawn(join(root, 'keebzy.exe'), ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env });
     agents.add(this);
@@ -133,8 +140,9 @@ class Agent {
   stop() { this.proc.kill(); }
 }
 
+let granted=false;
 async function launch(profile) {
-  const ext = join(root, 'extension');
+  const ext = granted?grantedFixture(work,root,true):join(root,'extension');
   const context = await chromium.launchPersistentContext(join(work, profile), {
     headless: true,
     executablePath: chromium.executablePath(),
@@ -159,7 +167,9 @@ async function launch(profile) {
 const tap = (page, selector) => page.click(selector).catch((e) => { if (!/closed/i.test(e.message)) throw e; });
 const linkText = (popup, pattern) => until('popup ' + pattern, async () => pattern.test(await popup.locator('#link').textContent()));
 
-let failure;
+let failure,desk,deskLog='';
+const controller=process.argv[5]&&join(work,'managed');
+if(controller)assert.equal(mode,'browser');
 const muse = museFixture(work);
 try {
   await step('plan supports the requested mode and invalid scope writes nothing', () => {
@@ -169,7 +179,7 @@ try {
   });
 
   await step('install registers one uniquely named host', () => {
-    const done = cli(['install', mode, '--root', root, '--host-name', host, '--label', label,
+    const done = cli(['install', mode, ...(controller?['--profile','managed']:[]), '--root', root, '--host-name', host, '--label', label,
       '--json']);
     assert.equal(done.yield_to, 'auto');
     assert.equal(done.extension_id, ID);
@@ -213,6 +223,19 @@ try {
     }
   });
 
+  if(controller){
+    mkdirSync(controller);
+    const catalog=JSON.parse(readFileSync(new URL('../../integrations/controller/defaults.json',import.meta.url)));
+    catalog.sources.push({id:'browser-test',name:'Browser',accent:'#6da8ff',match:{kind:'image',image:join(root,'keebzy.exe')}});
+    writeFileSync(join(controller,'sources.json'),JSON.stringify(catalog));
+    const file=join(controller,'checks.exe');
+    copyFileSync(resolve(process.argv[5]),file);
+    desk=spawn(file,['browser'],{env:{...process.env,KEEBZY_TEST_DENIED:deniedSite},windowsHide:true,stdio:['ignore','pipe','inherit']});
+    desk.stdout.on('data',chunk=>deskLog+=chunk);
+    await until('controller ready',()=>existsSync(join(controller,'desk','pipe')));
+    const enroll=run(join(root,'keebzy.exe'),['config','set','controller',controller,'--root',root,'--json']);
+    assert.equal(enroll.status,0,enroll.stderr);
+  }
   let a = await launch('profile-a');
   await step('the extension ID matches and the first profile pairs itself', async () => {
     assert.equal(new URL(a.worker.url()).host, ID);
@@ -236,6 +259,99 @@ try {
     assert.deepEqual((await agent.request('tools/list')).result.tools.map((t) => t.name), TOOLS);
   });
 
+  await step('site access is opt-in and rejected opens leave no background tab',async()=>{
+    const before=a.context.pages().length;
+    if(controller)await agent.ok('list_pages');
+    await agent.refused('new_page',{url:site+'/form?denied'},/site_permission_required|No site access/);
+    assert.equal(a.context.pages().length,before);
+    const popup=await a.popup();
+    await popup.locator('#access summary').click();
+    await popup.locator('#origin').fill('file:///never');
+    await popup.locator('#allowSite').click();
+    await until('invalid origin rejected',async()=>/unchanged/.test(await popup.locator('#grants').textContent()));
+    assert.deepEqual(await a.worker.evaluate(async()=>(await chrome.permissions.getAll()).origins||[]),[]);
+    await popup.close();
+    agent.stop();
+    await a.close();
+    await until('ungranted test host retired',()=>!state('bridge.json'));
+    if(!controller)cli(['config','set','blocked-sites','localhost','--root',root,'--json']);
+    granted=true;
+    a=await launch('profile-a');
+    await until('granted fixture connected',()=>state('bridge.json'));
+    agent=new Agent();
+    await agent.start();
+    console.log('remaining cases use a pre-granted, disposable fixture manifest');
+  });
+
+  async function redirectGuard(destination){
+      // Change origin after the final tab lookup, before injecting the first snapshot.
+      await a.worker.evaluate(url=>{
+        const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+        chrome.scripting.executeScript=async options=>{
+          if(options.args[0]?.kind==='snapshot'){
+            chrome.scripting.executeScript=execute;
+            const id=options.target.tabId;
+            await chrome.tabs.update(id,{url});
+            for(let i=0;i<80;i++){
+              const current=await chrome.tabs.get(id);
+              if(current.url===url&&current.status==='complete')break;
+              await new Promise(resolve=>setTimeout(resolve,25));
+            }
+            if((await chrome.tabs.get(id)).url!==url)throw Error('fixture navigation failed');
+          }
+          return execute(options);
+        };
+      },destination+'/late');
+      const changed=await agent.call('new_page',{url:site+'/form?late'});
+      assert.ok(changed.error&&!changed.text.includes('BLOCKED_SENTINEL'),changed.text);
+      assert.match(changed.text,/target_changed|blocked_target|changed/);
+      const hidden=await agent.ok('list_pages');
+      assert.ok(!hidden.pages.some(p=>p.url.includes(destination)));
+  }
+  if(controller){
+    await step('managed native host checks the same lease as the controller and honors Stop',async()=>{
+      await agent.ok('list_pages');
+      await agent.refused('new_page',{url:'http://127.0.0.1:9/blocked'},/blocked_target/);
+      assert.equal(a.context.pages().some(p=>p.url().includes(':9/blocked')),false);
+      await redirectGuard(deniedSite);      const {pageId}=await agent.ok('new_page',{url:site+'/form?controller'});
+      await agent.refused('navigate_page',{pageId,url:'http://127.0.0.1:9/blocked'},/blocked_target/);
+      const snap=await agent.ok('take_snapshot',{pageId});
+      const active=await a.tab('/form?controller');
+      await active.bringToFront();
+      const link=await agent.ok('desktop_handoff',{pageId,reason:'native_dialog'});
+      assert.match(link.session,/^tc-[0-9a-f]{32}$/);
+      const fresh=await agent.ok('take_snapshot',{pageId});
+      await until('offer withdrawn',()=>deskLog.includes('withdraw ok'));
+      const uid=fresh.controls.find(v=>v.name==='Name').uid;
+      await agent.ok('fill',{pageId,uid,value:'managed'});
+      const tab=await a.tab('/form?controller');
+      assert.equal(await tab.locator('#who').inputValue(),'managed');
+      await until('per-step lease',()=>deskLog.includes('witness ok'));
+      const popup=await a.popup();
+      await tap(popup,'#stop');
+      await until('shared Stop file',()=>existsSync(join(controller,'desk','hold')));
+      await agent.refused('list_pages',{},/stopped/i);
+      assert.ok(await popup.locator('#resume').isHidden());
+      await agent.ok('resume_control');
+      await until('resumed from chat',()=>!existsSync(join(controller,'desk','hold')));
+      await until('extension observes resume',async()=>await popup.locator('#stop').isVisible());
+      await agent.refused('fill',{pageId,uid,value:'forbidden'},/observe/i);
+      await agent.ok('list_pages');
+      desk.kill();
+      await until('controller exited',()=>desk.exitCode!==null||desk.signalCode);
+      await agent.refused('take_snapshot',{pageId},/control_offline|stopped/i);
+      assert.equal(await tab.locator('#who').inputValue(),'managed');
+      await a.close();
+    });
+  }else{
+  await step('public origin binding refuses a late redirect to a blocked site',async()=>{
+    const blocked=deniedSite.replace('127.0.0.1','localhost');
+    await agent.refused('new_page',{url:blocked+'/direct'},/site_blocked/);
+    await redirectGuard(blocked);
+    const late=await until('tab /late',()=>a.context.pages().find(p=>p.url().startsWith(blocked+'/late')));
+    assert.equal(await late.locator('body').textContent(),'BLOCKED_SENTINEL');
+    await late.close();
+  });
   if (muse) await step('Muse cancels a pending payment review, preserves reads and requires fresh observations', async () => {
     const {pageId} = await agent.ok('new_page', {url:site+'/pay?peer'});
     const snap = await agent.ok('take_snapshot', {pageId});
@@ -325,6 +441,8 @@ try {
     assert.equal(redacted.controls.at(-1).value, '(hidden)');
     assert.ok(!JSON.stringify(redacted).includes('fixture-private-code'));
     assert.match(await tab.locator('keebzy-notice .who').textContent(), /Keebzy e2e is working/);
+    assert.ok(await tab.locator('link[rel=icon][href^="data:image/png"]').count(), 'orb marks the active tab');
+    assert.equal(await tab.locator('keebzy-notice .agent-tag').textContent(), 'Keebzy e2e');
     const noticeBrand = tab.locator('keebzy-notice .brand');
     assert.equal(await noticeBrand.getAttribute('role'), 'img');
     assert.equal(await noticeBrand.getAttribute('aria-label'), 'Keebzy');
@@ -337,7 +455,7 @@ try {
     await agent.ok('take_snapshot', { pageId });
     assert.equal(await first.evaluate(el => el.isConnected && getComputedStyle(el).boxShadow !== 'none'), true);
     if (process.env.KEEBZY_VISUAL) await tab.screenshot({path:join(work,'notice.png'),clip:{x:0,y:0,width:880,height:210}});
-    assert.equal(await a.badge(), 'ON');
+    assert.equal(await a.badge(), '');
   });
 
   await step('random colors stay distinct while active, honor owner choices, reset and persist across reconnects', async () => {
@@ -428,6 +546,89 @@ try {
     } finally { for (const p of peers) p.stop(); }
   });
 
+  await step('exact query, event wait, append, project grouping and finish',async()=>{
+    await agent.ok('list_pages');
+    const project='Synthetic fixture';
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?match',project});
+    const tab=await a.tab('/form?match');
+    await tab.evaluate(()=>{document.title='Unique fixture name'});
+    const found=await agent.ok('list_pages',{query:'synthetic',observeTitle:'Unique fixture name'});
+    assert.equal(found.snapshot.pageId,pageId);
+    const uid=found.snapshot.controls.find(c=>c.name==='Name').uid;
+    await agent.ok('fill',{pageId,uid,value:'first'});
+    const current=await agent.ok('take_snapshot',{pageId});
+    await agent.ok('type_text',{pageId,uid:current.controls.find(c=>c.name==='Name').uid,text:' second'});
+    assert.equal(await tab.locator('#who').inputValue(),'first second');
+    await tab.evaluate(()=>setTimeout(()=>{document.querySelector('#save').textContent='Ready'},300));
+    const ready=await agent.ok('wait_for',{pageId,role:'button',control:'Ready'});
+    assert.ok(ready.controls.some(c=>c.name==='Ready'));
+    const other=await agent.ok('new_page',{url:site+'/form?temporary',project});
+    await agent.refused('presence_finish',{project,resultPages:[pageId],temporaryPages:[pageId]},/duplicate_page/);
+    const done=await agent.ok('presence_finish',{project,resultPages:[pageId],temporaryPages:[other.pageId]});
+    assert.deepEqual(done.closed,[other.pageId]);
+    assert.equal(done.collapsed.length,1);
+    assert.ok(!tab.isClosed());
+    assert.equal((await a.worker.evaluate(async id=>(await chrome.tabGroups.get(id)).collapsed,done.collapsed[0])),true);
+    await agent.refused('close_page',{pageId},/not_owned|Only the connection/);
+    await tab.close();
+  });
+  await step('charge and checkout controls need approval, focus handlers cannot redirect writes', async()=>{
+    await agent.ok('list_pages');
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?guards'});
+    const tab=await a.tab('/form?guards');
+    await tab.evaluate(()=>{
+      document.body.innerHTML='<button>Checkout</button><button>💳 Pay</button><button id="next">Next</button><input aria-label="Public">';
+      window.writes=0;
+      for(const b of document.querySelectorAll('button'))b.onclick=()=>window.writes++;
+      document.querySelector('#next').onfocus=e=>e.target.textContent='Pay';
+      document.querySelector('input').onfocus=e=>e.target.type='password';
+    });
+    const snap=await agent.ok('take_snapshot',{pageId});
+    const args=name=>({pageId,uid:snap.controls.find(c=>c.name===name).uid});
+    for(const name of ['Checkout','💳 Pay']){
+      const dialog=a.context.waitForEvent('page',{predicate:p=>p.url().includes('/approve.html'),timeout:5000});
+      const action=agent.call('click',args(name));
+      await tap(await dialog,'#deny');
+      assert.match((await action).text,/owner declined/);
+    }
+    await tab.evaluate(()=>{
+      const link=document.createElement('a');
+      link.href='/first';link.textContent='Pay';
+      link.onclick=e=>{e.preventDefault();window.writes++};
+      document.body.append(link);
+    });
+    const pay=(await agent.ok('take_snapshot',{pageId})).controls.find(c=>c.role==='link');
+    const dialog=a.context.waitForEvent('page',{predicate:p=>p.url().includes('/approve.html'),timeout:5000});
+    const pending=agent.call('click',{pageId,uid:pay.uid,trusted:true});
+    const approval=await dialog;
+    await approval.locator('#allow').waitFor();
+    await tab.locator('a').evaluate(el=>el.href='/changed');
+    await tap(approval,'#allow');
+    assert.match((await pending).text,/changed/);
+    await tab.locator('a').evaluate(el=>el.innerHTML='<span role="button">Pay</span>');
+    const nested=(await agent.ok('take_snapshot',{pageId})).controls.find(c=>c.role==='button'&&c.name==='Pay');
+    await agent.refused('click',{pageId,uid:nested.uid,trusted:true},/ambiguous_activation|enclosing link/);
+    await agent.refused('click',args('Next'),/gone|changed/);
+    await agent.refused('fill',{...args('Public'),value:'fixture'},/gone|changed/);
+    assert.equal(await tab.evaluate(()=>window.writes),0);
+    assert.equal(await tab.locator('input').inputValue(),'');
+    await agent.ok('close_page',{pageId});
+  });
+
+  await step('verified plans reject stale, ambiguous and already true conditions without dispatch', async()=>{
+    const opened=await agent.ok('new_page',{url:site+'/form?verified'});
+    const tab=await a.tab('/form?verified');
+    const pageId=opened.pageId, first=opened.after.controls.find(c=>c.name==='Save').uid;
+    const run=(expect)=>agent.call('run_verified',{pageId,first,steps:[{action:'click',name:'Save',expect}]});
+    assert.match((await run('Menu')).text,/condition_already_true/);
+    await tab.evaluate(()=>document.body.append(document.querySelector('#save').cloneNode(true)));
+    assert.match((await run('Anything')).text,/ambiguous_target/);
+    await tab.evaluate(()=>document.querySelector('#save').remove());
+    assert.match((await run('Anything')).text,/stale_target/);
+    assert.equal(await tab.locator('#out').textContent(),'');
+    await agent.ok('close_page',{pageId});
+  });
+
   await step('new_page returns the page and fill_form fills and submits in one call', async () => {
     const opened = await agent.ok('new_page', { url: site + '/multi' });
     assert.ok(opened.after?.controls?.length, 'new_page returns the loaded page');
@@ -441,6 +642,47 @@ try {
     assert.match(bad.text, /stopped at field 2/);
     assert.match(bad.text, /do not refill/);
     await agent.ok('close_page', { pageId: opened.pageId });
+  });
+
+  await step('explicit debugger fallback stays on one observed tab and detaches', async () => {
+    const {pageId} = await agent.ok('new_page', {url:site+'/form?fallback'});
+    const tab = await a.tab('/form?fallback');
+    await tab.evaluate(() => {
+      document.body.innerHTML='<button>Probe</button><input aria-label="Probe input">';
+      window.events=[];
+      for(const type of ['click','keydown']) document.addEventListener(type,e=>window.events.push([type,e.isTrusted]));
+    });
+    await a.worker.evaluate(()=>{
+      globalThis.attachments=[];
+      for (const method of ['attach','detach']) {
+        const original=chrome.debugger[method].bind(chrome.debugger);
+        chrome.debugger[method]=async (scope,...args)=>{
+          const result=await original(scope,...args);
+          globalThis.attachments.push([method,scope.tabId]);
+          return result;
+        };
+      }
+    });
+    const attachments=()=>a.worker.evaluate(()=>globalThis.attachments);
+    const uid=(await agent.ok('take_snapshot',{pageId})).controls[0].uid;
+    await agent.ok('click',{pageId,uid});
+    await agent.refused('click',{pageId,uid:'stale-22',trusted:true},/stale_uid/);
+    assert.deepEqual(await attachments(),[]);
+    await agent.ok('click',{pageId,uid,trusted:true});
+    await tab.locator('input').focus();
+    await agent.ok('take_snapshot',{pageId});
+    await agent.refused('press_key',{pageId,key:'Ctrl+V',trusted:true},/unsafe_key/);
+    await agent.refused('press_key',{pageId,key:'Escape',trusted:true},/unsafe_key/);
+    await agent.ok('press_key',{pageId,key:'ArrowLeft',trusted:true});
+    await tab.getByRole('button',{name:'Probe',exact:true}).evaluate(el=>{el.setAttribute('role','textbox');el.setAttribute('aria-label','Delete');el.focus()});
+    await agent.ok('take_snapshot',{pageId});
+    for(const key of ['Enter','Space'])await agent.refused('press_key',{pageId,key,trusted:true},/use_click|unsafe_key/);
+    assert.deepEqual(await tab.evaluate(()=>window.events),[['click',false],['click',true],['keydown',true]]);
+    const shot=await agent.call('take_screenshot',{pageId,allowDebugger:true});
+    assert.equal(shot.error,false,shot.text);
+    assert.ok(shot.content[1].data.startsWith('iVBORw0KGgo'));
+    assert.deepEqual(await attachments(),Array(3).fill([['attach',pageId],['detach',pageId]]).flat());
+    await agent.ok('close_page',{pageId});
   });
 
   await step('extended browser tools: keys, hover, scroll, pagination, shadow DOM, frames, history and screenshots', async () => {
@@ -466,6 +708,10 @@ try {
     await agent.ok('take_snapshot', { pageId: tall.pageId });
     await agent.ok('scroll', { pageId: tall.pageId, direction: 'down', amount: 800 });
     assert.ok(await tallTab.evaluate(() => window.scrollY) > 0);
+    const inactive = await agent.call('screenshot', { pageId: tall.pageId });
+    assert.equal(inactive.error, true);
+    assert.match(inactive.text, /background_tab/);
+    await tallTab.bringToFront();
     const shot = await agent.call('screenshot', { pageId: tall.pageId });
     assert.equal(shot.error, false, shot.text);
     assert.equal(shot.content[0].type, 'text');
@@ -681,7 +927,7 @@ try {
     assert.equal(recovered.openedHere, false);
     assert.equal((await agent.ok('close_page', args)).closed, args.pageId);
     for (const client of others) client.stop();
-    await until('only one client remains', async () => await a.badge() === 'ON');
+    await until('only one client remains', async () => await a.badge() === '');
   });
 
   await step('closing MCP stdin revokes pending approval on a shared tab and frees the tab', async () => {
@@ -711,7 +957,7 @@ try {
     await overflow.refused('new_page', { url: site + '/form?overflow' }, /client_limit.*No action was sent/);
     assert.equal(a.context.pages().some(p => p.url().includes('?overflow')), false);
     for (const client of extra) client.stop();
-    await until('pool released', async () => await a.badge() === 'ON');
+    await until('pool released', async () => await a.badge() === '');
     await overflow.ok('list_pages');
     overflow.stop();
   });
@@ -791,6 +1037,31 @@ try {
     await other.refused('new_page', { url: site + '/form' }, /Observe/);
     other.stop();
     await second.close();
+    await popup.close();
+  });
+
+  await step('Stop during verified readback preserves confirmed steps and never replays',async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?midstop'});
+    const tab=await a.tab('/form?midstop');
+    await tab.evaluate(()=>{
+      document.body.innerHTML='<button>Start</button>';
+      window.writes=0;
+      document.querySelector('button').onclick=e=>{window.writes++;e.target.textContent='Ready'};
+    });
+    const popup=await a.popup();
+    const first=(await agent.ok('take_snapshot',{pageId})).controls.find(c=>c.name==='Start').uid;
+    const result=agent.call('run_verified',{pageId,first,steps:[
+      {action:'click',name:'Start',expect:'Ready'},{action:'click',name:'Ready',expectText:'Never appears'}]});
+    await tab.waitForFunction(()=>window.writes===2,null,{timeout:5000});
+    await popup.locator('#stop').click();
+    const out=await result;
+    assert.equal(out.error,true);
+    assert.deepEqual([out.data?.completed,out.data?.uncertain],[1,true],out.text);
+    assert.equal(await tab.evaluate(()=>window.writes),2);
+    await popup.locator('#resume').click();
+    await until('resume',()=>control().state==='running');
+    await agent.ok('list_pages');
+    await tab.close();
     await popup.close();
   });
 
@@ -885,6 +1156,7 @@ try {
     await a.close();
   });
 
+  }
   await step('remove from the installed copy leaves nothing behind', async () => {
     agent.stop();
     await until('hosts exit', () => !state('bridge.json'));
@@ -914,6 +1186,7 @@ try {
   failure = error;
   console.error('FAIL', error);
 } finally {
+  if(desk){desk.kill();writeFileSync(join(work,'controller-log.txt'),deskLog)}
   muse?.close();
   for (const client of agents) client.stop();
   for (const context of open) await context.close().catch(() => {});
@@ -921,7 +1194,7 @@ try {
     await until('fixture processes exit', () => !agents.size && !state('bridge.json'), 5000).catch(() => {});
     run(exe, ['remove', '--root', root, '--json']);
   }
-  server.close();
+  server.close();denied.close();
   const left = registration();
   if (left.status === 0 && left.stdout.includes(join(root, 'host.json'))) run('reg', ['delete', regKey, '/f']);
   const receipt = { host, passed, failed: failure ? String(failure.stack || failure) : null,

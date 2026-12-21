@@ -14,24 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SOURCE: &str = include_str!("Desktop.cs");
-const OVERLAY: &str = include_str!("Overlay.cs");
-/// Embedded in the helper as a resource: the approved Keebzy wordmark.
-const WORDMARK: (&str, &[u8]) = (
-    "KeebzyWordmark.png",
-    include_bytes!("../extension/keebzy-wordmark.png"),
-);
-/// Embedded in the helper as resources: Inter, SIL Open Font License 1.1.
-const FONTS: [(&str, &[u8]); 2] = [
-    (
-        "Inter-Regular.ttf",
-        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    ),
-    (
-        "Inter-SemiBold.ttf",
-        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    ),
-];
+const BINARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/KeebzyDesktop.exe"));
 pub const HELPER: &str = "KeebzyDesktop.exe";
 
 fn framework() -> PathBuf {
@@ -39,9 +22,10 @@ fn framework() -> PathBuf {
         .join(r"Microsoft.NET\Framework64\v4.0.30319")
 }
 pub fn available() -> bool {
-    cfg!(all(windows, target_arch = "x86_64"))
+    !BINARY.is_empty()
+        && cfg!(all(windows, target_arch = "x86_64"))
         && [
-            "csc.exe",
+            "System.Drawing.dll",
             "WPF/UIAutomationClient.dll",
             "WPF/UIAutomationTypes.dll",
             "WPF/WindowsBase.dll",
@@ -52,60 +36,22 @@ pub fn available() -> bool {
         .all(|name| framework().join(name).is_file())
 }
 
+pub fn payload() -> io::Result<&'static [u8]> {
+    if !available() {
+        return Err(io::Error::other("desktop_unavailable"));
+    }
+    Ok(BINARY)
+}
 pub fn build(root: &Path) -> io::Result<String> {
-    let dir = framework();
-    let src = root.join("state").join("Desktop.cs");
-    let overlay = root.join("state").join("Overlay.cs");
+    if !available() {
+        return Err(io::Error::other("desktop_unavailable"));
+    }
     let exe = root.join(HELPER);
-    fs::write(&src, SOURCE)?;
-    fs::write(&overlay, OVERLAY)?;
-    let mut resources: Vec<(&str, PathBuf)> = Vec::new();
-    for (name, bytes) in FONTS.iter() {
-        let path = root.join("state").join(name);
-        fs::write(&path, bytes)?;
-        resources.push((*name, path));
+    fs::write(&exe, BINARY)?;
+    if fs::read(exe)? != BINARY {
+        return Err(io::Error::other("desktop_copy_failed"));
     }
-    let mark = root.join("state").join(WORDMARK.0);
-    fs::write(&mark, WORDMARK.1)?;
-    resources.push((WORDMARK.0, mark));
-    let mut compiler = Command::new(dir.join("csc.exe"));
-    compiler.args([
-        "/nologo",
-        "/target:winexe",
-        "/optimize+",
-        "/platform:x64",
-        "/r:System.Drawing.dll",
-        "/r:System.Windows.Forms.dll",
-        "/r:System.Web.Extensions.dll",
-    ]);
-    for reference in [
-        "UIAutomationClient.dll",
-        "UIAutomationTypes.dll",
-        "WindowsBase.dll",
-    ] {
-        compiler.arg(format!("/r:{}", dir.join("WPF").join(reference).display()));
-    }
-    for (name, path) in &resources {
-        compiler.arg(format!("/resource:{},{}", path.display(), name));
-    }
-    let output = compiler
-        .arg(format!("/out:{}", exe.display()))
-        .arg(&src)
-        .arg(&overlay)
-        .output()?;
-    fs::remove_file(src)?;
-    fs::remove_file(overlay)?;
-    for (_, path) in resources {
-        fs::remove_file(path)?;
-    }
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "desktop compilation failed: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(state::sha256_hex(&fs::read(exe)?))
+    Ok(state::sha256_hex(BINARY))
 }
 
 /// The overlay runs from the helper and exits by itself a few seconds after
@@ -124,7 +70,7 @@ pub fn wait_until_free(root: &Path) {
 pub fn verified(root: &Root) -> bool {
     let Ok(cfg) = root.config() else { return false };
     fs::read(root.file(HELPER))
-        .is_ok_and(|bytes| cfg["desktop_sha256"] == state::sha256_hex(&bytes))
+        .is_ok_and(|bytes| bytes == BINARY && cfg["desktop_sha256"] == state::sha256_hex(BINARY))
 }
 
 pub struct Desktop {
@@ -203,9 +149,9 @@ impl Desktop {
         let revision = self.monitor.revision;
         let write = matches!(
             name,
-            "desktop_action" | "desktop_fill" | "focus_window" | "press_key"
+            "desktop_action" | "desktop_fill" | "focus_window" | "press_key" | "clipboard_write"
         );
-        let input = matches!(name, "desktop_action" | "desktop_fill" | "press_key");
+        let input = write;
         if self.monitor.enabled() && write {
             // Preflight refused before sending anything. Preserve the helper's
             // current window tokens for a fresh control observation.
@@ -219,6 +165,7 @@ impl Desktop {
             }
         }
         let request = json!({"client":client,"op":name,"args":args,"epoch":epoch,
+            "color":crate::colors::effective_color(root,client),
             "check_peer":self.monitor.enabled(),"protected":self.protected});
         let uncertain = if input {
             "desktop_interrupted: check the window. An action may have happened. Never replay it."
@@ -232,7 +179,11 @@ impl Desktop {
             return Err("request_cancelled".into());
         }
         writeln!(self.proc.stdin.as_mut().unwrap(), "{request}").map_err(|_| uncertain)?;
-        let deadline = Instant::now() + Duration::from_secs(if input { 55 } else { 15 });
+        let mut budget = Duration::from_secs(if input { 55 } else { 15 });
+        if let Some(end) = args["deadlineMs"].as_u64() {
+            budget = budget.min(Duration::from_millis(end.saturating_sub(state::now_ms())));
+        }
+        let deadline = Instant::now() + budget;
         loop {
             let reply = self.replies.recv_timeout(Duration::from_millis(60));
             if cancel.load(Ordering::Acquire) {

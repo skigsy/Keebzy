@@ -63,11 +63,9 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     };
     let done = json({
         let mut cmd = cli();
-        cmd.args(["install", "browser", "--root"]).arg(&root).args([
-            "--host-name",
-            &host,
-            "--json",
-        ]);
+        cmd.args(["install", "browser", "--profile", "managed", "--root"])
+            .arg(&root)
+            .args(["--host-name", &host, "--json"]);
         cmd
     });
     assert_eq!(done["installed"], true);
@@ -76,6 +74,13 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     fs::write(root.join("state/pairing.json"), pairing).unwrap();
     fs::write(root.join("state/control.json"), control).unwrap();
     fs::write(root.join("state/keep.txt"), "preserved").unwrap();
+    json({
+        let mut cmd = cli();
+        cmd.args(["config", "set", "blocked-sites", "blocked.test", "--root"])
+            .arg(&root)
+            .arg("--json");
+        cmd
+    });
     let receipt_before: Value =
         serde_json::from_slice(&fs::read(root.join("receipt.json")).unwrap()).unwrap();
 
@@ -104,6 +109,13 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     let config: Value =
         serde_json::from_slice(&fs::read(root.join("keebzy.json")).unwrap()).unwrap();
     assert_eq!(config["yield_to"], "muse");
+    assert_eq!(config["profile"], "managed");
+    let extension: Value =
+        serde_json::from_slice(&fs::read(root.join("extension/config.json")).unwrap()).unwrap();
+    assert_eq!(
+        extension["blocked_sites"],
+        serde_json::json!(["blocked.test"])
+    );
     assert_eq!(config["routes"], serde_json::json!(["browser"]));
     let receipt_after: Value =
         serde_json::from_slice(&fs::read(root.join("receipt.json")).unwrap()).unwrap();
@@ -336,4 +348,29 @@ fn client_adapters_back_up_and_reverse_their_edits() {
         settings["permissions"]["allow"],
         serde_json::json!(["Read", "mcp__keebzy"])
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_preserves_receipt_during_repeated_upgrades() {
+    let dir = work("desktop-lifecycle");
+    let root = dir.join("install");
+    let invoke = |args: &[&str]| {
+        let mut cmd = cli();
+        cmd.args(args).arg("--root").arg(&root).arg("--json");
+        json(cmd)
+    };
+    invoke(&["install", "desktop"]);
+    let original = fs::read(root.join("KeebzyDesktop.exe")).unwrap();
+    invoke(&["config", "set", "protected-apps", "Example.EXE"]);
+    assert_eq!(
+        invoke(&["config"])["protected_apps"],
+        serde_json::json!(["example"])
+    );
+    for _ in 0..2 {
+        assert_eq!(invoke(&["upgrade"])["upgraded"], true);
+        assert_eq!(fs::read(root.join("KeebzyDesktop.exe")).unwrap(), original);
+    }
+    assert_eq!(invoke(&["remove"])["removed"], true);
+    assert!(!root.exists());
 }

@@ -1,5 +1,5 @@
 // One owner surface per active desktop conversation. The Rust parent owns
-// its lifetime. All writes require a current observation and one local choice.
+// its lifetime. Plain-text clipboard writes never grant permission to paste.
 using System;
 using System.IO;
 using System.Linq;
@@ -114,7 +114,7 @@ class Owner : Form {
     readonly Stopwatch clock=Stopwatch.StartNew();
     readonly ManualResetEvent decision=new ManualResetEvent(false);
     readonly Marker marker=new Marker();
-    volatile bool permitted, asking, active, localStop;
+    volatile bool permitted, asking, active, localStop, canLease;
     long hideAt,askAt,leaseUntil;
     int slot, answer;
     float uiScale=1f;
@@ -190,9 +190,9 @@ class Owner : Form {
                 long left=ReviewMs-(clock.ElapsedMilliseconds-askAt);
                 if(left<=0){Answer(DecideDeny);}
                 else{
-                    if(clock.ElapsedMilliseconds-askAt>=450&&!allow.Enabled){allow.Enabled=lease.Enabled=true;}
+                    if(clock.ElapsedMilliseconds-askAt>=450&&!allow.Enabled){allow.Enabled=true;lease.Enabled=canLease;}
                     if(testDecision!=null&&clock.ElapsedMilliseconds-askAt>180){
-                        Answer(testDecision=="lease"?DecideLease:testDecision=="approve"?DecideOnce:DecideDeny);
+                        Answer(testDecision=="lease"&&canLease?DecideLease:testDecision=="approve"||testDecision=="lease"?DecideOnce:DecideDeny);
                     }
                     if(asking)countdown.Text="Expires in "+((left+999)/1000)+"s";
                 }
@@ -219,7 +219,7 @@ class Owner : Form {
         base.OnKeyDown(e);
         if(!asking)return;
         if(e.KeyCode==Keys.Y){Answer(DecideOnce);e.Handled=true;}
-        else if(e.KeyCode==Keys.L){Answer(DecideLease);e.Handled=true;}
+        else if(e.KeyCode==Keys.L&&canLease){Answer(DecideLease);e.Handled=true;}
         else if(e.KeyCode==Keys.N){Answer(DecideDeny);e.Handled=true;}
     }
     protected override void OnPaint(PaintEventArgs e){
@@ -312,7 +312,9 @@ class Owner : Form {
         Invoke((Action)(()=>{
             if(localStop){decision.Set();return;}
             title.Text="Allow action?  ·  "+agent;detail.Text=what;
+            canLease=leaseEligible;
             LayoutBar(true);
+            lease.Visible=canLease;
             marker.PointAt(bounds,window);
             askAt=clock.ElapsedMilliseconds;asking=true;
             allow.Enabled=lease.Enabled=false;deny.Enabled=true;
@@ -325,7 +327,7 @@ class Owner : Form {
         }
         Guard(epoch);
         int decided=answer;
-        if(decided==DecideLease){leaseUntil=clock.ElapsedMilliseconds+LeaseMs;permitted=true;}
+        if(decided==DecideLease&&leaseEligible){leaseUntil=clock.ElapsedMilliseconds+LeaseMs;permitted=true;}
         else if(decided==DecideOnce){permitted=true;}
         return permitted&&!localStop;
     }
@@ -356,8 +358,10 @@ class Owner : Form {
                 Invoke((Action)(()=>{
                     localStop=false;active=true;shownEpoch=epoch;pulse.Start();
                     LayoutBar(false);KeepFrame();
+                    marker.Agent=(string)q["client"];
+                    marker.Ink=Overlay.AgentInk(q["color"] as string);
                     agent=(slot+1)+"  ·  "+(string)q["client"];
-                    title.Text=agent+"  ·  "+(op=="list_windows"?"Finding windows":op=="get_window_state"?"Reading window":op=="screenshot"?"Capturing window":op=="focus_window"?"Focusing window":op=="press_key"?"Sending keys":op=="desktop_fill"?"Filling fields":"Reviewing action");
+                    title.Text=agent+"  ·  "+(op=="list_windows"?"Finding windows":op=="get_window_state"?"Reading window":op=="screenshot"?"Capturing window":op=="clipboard_write"?"Writing plain text to clipboard":op=="focus_window"?"Focusing window":op=="press_key"?"Sending keys":op=="desktop_fill"?"Filling fields":"Reviewing action");
                     Refresh();
                 }));
                 Check(epoch);
@@ -384,11 +388,13 @@ class Owner : Form {
         Application.EnableVisualStyles();
         if(args.Length==2&&args[0]=="--overlay"){Overlay.Run(args[1]);return;}
         string testMode=null;
+#if KEEBZY_FIXTURE
         foreach(string arg in args){
             if(arg=="--test-auto-approve")testMode="approve";
             else if(arg=="--test-auto-lease")testMode="lease";
             else if(arg=="--test-auto-deny")testMode="deny";
         }
+#endif
         // A WinExe has pipes but no console code page.
         var utf8=new UTF8Encoding(false);
         Console.SetIn(new StreamReader(Console.OpenStandardInput(),utf8));
@@ -409,10 +415,12 @@ sealed class Marker : Form {
     readonly Stopwatch clock=Stopwatch.StartNew();
     IntPtr target;
     Point point;
+    internal string Agent="Agent";
+    internal Color Ink=Color.Gold;
     public Marker(){
         Text="Keebzy";ShowInTaskbar=false;TopMost=true;DoubleBuffered=true;
         FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;
-        BackColor=TransparencyKey=Color.Magenta;ClientSize=new Size(60,60);
+        BackColor=TransparencyKey=Color.Magenta;ClientSize=new Size(205,76);
     }
     public void PointAt(System.Windows.Rect r,IntPtr window){
         if(r.IsEmpty||r.Width<2||r.Height<2)return;
@@ -426,11 +434,18 @@ sealed class Marker : Form {
         if(GetAncestor(WindowFromPoint(point),2)!=target){Hide();return;}
         var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
         float p=SystemInformation.IsMenuAnimationEnabled?(float)Math.Sin(clock.ElapsedMilliseconds/410.0):0;
+        using(var background=new SolidBrush(Ink))
+        using(var font=Fonts.Points(9,true)){
+            int width=Math.Min(144,TextRenderer.MeasureText(Agent,font).Width+14);
+            g.FillRectangle(background,43,43,width,24);
+            TextRenderer.DrawText(g,Agent,font,new Rectangle(48,43,width-10,24),Color.FromArgb(21,20,27),
+                TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+        }
         g.TranslateTransform(16+p,16+p);g.ScaleTransform(1.28f,1.28f);
         using(var arrow=ArrowShape())
-        using(var fill=new LinearGradientBrush(new Rectangle(0,0,19,21),Color.Ivory,Color.FromArgb(230,176,82),65))
+        using(var fill=new LinearGradientBrush(new Rectangle(0,0,19,21),Color.Ivory,Ink,65))
         using(var outline=new Pen(Color.FromArgb(68,47,18),1.3f)){
-            for(int i=6;i>0;i--)using(var halo=new Pen(Color.FromArgb(16,255,206,103),i*2)){
+            for(int i=6;i>0;i--)using(var halo=new Pen(Color.FromArgb(22,Ink),i*2)){
                 halo.LineJoin=LineJoin.Round;g.DrawPath(halo,arrow);
             }
             g.FillPath(fill,arrow);g.DrawPath(outline,arrow);
@@ -467,6 +482,10 @@ sealed class DesktopDriver {
     [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")]static extern IntPtr GetAncestor(IntPtr h,int flags);
+    [DllImport("kernel32.dll")]static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref int length);
+    [DllImport("kernel32.dll")]static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
+    [DllImport("user32.dll")]static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
     [DllImport("advapi32.dll")]static extern bool OpenProcessToken(IntPtr h,int access,out IntPtr token);
     [DllImport("advapi32.dll")]static extern bool GetTokenInformation(IntPtr token,int kind,out int data,int size,out int read);
     [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);
@@ -496,12 +515,11 @@ sealed class DesktopDriver {
         public Dictionary<string,Target> controls=new Dictionary<string,Target>();
         public string generation="";
         public long observed;
+        public bool truncated;
     }
     sealed class KeyStep { public ushort vk; public bool extended; public bool modifier; }
     readonly Dictionary<string,Window> windows=new Dictionary<string,Window>();
     readonly Dictionary<string,Observation> observations=new Dictionary<string,Observation>();
-    static readonly HashSet<string> builtinProtected=new HashSet<string>(new[]{"keebzydesktop","credentialuibroker","consent","logonui","lockapp","winlogon"});
-    static readonly HashSet<string> passwordApps=new HashSet<string>(new[]{"1password","keepass","keepassxc","bitwarden","dashlane","nordpass","roboform","protonpass","lastpass","keeper","enpass","keepersecurity"});
     static readonly HashSet<string> shellClasses=new HashSet<string>(new[]{"Progman","WorkerW","Shell_TrayWnd","Shell_SecondaryTrayWnd","TaskListThumbnailWnd","ForegroundStaging","MultitaskingViewFrame","tooltips_class32","IME","MSCTFIME UI","ApplicationFrameInputSinkWindow","Windows.UI.Core.CoreWindow"});
     static HashSet<string> configuredProtected=null;
     public void SetProtected(object value){
@@ -514,8 +532,8 @@ sealed class DesktopDriver {
     static bool IsProtected(string app){
         if(String.IsNullOrEmpty(app))return true;
         string lower=app.ToLowerInvariant();
-        if(builtinProtected.Contains(lower))return true;
-        return (configuredProtected??passwordApps).Contains(lower);
+        if(Protection.builtinProtected.Contains(lower))return true;
+        return Protection.passwordApps.Contains(lower)||(configuredProtected!=null&&configuredProtected.Contains(lower));
     }
     // One conservative invalidation barrier per installation. Even if a UIA
     // provider reuses an element ID, a competing write retires this observation.
@@ -542,6 +560,33 @@ sealed class DesktopDriver {
             if(token=="pin"||token=="pins")return true;
         return false;
     }
+    // Never open a target for VM access. Bind name, token and start time to one handle.
+    static string Image(IntPtr process){
+        int size=32768;
+        var path=new StringBuilder(size);
+        if(!QueryFullProcessImageName(process,0,path,ref size))return null;
+        return Path.GetFileNameWithoutExtension(path.ToString());
+    }
+    static void CheckCapture(){
+        // A configured list extends the mandatory capture denylist. Never send
+        // another window's pixels, even if it appears between these checks.
+        bool clear=EnumWindows((h,_)=>{
+            if(!IsWindowVisible(h)||IsIconic(h))return true;
+            int pid;
+            if(GetWindowThreadProcessId(h,out pid)==0)return false;
+            if(pid==Process.GetCurrentProcess().Id)return true;
+            var process=OpenProcess(0x1000,false,pid);
+            if(process==IntPtr.Zero)return false;
+            try{
+                var name=Image(process);
+                int current;
+                return name!=null&&GetWindowThreadProcessId(h,out current)!=0&&current==pid&&
+                    !Protection.passwordApps.Contains(name.ToLowerInvariant())&&
+                    (configuredProtected==null||!configuredProtected.Contains(name.ToLowerInvariant()));
+            }catch{return false;}finally{CloseHandle(process);}
+        },IntPtr.Zero);
+        if(!clear)throw new Exception("sensitive_desktop");
+    }
     static Window Read(IntPtr h){
         int pid;var name=new StringBuilder(512);var cls=new StringBuilder(256);
         if(!IsWindowVisible(h)||GetWindowThreadProcessId(h,out pid)==0)return null;
@@ -550,22 +595,22 @@ sealed class DesktopDriver {
         if(shellClasses.Contains(cls.ToString()))return null;
         string title=length>0?name.ToString():"";
         var w=new Window{handle=h,pid=pid,title=Clean(title),denied="access_denied"};
+        var process=OpenProcess(0x1000,false,pid);
+        if(process==IntPtr.Zero)return w;
         try{
-            using(var p=Process.GetProcessById(pid)){
-                w.app=p.ProcessName;
-                if(IsProtected(w.app)){
-                    w.denied="protected_window";return w;
-                }
-                w.born=p.StartTime.ToFileTimeUtc();
-                IntPtr token;
-                if(!OpenProcessToken(p.Handle,8,out token))return w;
-                try{
-                    int elevated,size;
-                    if(!GetTokenInformation(token,20,out elevated,4,out size))return w;
-                    w.denied=elevated==0?null:"elevated_window";
-                }finally{CloseHandle(token);}
-            }
-        }catch{}
+            w.app=Image(process);
+            if(IsProtected(w.app)){w.denied="protected_window";return w;}
+            long exited,kernel,user;
+            if(!GetProcessTimes(process,out w.born,out exited,out kernel,out user)||exited!=0)return w;
+            IntPtr token;
+            if(!OpenProcessToken(process,8,out token))return w;
+            try{
+                int elevated,size,current;
+                if(!GetTokenInformation(token,20,out elevated,4,out size))return w;
+                if(GetWindowThreadProcessId(h,out current)==0||current!=pid)return w;
+                w.denied=elevated==0?null:"elevated_window";
+            }finally{CloseHandle(token);}
+        }catch{w.denied="access_denied";}finally{CloseHandle(process);}
         return w;
     }
     Window Validate(string token){
@@ -622,15 +667,67 @@ sealed class DesktopDriver {
             },IntPtr.Zero);
             return new {windows=items};
         }
+        if(op=="clipboard_write"){
+            // Never infer a format or fall back to reading the owner's clipboard.
+            string text=Arg(args,"text");
+            if(args.Count!=1||text.Length==0||text.Length>100000||text.Contains("\0"))
+                throw new Exception("invalid_arguments");
+            using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
+                try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
+                try{
+                    string generation=Generation();
+                    if(!observations.Values.Any(o=>o.generation==generation&&DateTime.UtcNow.Ticks-o.observed<=TimeSpan.TicksPerMinute))
+                        throw new Exception("observe_windows_first");
+                    owner.CheckPeer();
+                    owner.Check(epoch);
+                    File.WriteAllText(barrier,Token());
+                    observations.Clear();
+                    owner.Check(epoch);
+#if KEEBZY_FIXTURE
+                    // The unattended suite must never touch the system clipboard.
+                    return new {written=true,fixture=true};
+#else
+                    // Windows Forms clipboard operations require STA. Keep the
+                    // owner UI responsive and never retry an uncertain write.
+                    bool written=false;
+                    var writer=new Thread(()=>{
+                        try{
+                            var data=new DataObject();
+                            data.SetData(DataFormats.UnicodeText,false,text);
+                            data.SetData("ExcludeClipboardContentFromMonitorProcessing",false,new MemoryStream(new byte[4]));
+                            data.SetData("CanIncludeInClipboardHistory",false,new MemoryStream(new byte[4]));
+                            data.SetData("CanUploadToCloudClipboard",false,new MemoryStream(new byte[4]));
+                            owner.Check(epoch);
+                            Clipboard.SetDataObject(data,true,0,0);
+                            written=true;
+                        }catch{}
+                    }){IsBackground=true};
+                    writer.SetApartmentState(ApartmentState.STA);
+                    writer.Start();
+                    if(!writer.Join(3000))Environment.Exit(4);
+                    if(!written)throw new Exception("clipboard_uncertain: never repeat the write");
+                    return new {written=true};
+#endif
+                }finally{gate.ReleaseMutex();}
+            }
+        }
         var key=Arg(args,"window");
         var win=Validate(key);
         if(op=="get_window_state")return Observe(key,win,epoch);
         if(op=="focus_window"){
-            owner.Check(epoch);
-            if(IsIconic(win.handle))ShowWindow(win.handle,9);
-            SetForegroundWindow(win.handle);BringWindowToTop(win.handle);
-            System.Threading.Thread.Sleep(40);
-            return new {window=key,app=win.app,title=win.title,foreground=GetForegroundWindow()==win.handle};
+            using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
+                try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
+                try{
+                    Validate(key);owner.CheckPeer();owner.Check(epoch);
+                    File.WriteAllText(barrier,Token());observations.Clear();
+                    if(IsIconic(win.handle))ShowWindow(win.handle,9);
+                    Validate(key);owner.CheckPeer();owner.Check(epoch);
+                    SetForegroundWindow(win.handle);
+                    System.Threading.Thread.Sleep(40);
+                    Validate(key);owner.CheckPeer();owner.Check(epoch);
+                    return new {window=key,app=win.app,title=win.title,foreground=GetForegroundWindow()==win.handle};
+                }finally{gate.ReleaseMutex();}
+            }
         }
         if(op=="screenshot"){
             owner.Check(epoch);
@@ -640,9 +737,23 @@ sealed class DesktopDriver {
             if(width>8000||height>8000)throw new Exception("window_unavailable");
             using(var bmp=new Bitmap(width,height))
             using(var g=Graphics.FromImage(bmp)){
-                g.CopyFromScreen(r.Left,r.Top,0,0,new Size(width,height),CopyPixelOperation.SourceCopy);
+                var before=Generation();
+                CheckCapture();Validate(key);owner.Check(epoch);
+                var dc=g.GetHdc();
+                try{
+                    if(!PrintWindow(win.handle,dc,2))throw new Exception("window_unavailable");
+                }finally{g.ReleaseHdc(dc);}
                 using(var ms=new MemoryStream()){
+                    // Some GPU windows claim success but return a uniform/empty surface.
+                    bool painted=false;
+                    int first=bmp.GetPixel(0,0).ToArgb()&0xffffff;
+                    for(int y=0;y<height&&!painted;y+=Math.Max(1,height/128))
+                        for(int x=0;x<width;x+=Math.Max(1,width/128))
+                            if((bmp.GetPixel(x,y).ToArgb()&0xffffff)!=first){painted=true;break;}
+                    if(!painted)throw new Exception("window_unavailable");
                     bmp.Save(ms,ImageFormat.Png);
+                    if(before!=Generation())throw new Exception(WindowChanged);
+                    Validate(key);CheckCapture();owner.Check(epoch);
                     return new {window=key,app=win.app,title=win.title,width=width,height=height,image=Convert.ToBase64String(ms.ToArray())};
                 }
             }
@@ -660,7 +771,7 @@ sealed class DesktopDriver {
                 if(GetForegroundWindow()!=win.handle)
                     throw new Exception("foreground_changed: No input sent. Observe the intended window again.");
             };
-            if(!owner.Review("Send keys "+keySpec+" in "+win.app+" · "+win.title,epoch,HandleBounds(win.handle),win.handle,keyWindow,true))
+            if(!owner.Review("Send keys "+keySpec+" in "+win.app+" · "+win.title,epoch,HandleBounds(win.handle),win.handle,keyWindow,!keys.Any(k=>k.modifier)))
                 throw new Exception("owner_declined");
             using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
                 try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
@@ -687,6 +798,17 @@ sealed class DesktopDriver {
             target=new Target{el=rootEl,label=Clean(win.title),kind="Window",bounds=HandleBounds(win.handle),runtime=rootEl.GetRuntimeId(),sensitive=Sensitive(win.title)};
         }else if(!obs.controls.TryGetValue(Arg(args,"element"),out target)){
             throw new Exception("stale_element");
+        }
+        if(args.ContainsKey("deadlineMs")&&DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"]))throw new Exception("deadline_before_input");
+        bool verified=args.ContainsKey("expectedName");
+        if(verified){
+            string name=Arg(args,"expectedName"),absent=Arg(args,"expectedAbsent");
+            if(obs.truncated||target.label!=name||target.sensitive||
+               obs.controls.Values.Count(t=>t.label==name)!=1||
+               (absent!=""&&obs.controls.Values.Any(t=>t.label==absent))||
+               (action=="invoke"&&target.kind!="Button"))throw new Exception("verified_target_changed");
+            if(action=="invoke"&&!new[]{"start","next","back","continue","open","close","expand","collapse","show","hide","ready","increment","compute","calculate","preview","refresh","filter","sort","search"}.Contains(name.ToLowerInvariant()))
+                throw new Exception("single_action_required");
         }
         obs.controls.Clear();
         if(action=="set_value"){
@@ -720,20 +842,50 @@ sealed class DesktopDriver {
                 if(obs.generation!=Generation())throw new Exception("stale_element");
                 Validate(key);if(!rootScroll)CheckTarget(win,target);owner.Check(epoch);
                 owner.CheckPeer();checkFocus();
+                if(verified){
+                    // The screen may have changed while the owner was reviewing.
+                    Observe(key,Validate(key),epoch);
+                    var fresh=observations[key];
+                    observations.Remove(key);
+                    var exact=fresh.controls.Values.Where(t=>t.label==target.label).ToArray();
+                    if(fresh.truncated||fresh.generation!=obs.generation||exact.Length!=1||
+                       exact[0].sensitive||!exact[0].runtime.SequenceEqual(target.runtime)||
+                       fresh.controls.Values.Any(t=>t.label==Arg(args,"expectedAbsent")))throw new Exception("verified_target_changed");
+                    CheckTarget(win,target);owner.Check(epoch);owner.CheckPeer();checkFocus();
+                    if(!args.ContainsKey("deadlineMs")||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"]))
+                        throw new Exception("deadline_before_input");
+                }
+                var invoke=action=="invoke"?(InvokePattern)target.el.GetCurrentPattern(InvokePattern.Pattern):null;
+                var edit=action=="set_value"?(ValuePattern)target.el.GetCurrentPattern(ValuePattern.Pattern):null;
                 File.WriteAllText(barrier,Token());
+                Action beforeInput=()=>{
+                    owner.CheckPeer();owner.Check(epoch);checkFocus();
+                    if(args.ContainsKey("deadlineMs")&&DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"]))
+                        throw new ExpiredDispatch();
+                };
+                beforeInput();
                 try{
-                    if(action=="invoke")((InvokePattern)target.el.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-                    else if(action=="set_value")((ValuePattern)target.el.GetCurrentPattern(ValuePattern.Pattern)).SetValue(value);
+                    if(action=="invoke")invoke.Invoke();
+                    else if(action=="set_value"){
+                        edit.SetValue(value);
+                        if(args.ContainsKey("expectedName")){
+                            Validate(key);owner.CheckPeer();owner.Check(epoch);
+                            CheckTarget(win,target);
+                            if(!String.Equals(edit.Current.Value,value,StringComparison.Ordinal))throw new InvalidOperationException();
+                        }
+                    }
                     else if(action=="scroll"){
                         object pattern;
                         if(!target.el.TryGetCurrentPattern(ScrollPattern.Pattern,out pattern))throw new NotSupportedException();
                         var scroll=(ScrollPattern)pattern;
                         ScrollAmount horizontal=value=="left"?ScrollAmount.LargeIncrement:value=="right"?ScrollAmount.LargeDecrement:ScrollAmount.NoAmount;
                         ScrollAmount vertical=value=="up"?ScrollAmount.LargeDecrement:value=="down"?ScrollAmount.LargeIncrement:ScrollAmount.NoAmount;
+                        beforeInput();
                         scroll.Scroll(horizontal,vertical);
                     }
-                    else Physical(win,target,epoch);
-                }catch(NotSupportedException){throw new Exception("unsupported_scroll: Observe a scrollable control and try again.");}
+                    else Physical(win,target,epoch,beforeInput);
+                }catch(ExpiredDispatch){throw;}
+                catch(NotSupportedException){throw new Exception("unsupported_scroll: Observe a scrollable control and try again.");}
                 catch(InvalidOperationException){throw new Exception("unsupported_or_uncertain: observe again, never replay");}
                 catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
                 return Sent(key,epoch,null);
@@ -868,7 +1020,7 @@ sealed class DesktopDriver {
                 foreach(var entry in observations)if(entry.Value.observed<oldest){oldest=entry.Value.observed;oldestKey=entry.Key;}
                 if(oldestKey!=null)observations.Remove(oldestKey);
             }
-            observations[key]=new Observation{controls=found,generation=generation,observed=DateTime.UtcNow.Ticks};
+            observations[key]=new Observation{controls=found,generation=generation,observed=DateTime.UtcNow.Ticks,truncated=visited>=350};
             return new {window=key,app=win.app,title=win.title,elements=list,truncated=visited>=350};
     }
     // After input, let the app repaint, then observe again so the agent can
@@ -947,7 +1099,8 @@ sealed class DesktopDriver {
         }
         throw new Exception("window_changed");
     }
-    void Physical(Window w,Target t,long epoch){
+    sealed class ExpiredDispatch : Exception { public ExpiredDispatch():base("deadline_before_input"){} }
+    void Physical(Window w,Target t,long epoch,Action beforeInput){
         var r=t.bounds;
         if(r.IsEmpty||r.Width<2||r.Height<2||IsIconic(w.handle))throw new InvalidOperationException();
         var pt=new Point((int)(r.X+r.Width/2),(int)(r.Y+r.Height/2));
@@ -957,7 +1110,7 @@ sealed class DesktopDriver {
         var desktop=SystemInformation.VirtualScreen;
         var move=new Mouse{x=(int)((pt.X-desktop.Left+0.5)*65536/desktop.Width),y=(int)((pt.Y-desktop.Top+0.5)*65536/desktop.Height),flags=0xC001};
         var send=new[]{new Input{mouse=move},new Input{mouse=new Mouse{flags=2}},new Input{mouse=new Mouse{flags=4}}};
-        owner.Check(epoch);
+        beforeInput();
         if(GetForegroundWindow()!=w.handle||GetAncestor(WindowFromPoint(pt),2)!=w.handle||
            SendInput(3,send,Marshal.SizeOf(typeof(Input)))!=3)throw new InvalidOperationException();
     }

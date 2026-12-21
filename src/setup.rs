@@ -19,6 +19,7 @@ const DESKTOP_TOOLS: &[&str] = &[
     "get_window_state",
     "desktop_action",
     "desktop_fill",
+    "clipboard_write",
     "focus_window",
     "desktop_handoff",
 ];
@@ -54,6 +55,7 @@ pub const EXTENSION: &[(&str, &[u8])] = &[
 ];
 
 pub struct Options {
+    pub profile: String,
     pub yield_to: String,
     pub root: Option<PathBuf>,
     pub host: String,
@@ -70,13 +72,13 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn save(&self, root: &Path) -> io::Result<()> {
+    fn bytes(&self) -> io::Result<Vec<u8>> {
         let body = json!({"schema": 1, "host": self.host, "root_created": self.root_created,
             "dirs": self.dirs, "files": self.files, "registry": self.registry});
-        state::write_atomic(
-            &root.join("receipt.json"),
-            serde_json::to_string_pretty(&body)?.as_bytes(),
-        )
+        Ok(serde_json::to_vec_pretty(&body)?)
+    }
+    fn save(&self, root: &Path) -> io::Result<()> {
+        state::write_atomic(&root.join("receipt.json"), &self.bytes()?)
     }
 
     fn load(root: &Path) -> io::Result<Self> {
@@ -262,6 +264,7 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
         let mut routes = Vec::new();
         let mut install =
             json!({"schema":1,"mode":mode,"client":{"adapter":"generic","label":opts.label}});
+        install["profile"] = json!(opts.profile);
         install["yield_to"] = json!(opts.yield_to);
         if native {
             done.files.push(desktop::HELPER.into());
@@ -323,6 +326,7 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
     }
     Ok(json!({
         "installed": true,
+        "profile":opts.profile,
         "yield_to":opts.yield_to,
         "root": root,
         "mode":mode,
@@ -333,8 +337,91 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
     }))
 }
 
+// Keep the lifetime lock stable across atomic configuration replacements.
+// Serialize writers independently of active readers.
+fn settings_guard(root: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    opts.open(root.join("state/settings.lock"))
+}
+
+// Stage all payloads before the first replacement. Preserve originals in
+// private state until the complete transaction and registry write succeed.
+fn replace_set(
+    root: &Path,
+    items: Vec<(String, Vec<u8>)>,
+    register: Option<&str>,
+) -> io::Result<()> {
+    let stage = root
+        .join("state")
+        .join(format!("update-{}", state::random_hex(10)));
+    fs::create_dir(&stage)?;
+    let mut changed = Vec::new();
+    let result = (|| -> io::Result<()> {
+        for (i, (rel, body)) in items.iter().enumerate() {
+            let dest = root.join(rel);
+            if let Ok(m) = fs::symlink_metadata(&dest) {
+                if !m.is_file() || redirected(&m) {
+                    return Err(io::Error::other("unexpected install path"));
+                }
+                fs::copy(&dest, stage.join(format!("{i}.old")))?;
+            }
+            fs::write(stage.join(format!("{i}.new")), body)?;
+        }
+        for (i, (rel, body)) in items.iter().enumerate() {
+            let dest = root.join(rel);
+            fs::rename(stage.join(format!("{i}.new")), &dest)?;
+            changed.push(i);
+            if fs::read(dest)? != *body {
+                return Err(io::Error::other("payload verification failed"));
+            }
+        }
+        if let Some(host) = register {
+            if registry::get(host)?.is_some() {
+                return Err(io::Error::other("browser registration changed"));
+            }
+            registry::set(host, &root.join("host.json"))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        let mut incomplete = false;
+        for i in changed.into_iter().rev() {
+            let old = stage.join(format!("{i}.old"));
+            let dest = root.join(&items[i].0);
+            let restore = if old.exists() {
+                fs::rename(old, dest)
+            } else {
+                fs::remove_file(dest)
+            };
+            incomplete |= restore.is_err();
+        }
+        if incomplete {
+            return Err(io::Error::other(format!(
+                "{error}. Restore incomplete. Retained {}",
+                stage.display()
+            )));
+        }
+    }
+    let _ = fs::remove_dir_all(stage);
+    result
+}
+
 pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value, String> {
     let root = root_or_default(root)?;
+    let _guard = state::installation_guard(&root, true)
+        .map_err(|e| format!("Keebzy is still in use or inaccessible ({e})"))?;
+    // An older client still holds the config file without write sharing.
+    let _legacy = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(state::CONFIG))
+        .map_err(|e| format!("Keebzy is still in use or inaccessible ({e})"))?;
     let core = Root(root.clone());
     let mut config = core
         .config()
@@ -363,98 +450,68 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     if browser && (!valid_host(&host) || config["extension_id"] != EXTENSION_ID) {
         return Err("The install configuration is invalid. No changes made.".into());
     }
-    // An exclusive guard refuses to run while any client or browser host has
-    // the installation open. State (pairing, Stop hold, audit) is preserved.
-    let guard = crate::state::installation_guard(&root, true).map_err(|e| {
-        format!(
-            "Keebzy is still in use. Close its MCP clients and the paired browser profile, then run upgrade again. ({e})"
-        )
-    })?;
+    if receipt.registry.is_some() != browser
+        || (browser && receipt.host != host)
+        || (!native && !browser)
+    {
+        return Err("Inconsistent installation receipt. No changes made.".into());
+    }
+    let manifest = root.join("host.json");
+    let register = if browser {
+        match registry::get(&host).map_err(|e| e.to_string())? {
+            Some(found) if Path::new(&found) != manifest => {
+                return Err(
+                    "Browser host is registered to a different manifest. No changes made.".into(),
+                )
+            }
+            Some(_) => None,
+            None => Some(host.as_str()),
+        }
+    } else {
+        None
+    };
     desktop::wait_until_free(&root);
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = root.join("keebzy.exe");
     let running_here = exe.exists() && current.canonicalize().ok() == exe.canonicalize().ok();
-    let new_exe = root.join(format!("keebzy.new-{}", state::random_hex(4)));
-    let extension_dir = root.join("extension");
-    let old_files = receipt.files.clone();
-    let result = (|| -> io::Result<()> {
-        fs::copy(&current, &new_exe)?;
-        let mut files = vec!["keebzy.exe".to_owned()];
-        if native {
-            desktop::build(&root)?;
-            config["desktop_sha256"] =
-                json!(state::sha256_hex(&fs::read(root.join(desktop::HELPER))?));
-            files.push(desktop::HELPER.into());
-        }
-        if browser {
-            if !extension_dir.exists() {
-                fs::create_dir(&extension_dir)?;
-            }
-            for (name, body) in EXTENSION {
-                fs::write(extension_dir.join(name), body)?;
-                files.push(format!("extension/{name}"));
-            }
-            let ext_config = json!({"host": host, "approvalTimeoutMs": 45000});
-            fs::write(
-                extension_dir.join("config.json"),
-                ext_config.to_string().as_bytes(),
-            )?;
-            files.push("extension/config.json".into());
-            let manifest = root.join("host.json");
-            let host_json = json!({"name": host, "description": "Keebzy browser bridge",
-                "path": exe, "type": "stdio", "allowed_origins": [origin()]});
-            fs::write(
-                &manifest,
-                serde_json::to_string_pretty(&host_json)?.as_bytes(),
-            )?;
-            files.push("host.json".into());
-            match registry::get(&host)? {
-                Some(current) if Path::new(&current) != manifest.as_path() => {
-                    return Err(io::Error::other(format!(
-                        "browser host {host} is registered to a different manifest"
-                    )))
-                }
-                Some(_) => {}
-                None => registry::set(&host, &manifest)?,
-            }
-        }
-        state::write_atomic(
-            &root.join(state::CONFIG),
-            serde_json::to_string_pretty(&config)?.as_bytes(),
-        )?;
-        files.push(state::CONFIG.into());
-        if !running_here {
-            if exe.exists() {
-                fs::remove_file(&exe)?;
-            }
-            fs::rename(&new_exe, &exe)?;
-        }
-        for old in &old_files {
-            if old.starts_with("extension/") && !files.contains(old) {
-                let _ = fs::remove_file(root.join(old));
-            }
-        }
-        receipt.host = host.clone();
-        receipt.files = files;
-        receipt.dirs = if browser {
-            vec!["state".into(), "extension".into()]
-        } else {
-            vec!["state".into()]
-        };
-        receipt.registry = browser.then(|| root.join("host.json").display().to_string());
-        receipt.save(&root)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&new_exe);
-        return Err(format!("Upgrade failed; previous files kept: {error}"));
+    let mut items = Vec::new();
+    if native {
+        let bytes = desktop::payload().map_err(|e| e.to_string())?;
+        config["desktop_sha256"] = json!(state::sha256_hex(bytes));
+        items.push((desktop::HELPER.to_owned(), bytes.to_vec()));
     }
-    drop(guard);
-    let finishing = if running_here {
-        schedule_replace(&new_exe, &exe).map_err(|e| e.to_string())?;
-        true
-    } else {
-        false
-    };
+    if browser {
+        if !root.join("extension").is_dir() {
+            return Err("Extension folder missing. Restore installation first.".into());
+        }
+        for (name, bytes) in EXTENSION {
+            items.push((format!("extension/{name}"), bytes.to_vec()));
+        }
+        items.push((
+            "extension/config.json".into(),
+            json!({"host":host,"approvalTimeoutMs":45000,"blocked_sites":config["blocked_sites"]})
+                .to_string()
+                .into_bytes(),
+        ));
+        items.push(("host.json".into(),json!({"name":host,"description":"Keebzy browser bridge","path":exe,"type":"stdio","allowed_origins":[origin()]}).to_string().into_bytes()));
+    }
+    items.push((state::CONFIG.into(), config.to_string().into_bytes()));
+    receipt.files = items.iter().map(|(k, _)| k.clone()).collect();
+    receipt.files.insert(0, "keebzy.exe".into());
+    items.push((
+        "receipt.json".into(),
+        receipt.bytes().map_err(|e| e.to_string())?,
+    ));
+    // The installed CLI can repair its own payload. Only an incoming executable
+    // can supply a different version. Never schedule a delayed replacement.
+    if !running_here {
+        items.push((
+            "keebzy.exe".into(),
+            fs::read(current).map_err(|e| e.to_string())?,
+        ));
+    }
+    replace_set(&root, items, register).map_err(|e| format!("Upgrade failed. {e}"))?;
+    let finishing = false;
     Ok(json!({
         "upgraded": true,
         "root": root,
@@ -482,6 +539,10 @@ pub fn describe_upgrade(report: &Value) -> String {
 pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Value, String> {
     let root = root_or_default(root)?;
     let core = Root(root.clone());
+    let exclusive = change.as_ref().is_some_and(|(key, _)| *key == "controller");
+    let _read = state::installation_guard(&root, exclusive).map_err(|e| e.to_string())?;
+    let _writer = settings_guard(&root).map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
     let mut data = core
         .config()
         .map_err(|_| format!("No Keebzy install found at {}.", root.display()))?;
@@ -489,6 +550,8 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
         return Ok(json!({
             "root": root,
             "mode": data["mode"],
+            "controller":data.get("controller").is_some(),
+            "profile": data["profile"].as_str().unwrap_or("custom"),
             "yield_to": data["yield_to"],
             "protected_apps": data.get("protected_apps").cloned().unwrap_or(Value::Null),
             "blocked_sites": data.get("blocked_sites").cloned().unwrap_or(Value::Null),
@@ -502,10 +565,23 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
             }
             data["yield_to"] = json!(raw);
         }
+        "controller" => {
+            if data.get("controller").is_some() {
+                return Err("Controller already enrolled.".into());
+            }
+            if core.control().stopped {
+                return Err("Owner Stop is active. Enrollment refused.".into());
+            }
+            data["controller"] = json!(raw);
+            let desk = crate::authority::Desk::configured(&data)
+                .map_err(|e| e.to_string())?
+                .ok_or("Invalid controller.")?;
+            desk.signal(&crate::authority::identifier(), "status", None)?;
+        }
         "protected-apps" => {
             let list: Vec<String> = raw
                 .split(',')
-                .map(|s| s.trim().to_lowercase())
+                .map(|s| s.trim().to_lowercase().trim_end_matches(".exe").to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
             data["protected_apps"] = json!(list);
@@ -540,24 +616,25 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
                     "approvalTimeoutMs": 45000,
                     "blocked_sites": list,
                 });
-                fs::write(extension.join("config.json"), updated.to_string())
-                    .map_err(|e| e.to_string())?;
+                items.push((
+                    "extension/config.json".into(),
+                    updated.to_string().into_bytes(),
+                ));
             }
         }
-        _ => return Err("Use config set yield-to, protected-apps or blocked-sites.".into()),
+        _ => {
+            return Err(
+                "Use config set yield-to, protected-apps, blocked-sites or controller.".into(),
+            )
+        }
     }
-    state::write_atomic(
-        &root.join(state::CONFIG),
-        serde_json::to_string_pretty(&data)
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    items.push((state::CONFIG.into(), data.to_string().into_bytes()));
+    replace_set(&root, items, None).map_err(|e| e.to_string())?;
     Ok(json!({
         "updated": true,
         "key": normalized,
-        "value": data[match normalized.as_str() { "yield-to" => "yield_to", "protected-apps" => "protected_apps", _ => "blocked_sites" }],
-        "note": if normalized == "blocked-sites" { "Reload the extension in chrome://extensions to apply the new site rules." } else if normalized == "yield-to" { "Running browser hosts reload the yield-to setting automatically." } else { "New desktop conversations use the updated protected apps list." },
+        "value": data[match normalized.as_str() { "controller"=>"controller","yield-to" => "yield_to", "protected-apps" => "protected_apps", _ => "blocked_sites" }],
+        "note": if normalized=="controller" {"Restart the paired browser connection with the owner controller running."} else if normalized == "blocked-sites" { "Reload the extension in chrome://extensions to apply the new site rules." } else if normalized == "yield-to" { "Running browser hosts reload the yield-to setting automatically." } else { "New desktop conversations use the updated protected apps list." },
     }))
 }
 
@@ -571,9 +648,10 @@ pub fn describe_config(report: &Value) -> String {
         );
     }
     format!(
-        "Keebzy at {}\nMode: {}\nYield to: {}\nProtected apps: {}\nBlocked sites: {}",
+        "Keebzy at {}\nMode: {}\nProfile: {}\nYield to: {}\nProtected apps: {}\nBlocked sites: {}",
         report["root"].as_str().unwrap_or_default(),
         report["mode"],
+        report["profile"],
         report["yield_to"],
         report["protected_apps"],
         report["blocked_sites"]
@@ -691,7 +769,8 @@ pub fn describe_install(done: &Value) -> String {
          1. In the Chrome profile the agent should use, open chrome://extensions.\n\
          2. Turn on Developer mode, choose Load unpacked and select:\n   {}\n\
          3. Pin Keebzy. Its popup should say \"Connected to this profile\".\n\
-         4. Add Keebzy to your agent client. Most clients accept this MCP entry:\n   {entry}\n\
+         4. In Site access, enter a website address and choose Allow this site.\n\
+         5. Add Keebzy to your agent client. Most clients accept this MCP entry:\n   {entry}\n\
          Check the setup in PowerShell:\n   {command} verify\n\
          Remove it in PowerShell:\n   {command} remove",
         done["extension_dir"].as_str().unwrap_or_default()
@@ -817,39 +896,6 @@ pub fn describe_removal(report: &Value) -> String {
 }
 
 #[cfg(windows)]
-fn schedule_replace(replacement: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    let new = replacement.display().to_string();
-    let old = target.display().to_string();
-    for text in [&new, &old] {
-        if text.contains(['"', '%', '&', '^', '|', '<', '>', '!']) {
-            return Err(io::Error::other(
-                "The executable path needs manual replacement.",
-            ));
-        }
-    }
-    // The current process is still running this executable. Wait for it to
-    // exit, then atomically move the staged build into place. Try twice.
-    let script = format!(
-        "ping -n 3 127.0.0.1 >nul & move /y \"{new}\" \"{old}\" >nul 2>nul & if exist \"{new}\" (ping -n 2 127.0.0.1 >nul & move /y \"{new}\" \"{old}\" >nul 2>nul)"
-    );
-    Command::new("cmd.exe")
-        .args(["/d", "/s", "/c"])
-        .raw_arg(format!("\"{script}\""))
-        .creation_flags(0x0800_0000 | 0x0000_0008)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-}
-
-#[cfg(not(windows))]
-fn schedule_replace(replacement: &Path, target: &Path) -> io::Result<()> {
-    fs::rename(replacement, target)
-}
-
-#[cfg(windows)]
 fn cleanup_after_exit(root: &Path, remove_root: bool) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     let root_text = root.display().to_string();
@@ -962,7 +1008,9 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
             .unwrap_or_default();
         check(
             "extension_files",
-            stale.is_empty() && ext_config["host"] == host,
+            stale.is_empty()
+                && ext_config["host"] == host
+                && ext_config["blocked_sites"] == config["blocked_sites"],
             if stale.is_empty() {
                 format!("{EXTENSION_ID}, host {host}")
             } else {
@@ -1045,15 +1093,19 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
     }
 
     let label = config["client"]["label"].as_str().map(str::to_owned);
-    let expected_tools: Vec<String> = mcp::tools(&routes)
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(str::to_owned))
-        .collect();
+    let expected_tools: Vec<String> =
+        mcp::installed_tools(&routes, config.get("controller").is_some())
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
     match client_tools(&exe, &mcp_args(&label)) {
         Ok(found) => {
             let desktop: Vec<_> = found
                 .iter()
-                .filter(|t| DESKTOP_TOOLS.contains(&t.as_str()))
+                .filter(|t| {
+                    DESKTOP_TOOLS.contains(&t.as_str())
+                        && !(config.get("controller").is_some() && *t == "desktop_handoff")
+                })
                 .cloned()
                 .collect();
             check("client_tools", found == expected_tools, found.join(", "));

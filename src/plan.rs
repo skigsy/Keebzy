@@ -53,13 +53,20 @@ pub fn choose() -> Result<String, String> {
     }
 }
 
-pub fn cli(args: &[String], json: bool, usage: &str, yield_to: String) -> Result<(), String> {
+pub fn cli(
+    args: &[String],
+    json: bool,
+    usage: &str,
+    yield_to: String,
+    profile: &str,
+) -> Result<(), String> {
     let mode = match args {
         [] if !json => choose()?,
         [m] if matches!(m.as_str(), "browser" | "desktop" | "both") => m.clone(),
         _ => return Err(usage.into()),
     };
     let mut plan = plan(&mode);
+    plan["profile"] = json!(profile);
     plan["yield_to"] = json!(yield_to);
     let extra = match yield_to.as_str() {
         "muse" => " --yield-to muse",
@@ -83,6 +90,7 @@ pub fn cli(args: &[String], json: bool, usage: &str, yield_to: String) -> Result
     }
     if plan["browser"] == true {
         println!("  Browser extension and local bridge for one paired Chrome profile");
+        println!("  Chrome requires debugger access at install time. Ordinary actions use extension APIs. Only an explicit trusted click, trusted key or exact-tab screenshot can attach the debugger to a single observed tab. Chrome may show a debugging banner during that action.");
     }
     if plan["desktop"] == true {
         println!("  Native window observation and permissioned input");
@@ -91,7 +99,12 @@ pub fn cli(args: &[String], json: bool, usage: &str, yield_to: String) -> Result
         println!("  Explicit transfer between browser and desktop");
     }
     if plan["installable"] == true {
-        println!("Ready. Run: keebzy install {mode}{extra}");
+        let selection = if profile == "custom" {
+            String::new()
+        } else {
+            format!(" --profile {profile}")
+        };
+        println!("Ready. Run: keebzy install {mode}{selection}{extra}");
     } else {
         let missing: Vec<_> = plan["missing"]
             .as_array()
