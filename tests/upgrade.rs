@@ -238,13 +238,13 @@ fn client_adapters_back_up_and_reverse_their_edits() {
     let host = format!("keebzy_test_clients_{}", std::process::id());
     let _installed = Installed {
         root: root.clone(),
-        host,
+        host: host.clone(),
     };
     json({
         let mut cmd = cli();
         cmd.args(["install", "browser", "--root"])
             .arg(&root)
-            .args(["--json"]);
+            .args(["--host-name", &host, "--json"]);
         cmd
     });
     let config = dir.join("mcp.json");
