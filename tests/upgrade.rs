@@ -242,9 +242,11 @@ fn client_adapters_back_up_and_reverse_their_edits() {
     };
     json({
         let mut cmd = cli();
-        cmd.args(["install", "browser", "--root"])
-            .arg(&root)
-            .args(["--host-name", &host, "--json"]);
+        cmd.args(["install", "browser", "--root"]).arg(&root).args([
+            "--host-name",
+            &host,
+            "--json",
+        ]);
         cmd
     });
     let config = dir.join("mcp.json");
