@@ -5,41 +5,49 @@ const actions = {
   payment_submit: 'submit a payment form',
   commitment: 'perform a potentially consequential action',
 };
-let expiresAt = 0;
+const $ = id => document.getElementById(id);
 const actionsEl = document.querySelector('.actions');
+let expiresAt = 0;
 
 function decide(allow) {
   if (actionsEl.hidden) return;
   actionsEl.hidden = true;
-  chrome.runtime.sendMessage({ type: 'decide', id, allow });
+  chrome.runtime.sendMessage({ type:'decide', id, allow:allow && Date.now() < expiresAt });
 }
 
-chrome.runtime.sendMessage({ type: 'approval', id }).then((details) => {
-  if (!details) {
-    document.getElementById('what').textContent = 'This request has already ended.';
-    actionsEl.hidden = true;
-    document.getElementById('expires').textContent = '';
+function countdown() {
+  if (actionsEl.hidden) return;
+  const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+  $('expires').textContent = left ? `Denied in ${left}s if you wait, or immediately if you close this window.` : 'Request expired.';
+  if (!left) actionsEl.hidden = true;
+}
+
+chrome.runtime.sendMessage({ type:'approval', id }).then(details => {
+  if (!details || !details.origin || !Number.isFinite(details.expiresAt) || details.expiresAt <= Date.now()) {
+    $('what').textContent = 'This request has already ended.';
     return;
   }
-  const action = actions[details.kind] || 'take a sensitive action';
+  const agent = document.createElement('bdi');
+  agent.textContent = details.client;
+  agent.style.setProperty('--dot', details.color);
+  $('what').replaceChildren(agent, ' wants to ' + (actions[details.kind] || 'take a sensitive action') + '.');
+  $('source').textContent = details.origin;
+  $('destination').textContent = details.destination || details.origin;
+  $('sourceLabel').hidden = $('source').hidden = $('source').textContent === $('destination').textContent;
+  $('sites').hidden = false;
+  expiresAt = details.expiresAt;
   actionsEl.hidden = false;
-  document.getElementById('what').textContent = `${details.client} wants to ${action} on ${details.origin}.`;
-  expiresAt = Date.now() + (details.timeoutMs || 45000);
+  countdown();
 });
 
-for (const [button, allow] of [['allow', true], ['deny', false]]) {
-  document.getElementById(button).addEventListener('click', (event) => {
-    if (!event.isTrusted) return;
-    decide(allow);
+for (const [button, allow] of [['allow',true], ['deny',false]]) {
+  $(button).addEventListener('click', event => {
+    if (event.isTrusted) decide(allow);
   });
 }
-document.addEventListener('keydown', (event) => {
-  if (!event.isTrusted || actionsEl.hidden) return;
+document.addEventListener('keydown', event => {
+  if (!event.isTrusted || actionsEl.hidden || event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
   if (event.key === 'y' || event.key === 'Y') decide(true);
   else if (event.key === 'n' || event.key === 'N') decide(false);
 });
-setInterval(() => {
-  if (!expiresAt || actionsEl.hidden) return;
-  const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
-  document.getElementById('expires').textContent = `Closing this window or waiting ${left}s counts as Deny. Press Y to allow or N to deny.`;
-}, 250);
+setInterval(countdown, 250);

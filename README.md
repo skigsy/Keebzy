@@ -8,7 +8,7 @@
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.4.0
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.0
 
 [**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 
@@ -92,6 +92,19 @@ In [controlled Windows trials](docs/trials.md), a synthetic Chrome dialog needed
 
 ## Controls
 
+![Three active agents and Stop all](docs/media/desk.png)
+
+Open the capsule to see what each agent is doing. Click a colored dot to choose one of eight colors or return to Auto. The Chrome popup, tab group and named cursor use the same preference. Sessions with the same agent name share that choice and keep separate tabs.
+
+| Managed Windows roster | Chrome popup |
+| --- | --- |
+| ![Agent color picker](docs/media/agent-colors.png) | ![Connected Chrome profile](docs/media/chrome.png) |
+
+![Stopped with all three agents held](docs/media/stop.png)
+
+The managed desk also lets you pause one agent, inspect its routes or end a session. Resume releases only the selected scope. The next action requires a fresh observation.
+
+
 <img src="docs/media/keebzy-icon-stop.png" width="26" align="absmiddle" alt=""> **Stop every connected agent.** Click **Stop** or press **Esc** on the controlled page or while the desktop bar is visible. Keebzy blocks new actions across the installation, even after a restart or upgrade. An action already sent may finish. Check the result before choosing **Enable new work**.
 
 <img src="docs/media/keebzy-stop.png" width="100%" alt="Esc stops new Keebzy actions from Claude, Codex, Orca and T3 Code together.">
@@ -108,7 +121,7 @@ In [controlled Windows trials](docs/trials.md), a synthetic Chrome dialog needed
 
 ## Install in one prompt
 
-On Windows x64, open **KeebzySetup.exe** from a verified build. Choose browser, desktop or both. Review the plan and type `install` to confirm. Browser control requires Chrome 116+ and a separate extension pairing step. Desktop control requires an interactive, non-elevated Windows session. Use an AI app with local MCP support.
+On Windows x64, open **KeebzySetup.exe** from a verified build. Choose browser, desktop or both. Select **Install Keebzy** to confirm. The installer walks you through pairing and checks the installed tools. Browser control requires Chrome 116+ and a separate extension pairing step. Desktop control requires an interactive, non-elevated Windows session. Use an AI app with local MCP support.
 
 For source builds, follow the [prerequisites and commands](docs/reference.md). Choose a [setup profile](docs/reference.md#setup-profiles) or configure protected apps, blocked sites and controller coexistence individually.
 

@@ -1,23 +1,22 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const LABELS = {
-  list_pages: 'Listing tabs', new_page: 'Opening a tab', navigate_page: 'Navigating', take_snapshot: 'Reading page',
-  click: 'Clicking', fill: 'Filling', close_page: 'Closing tab', hover: 'Hovering', scroll: 'Scrolling',
-  go_back: 'Going back', reload_page: 'Reloading', screenshot: 'Screenshot', press_key: 'Pressing a key',
-  list_windows: 'Listing windows', get_window_state: 'Reading window', desktop_action: 'Desktop action',
-  focus_window: 'Focusing window', desktop_handoff: 'Switching route', resume_control: 'Resuming',
+  pages:'Listing tabs', open:'Opening a tab', navigate:'Navigating', snapshot:'Reading', wait:'Waiting',
+  click:'Clicking', fill:'Filling', fill_form:'Filling', append:'Typing', close:'Closing a tab', hover:'Hovering',
+  scroll:'Scrolling', back:'Going back', reload:'Reloading', screenshot:'Capturing', key:'Typing',
+  handoff:'Switching to desktop', verified:'Checking progress', finish:'Finishing',
 };
 
-// Chrome's dark-theme tab group colors, so each row matches its agent's tabs.
+// Each swatch maps to an available Chrome group color.
 const COLORS = {
-  blue: { name: 'Blue', hex: '#8ab4f8' },
-  purple: { name: 'Purple', hex: '#c58af9' },
-  cyan: { name: 'Cyan', hex: '#78d9ec' },
-  green: { name: 'Green', hex: '#81c995' },
-  orange: { name: 'Orange', hex: '#fcad70' },
-  pink: { name: 'Pink', hex: '#ff8bcb' },
-  yellow: { name: 'Yellow', hex: '#fdd663' },
-  red: { name: 'Red', hex: '#f28b82' },
+  blue: { name: 'Blue', hex: '#5ca1ff' },
+  purple: { name: 'Purple', hex: '#b689ff' },
+  cyan: { name: 'Cyan', hex: '#2bd8ee' },
+  green: { name: 'Green', hex: '#3fe0a3' },
+  orange: { name: 'Orange', hex: '#ff9855' },
+  pink: { name: 'Pink', hex: '#ff78bb' },
+  yellow: { name: 'Yellow', hex: '#ffd25c' },
+  red: { name: 'Red', hex: '#ff6c72' },
 };
 const PALETTE = Object.keys(COLORS);
 const DOTS = Object.fromEntries(PALETTE.map((color) => [color, COLORS[color].hex]));
@@ -50,10 +49,20 @@ function render() {
     : s.paired === 'this' ? 'Connected to this profile'
     : 'Another browser profile is paired with Keebzy.';
   const ready = s.connected && s.paired === 'this';
-  $('control').textContent = !ready ? '' : s.control === 'stopped' ? (s.managed?'Stopped. Resume at the Keebzy desk.':'Stopped. No agent can act until you enable new work.')
-    : s.peerBlock === 'peer_control' ? 'Another app is controlling this PC. Agents can only read.'
-    : s.peerBlock ? 'Controller status unavailable. Agents can only read.' : 'Agents can work in this profile.';
-  $('control').dataset.state = s.control;
+  const stopped = s.control === 'stopped';
+  const mixed = s.managed && s.scopedPause;
+  const restrictions = [];
+  if (ready) {
+    if (stopped) restrictions.push(s.managed ? 'Stopped. Resume at the Keebzy desk.' : 'Stopped. Resume to allow new work.');
+    else {
+      if (mixed) restrictions.push('Some agents are paused. Only resumed agents can work.');
+      if (s.peerBlock) restrictions.push(s.peerBlock === 'peer_control'
+        ? 'Another app is controlling this PC. Agents can only read.' : 'Controller status unavailable. Agents can only read.');
+    }
+  }
+  $('control').textContent = restrictions.join(' ');
+  $('link').parentElement.dataset.state = !ready ? 'waiting' : stopped ? 'stopped' :
+    mixed || s.peerBlock ? 'limited' : 'running';
   const recent = ready && s.control === 'running' ? s.active : [];
   const icon = !ready ? 'review' : s.control === 'stopped' ? 'paused' : recent.length ? 'solid' : 'idle';
   if ($('orb').getAttribute('src') !== icon + '.png') $('orb').src = icon + '.png';
@@ -104,9 +113,10 @@ function render() {
       const label = document.createElement('b');
       label.textContent = a.client;
       const meta = document.createElement('em');
-      meta.textContent = (LABELS[a.method] || String(a.method || '').replace(/_/g, ' ')) + ' · ' + (a.pending ? 'in progress' : ago(a.at));
+      meta.textContent = a.pending ? 'In progress' : ago(a.at);
       const detail = document.createElement('small');
-      detail.textContent = a.target || '';
+      detail.textContent = (LABELS[a.method] || 'Chrome') + (a.target ? ' · ' + a.target : '');
+      detail.title = detail.textContent;
       info.append(label, meta, detail);
       line.append(dot, info);
       row.append(line);
@@ -162,7 +172,14 @@ function render() {
 async function refresh() {
   const s = await chrome.runtime.sendMessage({ type: 'status' });
   if (!s) return;
+  const previous = lastStatus;
   lastStatus = s;
+  // Keep swatches and focused controls stable while the owner is choosing.
+  if (previous && JSON.stringify(previous) === JSON.stringify(s)) {
+    const ages = $('last').querySelectorAll('.agent em');
+    ages.forEach((el, i) => { if (s.active[i] && !s.active[i].pending) el.textContent = ago(s.active[i].at); });
+    return;
+  }
   render();
 }
 
@@ -176,7 +193,10 @@ async function chooseColor(client, color) {
       : { type: 'resetColor', client });
     if (reply?.ok) {
       openPicker = null;
+      lastStatus = null;
       await refresh();
+      const dot = [...$('last').querySelectorAll('.dot')].find(b => b.dataset.client === client);
+      dot?.focus({preventScroll:true});
     } else {
       note('Could not save that color. Try again.');
     }

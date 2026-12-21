@@ -106,10 +106,11 @@ internal sealed partial class ControlDesk : ApplicationContext {
         fixture=test;pipe=name;state=new ControlState(Root);
         callback=Keyboard;
         var h=dispatcher.Handle;
-        panel=Window("Keebzy",574,696);
+        panel=Window("Keebzy",574,718);
         panel.FormClosing+=(o,e)=>{if(e.CloseReason==CloseReason.UserClosing){e.Cancel=true;panel.Hide();StatusWindow();}};
         Header(panel,"Keebzy");
-        summary=TextLabel(panel,"Ready",66,42,484,22,9.5f);
+        summary=TextLabel(panel,"Ready",214,21,336,26,9.5f);
+        Heading(panel,"Activity",50);
         var workCard=new CardFrame{Left=24,Top=78,Width=526,Height=104};
         work=new SessionList{Left=2,Top=2,Width=522,Height=100};
         work.Stop+=row=>{state.StopSession(row.client,row.route);if(prompt!=null)prompt.Close();};
@@ -117,39 +118,46 @@ internal sealed partial class ControlDesk : ApplicationContext {
         workCard.Controls.Add(work);
         panel.Controls.Add(workCard);
         ButtonAt(panel,"Show Work",24,194,165,Follow);
-        ButtonAt(panel,"Pause All",197,194,165,()=>Hold("stopped"));
-        ButtonAt(panel,"Resume All",370,194,180,()=>OwnerResumeAll(OwnerInput.Owner()));
-        Heading(panel,"Controls and Appearance",246);
-        Check("Ask for new sites & apps",24,280,state.settings.ask,v=>state.settings.ask=v);
-        Check("Review sensitive forms",292,280,state.settings.transfers,v=>state.settings.transfers=v);
-        Check("Reduced motion",24,324,state.settings.reducedMotion,v=>state.settings.reducedMotion=v);
-        Check("Hide floating notices",292,324,state.settings.compact,v=>state.settings.compact=v);
-        TextLabel(panel,"Edge accent",24,376,84,26,9.5f);
+        ButtonAt(panel,"Stop all",197,194,165,()=>Hold("stopped"));
+        ButtonAt(panel,"Resume all",370,194,180,()=>OwnerResumeAll(OwnerInput.Owner()));
+        Heading(panel,"Appearance",236);
+        Check("Ask for new sites and apps",24,388,state.settings.ask,v=>{state.settings.ask=v;state.PolicyChanged();});
+        Check("Review sensitive forms",292,388,state.settings.transfers,v=>{state.settings.transfers=v;state.PolicyChanged();});
+        Check("Reduced motion",24,268,state.settings.reducedMotion,v=>state.settings.reducedMotion=v);
+        Check("Hide floating notices",292,268,state.settings.compact,v=>state.settings.compact=v);
+        TextLabel(panel,"Edge accent",24,316,84,26,9.5f);
         int left=110;
         foreach(string shade in new[]{"Gold","Blue","Violet","Teal"}){
-            var choice=new AccentChoice(shade){Left=left,Top=372,Width=104,Height=30,Checked=shade==state.settings.color};
+            var choice=new AccentChoice(shade){Left=left,Top=312,Width=104,Height=30,Checked=shade==state.settings.color};
             choice.CheckedChanged+=(o,e)=>{if(choice.Checked){state.settings.color=choice.Text;state.Save();}};
             panel.Controls.Add(choice);left+=112;
         }
-        Heading(panel,"Site and App Permissions",422);
-        permissions=List(panel,456,112);
-        ButtonAt(panel,"Allow",24,580,97,()=>Decide("allow"));
-        ButtonAt(panel,"Block",128,580,97,()=>Decide("block"));
-        ButtonAt(panel,"Forget",232,580,98,()=>Decide(""));
-        ButtonAt(panel,"Copy Window Reference",337,580,213,Pick);
-        TextLabel(panel,"Esc pauses all managed activity on this PC, even when floating notices are hidden.",24,634,526,34,9);
+        Heading(panel,"Permissions",354);
+        permissions=List(panel,434,106);
+        ButtonAt(panel,"Allow",24,552,97,()=>Decide("allow"));
+        ButtonAt(panel,"Block",128,552,97,()=>Decide("block"));
+        ButtonAt(panel,"Forget",232,552,98,()=>Decide(""));
+        Heading(panel,"Advanced",598);
+        ButtonAt(panel,"Copy window reference",24,637,213,Pick);
+        TextLabel(panel,"Esc stops all agents on this PC, even with floating notices hidden.",255,630,292,48,9);
         icon=new NotifyIcon{Text="Keebzy",Icon=idleRobot,Visible=!fixture};
         var menu=DeskMenuRenderer.Create();
         DeskMenuRenderer.Item(menu,"Keebzy","\uE713",Open);
         DeskMenuRenderer.Item(menu,"Show Work","\uE7B3",Follow);
         menu.Items.Add(new ToolStripSeparator());
-        DeskMenuRenderer.Item(menu,"Pause All","\uE769",()=>Hold("stopped"));
-        DeskMenuRenderer.Item(menu,"Resume All","\uE768",()=>OwnerResumeAll(OwnerInput.Owner()));
+        DeskMenuRenderer.Item(menu,"Stop all","\uE769",()=>Hold("stopped"));
+        DeskMenuRenderer.Item(menu,"Resume all","\uE768",()=>OwnerResumeAll(OwnerInput.Owner()));
         menu.Items.Add(new ToolStripSeparator());
         DeskMenuRenderer.Item(menu,"Copy Window Reference","\uE8A7",Pick);
+        menu.Opening+=(sender,args)=>{
+            var agents=DeskProjection.Agents(state);
+            menu.Items[1].Text="Show activity · "+DeskProjection.Header(agents);
+            DeskMenuRenderer.Fit(menu);
+        };
         DeskMenuRenderer.Fit(menu);
         icon.ContextMenuStrip=menu;
         icon.MouseClick+=(o,e)=>{if(e.Button==MouseButtons.Left)Open();};
+        if(test)return; // Off-screen checks never install hooks, watch peers or listen on pipes.
         state.changed=Refresh;state.notify=ShowStatus;
         if(!test)state.askOwner=Ask;
         if(!test){muse.Start();state.peer=()=>ExternalControl.Active()?"Another controller":muse.Status;}
@@ -184,7 +192,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int key,ref int value,int size);
     static Form Window(string title,int width,int height){
         var f=new Form{Text=title,StartPosition=FormStartPosition.CenterScreen,ClientSize=new Size(width,height),
-            Font=new Font("Segoe UI",10),FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,
+            Font=DeskStyle.UiFont(10f,FontStyle.Regular,GraphicsUnit.Point),FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,
             BackColor=DeskStyle.Surface,ForeColor=DeskStyle.Text,AutoScaleDimensions=new SizeF(96,96),AutoScaleMode=AutoScaleMode.Dpi,
             AutoScroll=true};
         f.HandleCreated+=(o,e)=>{
@@ -310,7 +318,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         var routes=a.routes.Where(r=>r.stopped).ToList();
         foreach(var r in routes){
             string res=state.ResumeUnit(r.key,a.source.name+" resumed by owner");
-            if(res!="ok"){Toast(res=="approval_pending"?"Finish the open approval first":"Couldn't resume. Try Resume All.");return;}
+            if(res!="ok"){Toast(res=="approval_pending"?"Finish the open approval first":"Couldn't resume. Try Resume all.");return;}
         }
         if(a.source.resume=="message"&&!String.IsNullOrEmpty(a.thread)){
             string fam=routes.Select(r=>ControlState.Family(r.route)).Distinct().Count()>1?"all":routes[0].route;
@@ -375,7 +383,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         string thread=ControlState.Unit(key)?key.Split('|')[0]:null;
         var meta=state.Meta(thread);
         string result=state.ResumeUnit(key,(source??Sources.Unknown).name+" resumed by owner");
-        if(result!="ok"){Toast(result=="approval_pending"?"Finish the open approval first":"Couldn't resume. Try Resume All.");return;}
+        if(result!="ok"){Toast(result=="approval_pending"?"Finish the open approval first":"Couldn't resume. Try Resume all.");return;}
         source=source??Sources.Unknown;
         if(source.resume=="message"&&thread!=null){
             Toast(source.name+" resumed \u00b7 telling the thread");
@@ -394,6 +402,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
     bool dismissed;
     string dismissedFeed="",activePassiveLabel="",barHover="";
     string pillAskChoice;
+    long reviewSerial;
     readonly PresenceWindow barActions=new PresenceWindow(false,recordable:true);
     readonly RosterWindow roster=new RosterWindow();
     readonly RosterView rosterView=new RosterView();
@@ -432,18 +441,18 @@ internal sealed partial class ControlDesk : ApplicationContext {
             HideBar();
         }else if(action=="expand"){
             expanded=!expanded;drawn="";
-            if(expanded){rosterHovered=false;frozenOrder=null;rosterView.expandedKey="";}
+            if(expanded){rosterHovered=false;frozenOrder=null;rosterView.expandedKey="";rosterView.picker="";rosterView.scroll=0;}
             StatusWindow();
         }else if(action=="allow"||action=="deny"||action=="remember"){
             if(state.pending!=""){
                 if(!OwnerInput.Owner()&&!barActions.LastOwner){Toast("Needs your own mouse or keyboard");return;}
+                if(pillAskChoice!=null)return;
                 pillAskChoice=action=="allow"?"once":action=="remember"?"allow":"deny";
             }
         }else if(action=="stop"){
-            var agents=DeskProjection.Agents(state);
-            bool showPlayAll=(agents.Count>0&&agents.All(a=>a.AllStopped))||state.hold=="stopped"||state.scoped.all;
-            if(showPlayAll&&state.pending=="")OwnerResumeAll(barActions.LastOwner);
-            else Hold("stopped");
+            Hold("stopped");
+        }else if(action=="resume"&&state.pending==""&&DeskStyle.CanResume(DeskProjection.Agents(state),state.Stopped)){
+            OwnerResumeAll(barActions.LastOwner);
         }
     }
     List<AgentRow> OrderedForList(List<AgentRow> agents){
@@ -460,11 +469,22 @@ internal sealed partial class ControlDesk : ApplicationContext {
     }
     void RosterAction(RosterHit hit,bool hardware){
         var agents=OrderedForList(DeskProjection.Agents(state));
-        var a=hit.agent>=0&&hit.agent<agents.Count?agents[hit.agent]:agents.FirstOrDefault(x=>x.Key==hit.key);
+        var a=agents.FirstOrDefault(x=>x.Key==hit.key);
+        if(a==null)return;
         switch(hit.action){
+            case "palette":
+                rosterView.expandedKey="";
+                rosterView.picker=rosterView.picker==a.Key?"":a.Key;
+                Roster.Reveal(rosterView,a.Key);
+                PaintRoster();return;
+            case "color":
+                if(!hardware||rosterView.picker!=a.Key||a.ColorPreference.path!=hit.record)return;
+                if(!Crew.Choose(a.ColorPreference,hit.choice)){Toast("Color could not be saved");return;}
+                drawn="";StatusWindow();return;
             case "pick":
-                if(a==null)return;
+                rosterView.picker="";
                 rosterView.expandedKey=rosterView.expandedKey==a.Key?"":a.Key;
+                Roster.Reveal(rosterView,a.Key);
                 PaintRoster();return;
             case "pause":
                 if(a==null)return;
@@ -477,7 +497,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
             case "end":
                 OwnerEndAgent(a,hardware);return;
             case "show":
-                Follow(hit.client);return;
+                if(a.routes.Any(r=>r.client==hit.client&&r.route==hit.route&&!r.stopped))Follow(hit.client);return;
             case "open":
                 if(a==null)return;
                 Toast("Opening "+a.source.name);
@@ -488,7 +508,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
     void StatusWindow(){
         if(fixture)return;
         UpdateRunnerFrame();
-        if(state.jobs.Count==0&&state.contenders.Count==0&&state.scoped.parked.Count==0&&feedParts.Length==0&&state.pending==""){dismissed=false;expanded=false;HideBar();return;}
+        if(state.jobs.Count==0&&state.contenders.Count==0&&!state.Stopped&&feedParts.Length==0&&state.pending==""){dismissed=false;expanded=false;HideBar();return;}
         if(toast!=""&&state.Now>toastUntil){toast="";drawn="";}
         var p=Cursor.Position;
         UpdateBar(p,Screen.FromPoint(p).WorkingArea,Presence.Dpi(p));
@@ -509,10 +529,10 @@ internal sealed partial class ControlDesk : ApplicationContext {
         var agents=DeskProjection.Agents(state);
         if(agents.Count==0||agents.Count>seenAgents||agents.Any(a=>a.state=="Review")||state.pending!="")dismissed=false;
         seenAgents=agents.Count;
-        bool passive=agents.Count==0&&state.pending=="";
+        bool passive=agents.Count==0&&state.pending==""&&!state.Stopped;
         string label=passive?(feedParts.FirstOrDefault(s=>s!="Runner   /   computer_use")??""):"rows";
         if(passive&&label!=dismissedFeed&&label=="")dismissedFeed="";
-        if(label==""||(passive?label==dismissedFeed:dismissed)||state.settings.compact||
+        if(label==""||(passive?label==dismissedFeed:dismissed)||state.settings.compact||prompt!=null||
             (panel.Visible&&state.pending=="")||!Presence.DefaultDesktop()||(state.Peer!=""&&state.pending=="")){
             expanded=false;HideBar();return;
         }
@@ -546,29 +566,39 @@ internal sealed partial class ControlDesk : ApplicationContext {
             barActions.PaintPassiveActions(compactStatus,b,location,scale,hideL,hideR);
         drawn=stamp;
     }
+    internal static AgentRow Requester(ControlState state,List<AgentRow> agents){
+        var known=agents.FirstOrDefault(a=>a.source==state.pendingSource&&a.routes.Any(r=>state.deciding.StartsWith(r.client+".",StringComparison.Ordinal)));
+        return known??(state.pendingSource==null?null:new AgentRow{source=state.pendingSource,label=state.pendingSource.name});
+    }
     void PaintBar(List<AgentRow> agents,Point cursor,Rectangle rect,float dpi){
-        float scale=DeskStyle.BarScale(dpi,rect.Width);
+        bool asking=state.pending!="";
+        float scale=DeskStyle.BarScale(dpi,rect.Width,asking);
         var order=DeskProjection.BarOrder(agents);
         var size=DeskStyle.BarSize(scale,false,1);
+        if(asking){
+            int height=94+DeskStyle.TargetHeight(state.pending,DeskStyle.AskPillWidth-36,scale);
+            if((height+30)*scale>rect.Height){pillAskChoice="interrupted";HideBar();return;}
+            size=new Size((int)Math.Ceiling((DeskStyle.AskPillWidth+DeskStyle.ShadowX*2)*scale),
+                (int)Math.Ceiling((height+DeskStyle.ShadowTop+DeskStyle.ShadowBottom)*scale));
+        }
         Point? anchor=barActions.Visible?(Point?)barActions.Location:null;
         var location=DeskStyle.BarPosition(cursor,rect,size,anchor);
         barBelow=location.Y<rect.Top+rect.Height/2;
         bool cooling=Cooling;
-        bool allHeld=state.hold=="stopped"||state.scoped.all;
+        bool allHeld=DeskStyle.CanResume(agents,state.Stopped);
         string activeToast=state.Now<toastUntil?toast:"";
-        AgentRow askAgent=state.pending!=""?order.FirstOrDefault(a=>a.routes.Any(r=>state.deciding.StartsWith(r.client+".",StringComparison.Ordinal))):null;
-        string stamp=location.X+":"+location.Y+":"+size.Width+":"+size.Height+":"+expanded+":"+barBelow+":"+barHover+":"+cooling+":"+allHeld+":"+activeToast+":"+state.pending+":"+state.pendingAction+":"+
-            string.Join("|",order.Select(a=>a.label+"/"+DeskStyle.Surfaces(a)+"/"+a.state+"/"+a.title+"/"+a.detail+"/"+a.pointer+"/"+a.question+"/"+a.review));
+        AgentRow askAgent=asking?Requester(state,order):null;
+        string stamp=state.deciding+":"+state.pendingRisk+":"+(askAgent==null?"":askAgent.label)+":"+state.settings.reducedMotion+":"+location.X+":"+location.Y+":"+size.Width+":"+size.Height+":"+expanded+":"+barBelow+":"+barHover+":"+cooling+":"+allHeld+":"+activeToast+":"+state.pending+":"+state.pendingAction+":"+
+            string.Join("|",order.Select(a=>a.Key+"/"+a.ColorPreference.Color.ToArgb()+"/"+a.ColorPreference.chosen+"/"+a.label+"/"+DeskStyle.Surfaces(a)+"/"+a.state+"/"+a.title+"/"+a.detail+"/"+a.pointer+"/"+a.question+"/"+a.review+"/"+String.Join(",",a.routes.Select(r=>r.client+":"+r.activity+":"+r.active+":"+r.stopped))));
         rosterView.agents=OrderedForList(agents);rosterView.reduced=state.settings.reducedMotion;rosterView.cooling=cooling;
-        if(drawn==stamp&&barActions.Visible){PaintRoster();return;}
-        bool muse=agents.Any(a=>a.source==Sources.Muse);
+        if(drawn==stamp&&barActions.Visible)return;
+        bool muse=agents.Any(a=>a.source==Sources.Muse)||(asking&&state.pendingSource==Sources.Muse);
         Private(muse);roster.Private(muse);tip.Private(muse);
         barActions.Text="Keebzy";
-        bool allPaused=agents.Count>0&&agents.All(a=>a.AllStopped);
-        barActions.AccessibleName="Keebzy. "+string.Join(". ",order.Select(a=>a.Accessible))+". "+(allPaused||allHeld?"Resume everyone":"Pause everyone, Escape");
+        barActions.AccessibleName="Keebzy. "+(asking?state.pendingAction+" · "+state.pending+". ":"")+string.Join(". ",order.Select(a=>a.Accessible))+". "+(allHeld&&!asking?"Resume everyone":"Stop all, Escape");
         if(barBase!=null)barBase.Dispose();
         var view=new BarView{expanded=expanded,below=barBelow,allHeld=allHeld,cooling=cooling,hover=barHover,toast=activeToast,
-            askSubject=state.pending,askRisk=state.pendingRisk,askAction=state.pendingAction,askAgent=askAgent};
+            request=state.deciding+":"+reviewSerial,askSubject=state.pending,askRisk=state.pendingRisk,askAction=state.pendingAction,askAgent=askAgent};
         barBase=DeskStyle.Bar(order,scale,view);
         barAt=location;barScale=scale;barAgents=order;barTips=view.tips;barHits=view.hits;
         using(var b=(Bitmap)barBase.Clone()){
@@ -577,21 +607,24 @@ internal sealed partial class ControlDesk : ApplicationContext {
         }
         tip.Raise();
         drawn=stamp;
-        if(Crew.Animated(order,state.settings.reducedMotion))anim.Start();else anim.Stop();
+        if(!asking&&Crew.Animated(order,state.settings.reducedMotion))anim.Start();else anim.Stop();
         PaintRoster();
     }
     float Phase(){return state.Now/1000f;}
-    // Repaint only the Direction A orb + orbiting dots over the cached pill bitmap.
+    // Animate the gold rim over the cached capsule.
     void Animate(){
         if(barBase==null||!barActions.Visible||state.settings.reducedMotion){anim.Stop();return;}
+        if(rosterOpened!=0&&roster.Visible)PaintRoster();
+        if(!Crew.Animated(barAgents,false)){if(rosterOpened==0||!roster.Visible)anim.Stop();return;}
         using(var frame=(Bitmap)barBase.Clone()){
             DeskStyle.CrewInto(frame,barScale,barAgents,Phase(),false);
             barActions.PaintAt(frame,barAt);
         }
         tip.Raise();
     }
+    long rosterOpened;
     void PaintRoster(){
-        if(!expanded||barBase==null||!barActions.Visible||rosterView.agents.Count==0){
+        if(!expanded||state.pending!=""||barBase==null||!barActions.Visible||rosterView.agents.Count==0){
             if(roster.Visible)roster.Hide();
             rosterTips.Clear();ArmHover();return;
         }
@@ -602,7 +635,12 @@ internal sealed partial class ControlDesk : ApplicationContext {
             int gap=(int)Math.Round((DeskStyle.ShadowBottom+DeskStyle.ShadowTop-6)*barScale);
             var at=barBelow?new Point(rx,barAt.Y+barBase.Height-gap):new Point(rx,barAt.Y-image.Height+gap);
             roster.AccessibleName="Keebzy roster. "+DeskProjection.Header(rosterView.agents)+". "+string.Join(". ",roster.hits.Where(h=>h.name!=null).Select(h=>h.name));
-            roster.PaintAt(image,at);
+            // Fade the roster only. The Stop button never moves or waits for animation.
+            if(!roster.Visible&&!rosterView.reduced)rosterOpened=state.Now;
+            if(rosterView.reduced||state.Now-rosterOpened>=100)rosterOpened=0;
+            byte alpha=rosterOpened==0?(byte)255:(byte)Math.Min(255,150+state.Now-rosterOpened);
+            roster.PaintAt(image,at,alpha);
+            if(rosterOpened!=0)anim.Start();
             rosterAt=at;
         }
         tip.Raise();ArmHover();
@@ -685,7 +723,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         string was=phase;phase="tray";
         icon.Text=tip.Substring(0,Math.Min(62,tip.Length));
         bool needsReview=state.pending!=""||DeskProjection.Agents(state).Any(a=>!a.AllStopped&&(a.review||a.question));
-        bool anyPaused=state.hold!=""||(rows.Count>0&&rows.All(r=>r.stopped));
+        bool anyPaused=state.Stopped&&rows.All(r=>r.stopped);
         icon.Icon=needsReview?reviewIcon:anyPaused?pausedIcon:armed||feedParts.Length>0?robot:idleRobot;
         phase=was;
         StatusWindow();
@@ -755,7 +793,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         if(permissions.SelectedIndex<0&&work.Selected!=null){var fj=Latest(work.Selected);key=fj==null?"":fj.subject;}
         if(String.IsNullOrEmpty(key))return;
         if(action=="")state.settings.permissions.Remove(key);else state.settings.permissions[key]=action;
-        state.Save();
+        state.PolicyChanged();state.Save();
     }
     Work Latest(string client){
         return state.jobs.Values.Where(j=>j.client==client).OrderByDescending(j=>j.active).FirstOrDefault();
@@ -800,22 +838,30 @@ internal sealed partial class ControlDesk : ApplicationContext {
             ButtonAt(f,"Cancel",208,341,108,()=>f.Close());f.ShowDialog();
         }
     }
-    static void DecisionLayout(Form f,string subject,string risk,string action,Action<string> choose){
-        Header(f,risk=="Access"?"Access Request":"Action Approval",Presence.orbReview);
+    internal static void DecisionLayout(Form f,string subject,string risk,string action,Action<string> choose,string agent=""){
+        Header(f,risk=="Access"?"Access request":"Action approval",Presence.orbReview);
         var reason=CultureInfo.InvariantCulture.TextInfo.ToTitleCase(risk.Replace('_',' '));
-        var label=TextLabel(f,risk=="Access"?action:reason+" \u00b7 "+action,66,42,484,22,9.5f);
+        var label=TextLabel(f,(agent==""?"":agent+" · ")+(risk=="Access"?action:reason+" · "+action),66,42,484,26,9.5f);
         label.ForeColor=DeskStyle.Muted;
-        f.Controls.Add(new TargetCard(subject){Left=24,Top=82,Width=526,Height=54});
-        TextLabel(f,"This request expires after 25 seconds.",24,150,526,22,9);
-        ButtonAt(f,"Allow Once",24,194,125,()=>choose("once"));
-        if(risk=="Access")ButtonAt(f,"Remember",157,194,125,()=>choose("allow"));
-        ButtonAt(f,"Block",290,194,125,()=>choose("block"));
-        ButtonAt(f,"Decline",424,194,126,()=>choose("deny"));
+        int height=Math.Max(54,DeskStyle.TargetHeight(subject,490,1f)+28);
+        f.ClientSize=new Size(574,height+204);
+        f.Controls.Add(new TargetCard(subject){Left=24,Top=82,Width=526,Height=height});
+        TextLabel(f,"This request expires after 25 seconds.",24,height+94,526,22,9);
+        int y=height+138;
+        ButtonAt(f,"Allow Once",24,y,125,()=>choose("once"));
+        if(risk=="Access")ButtonAt(f,"Remember",157,y,125,()=>choose("allow"));
+        ButtonAt(f,"Block",290,y,125,()=>choose("block"));
+        ButtonAt(f,"Decline",424,y,126,()=>choose("deny"));
     }
     string Ask(string subject,string risk,string action){
-        // Direction A: show approvals inline in the pill when floating notices are enabled.
-        if(!state.settings.compact&&!panel.Visible&&Presence.DefaultDesktop()){
+        // Oversize targets use the scrollable approval dialog.
+        var point=Cursor.Position;
+        var available=Screen.FromPoint(point).WorkingArea;
+        float scale=DeskStyle.BarScale(Presence.Dpi(point),available.Width,true);
+        bool fits=subject.Length<=512&&(125+DeskStyle.TargetHeight(subject,DeskStyle.AskPillWidth-36,scale))*scale<available.Height;
+        if(fits&&!state.settings.compact&&!panel.Visible&&Presence.DefaultDesktop()){
             var foreground=GetForegroundWindow();
+            ++reviewSerial;
             pillAskChoice=null;
             drawn="";
             Refresh();
@@ -836,7 +882,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
         using(var timeout=new System.Windows.Forms.Timer{Interval=25000}){
             prompt=f;f.TopMost=true;
             f.Deactivate+=(o,e)=>{if(f.Visible&&answer=="dismissed"){answer="interrupted";f.Close();}};
-            DecisionLayout(f,subject,risk,action,result=>{answer=result;f.Close();});
+            var agent=Requester(state,DeskProjection.Agents(state));
+            DecisionLayout(f,subject,risk,action,result=>{answer=result;f.Close();},agent==null?"":agent.label);
             timeout.Tick+=(o,e)=>{answer="timeout";f.Close();};timeout.Start();
             try{Refresh();f.ShowDialog();}finally{prompt=null;}
         }
@@ -885,7 +932,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
                     }
                     if(result=="stopped"){if(prompt!=null)prompt.Close();}
                     if(result=="input_busy")return null;
-                    return json.Serialize(new {result,generation=state.generation,busy=state.jobs.Values.Any(v=>v.active)||state.pending!=""||state.Peer!="",mode=state.settings.color,quiet=true,reduced=state.settings.reducedMotion,compact=true,source=source.id,workstationBar=request!=null&&request.client=="workstation"&&request.route=="Desktop",desktopLease=result=="ok"&&state.HasDesktopLease(request)});
+                    return json.Serialize(new {result,generation=state.generation,inventory=request==null?null:request.inventory,scopedPause=state.Stopped,busy=state.jobs.Values.Any(v=>v.active)||state.pending!=""||state.Peer!="",mode=state.settings.color,quiet=true,reduced=state.settings.reducedMotion,compact=true,source=source.id,workstationBar=request!=null&&request.client=="workstation"&&request.route=="Desktop",desktopLease=result=="ok"&&state.HasDesktopLease(request)});
                 }));
                 if(reply!=null)break;
                 if(state.clock.ElapsedMilliseconds>deadline||!stream.IsConnected){
@@ -897,7 +944,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
             stream.Write(output,0,output.Length);stream.Flush();
         }}catch{}finally{connections.Release();}
     }    protected override void Dispose(bool disposing){
-        if(disposing){if(hook!=IntPtr.Zero)UnhookWindowsHookEx(hook);icon.Visible=false;icon.ContextMenuStrip.Dispose();icon.Dispose();robot.Dispose();idleRobot.Dispose();warning.Dispose();barActions.Dispose();compactStatus.Dispose();roster.Dispose();anim.Dispose();tip.Dispose();hover.Dispose();if(barBase!=null)barBase.Dispose();if(runnerFrame!=null)runnerFrame.Dispose();panel.Dispose();dispatcher.Dispose();timer.Dispose();}
+        if(disposing){if(hook!=IntPtr.Zero)UnhookWindowsHookEx(hook);icon.Visible=false;icon.ContextMenuStrip.Dispose();icon.Dispose();robot.Dispose();idleRobot.Dispose();pausedIcon.Dispose();reviewIcon.Dispose();warning.Dispose();barActions.Dispose();compactStatus.Dispose();roster.Dispose();anim.Dispose();tip.Dispose();hover.Dispose();if(barBase!=null)barBase.Dispose();if(runnerFrame!=null)runnerFrame.Dispose();panel.Dispose();dispatcher.Dispose();timer.Dispose();}
         base.Dispose(disposing);
     }
 }

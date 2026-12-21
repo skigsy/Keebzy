@@ -42,7 +42,8 @@ const agents = new Set();
 
 const run = (file, args) => spawnSync(file, args, { encoding: 'utf8' });
 function cli(args) {
-  const r = run(exe, args);
+  // Managed verification asks the controller directly. Use its enrolled image.
+  const r = run(args[0]==='verify' && existsSync(join(root,'keebzy.exe')) ? join(root,'keebzy.exe') : exe, args);
   assert.equal(r.status, 0, `keebzy ${args.join(' ')} failed: ${r.stderr}`);
   return JSON.parse(r.stdout);
 }
@@ -313,7 +314,11 @@ try {
       await agent.ok('list_pages');
       await agent.refused('new_page',{url:'http://127.0.0.1:9/blocked'},/blocked_target/);
       assert.equal(a.context.pages().some(p=>p.url().includes(':9/blocked')),false);
-      await redirectGuard(deniedSite);      const {pageId}=await agent.ok('new_page',{url:site+'/form?controller'});
+      await redirectGuard(deniedSite);
+      const {pageId}=await agent.ok('new_page',{url:site+'/form?controller'});
+      const listing = await agent.ok('list_pages');
+      assert.ok(listing.pages.some(p=>p.pageId===pageId));
+      assert.ok(!listing.pages.some(p=>p.url.startsWith(deniedSite+'/')));
       await agent.refused('navigate_page',{pageId,url:'http://127.0.0.1:9/blocked'},/blocked_target/);
       const snap=await agent.ok('take_snapshot',{pageId});
       const active=await a.tab('/form?controller');
@@ -440,7 +445,16 @@ try {
     const redacted = await agent.ok('take_snapshot', {pageId});
     assert.equal(redacted.controls.at(-1).value, '(hidden)');
     assert.ok(!JSON.stringify(redacted).includes('fixture-private-code'));
-    assert.match(await tab.locator('keebzy-notice .who').textContent(), /Keebzy e2e is working/);
+    assert.equal(await tab.locator('keebzy-notice .who').textContent(), 'Keebzy e2e is reading');
+    assert.match(await tab.locator('keebzy-notice button').textContent(), /^Stop all/);
+    const [ink, stroke, tagColor, badgeInk] = await tab.locator('keebzy-notice').evaluate(host => {
+      const arrow = getComputedStyle(host.shadowRoot.querySelector('svg.pointer path'));
+      const tag = getComputedStyle(host.shadowRoot.querySelector('.agent-tag'));
+      return [arrow.fill, arrow.stroke, tag.backgroundColor, tag.color];
+    });
+    assert.equal(ink,tagColor);
+    assert.equal(stroke,'rgb(255, 255, 255)');
+    assert.equal(badgeInk,'rgb(9, 14, 26)');
     assert.ok(await tab.locator('link[rel=icon][href^="data:image/png"]').count(), 'orb marks the active tab');
     assert.equal(await tab.locator('keebzy-notice .agent-tag').textContent(), 'Keebzy e2e');
     const noticeBrand = tab.locator('keebzy-notice .brand');
@@ -460,8 +474,7 @@ try {
 
   await step('random colors stay distinct while active, honor owner choices, reset and persist across reconnects', async () => {
     const palette = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
-    const hex = { blue: '#8ab4f8', purple: '#c58af9', cyan: '#78d9ec', green: '#81c995',
-      orange: '#fcad70', pink: '#ff8bcb', yellow: '#fdd663', red: '#f28b82' };
+    const hex = { blue:'#5ca1ff', purple:'#b689ff', cyan:'#2bd8ee', green:'#3fe0a3', orange:'#ff9855', pink:'#ff78bb', yellow:'#ffd25c', red:'#ff6c72' };
     const colorDir = join(root, 'state', 'colors');
     const records = () => new Map(readdirSync(colorDir).filter(f => /^[0-9a-f]{64}\.json$/.test(f)).map(f => {
       const rec = JSON.parse(readFileSync(join(colorDir, f), 'utf8'));
@@ -860,6 +873,9 @@ try {
     await twin.refused('take_snapshot', { pageId }, /tab_busy/);
     const mine = await twin.ok('new_page', { url: site + '/form?twin' });
     assert.notEqual(mine.group, other.group);
+    const twinGroups=await a.worker.evaluate(()=>chrome.tabGroups.query({}));
+    const colorOf=title=>twinGroups.find(g=>g.title===title).color;
+    assert.equal(colorOf(mine.group),colorOf(other.group),'session suffix must not fork a shared color');
     await twin.ok('close_page', { pageId: mine.pageId });
     twin.stop();
   });
@@ -915,7 +931,7 @@ try {
     await until('all ten clients visible', async () => await a.badge() === '10');
     const roster = await a.popup();
     await until('all clients listed', async () => (await roster.locator('#last b').count()) === 10);
-    assert.match(await roster.locator('#last').textContent(), /Browser client 0Filling · in progress/);
+    assert.match(await roster.locator('#last').textContent(), /Browser client 0In progressFilling · Pay/);
     assert.ok(await roster.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.KEEBZY_VISUAL) await roster.locator('main').screenshot({path:join(work,'popup.png')});
     await roster.close();
@@ -981,6 +997,8 @@ try {
     await until('approval wordmark loaded', () => approvalMark.evaluate(img => img.complete && img.naturalWidth > 0));
     assert.equal(await approval.locator('header h1').textContent(), 'Review this action');
     assert.equal(await approval.getByText('One-time permission').isVisible(), true);
+    assert.equal(await approval.locator('#destination').textContent(),site);
+    assert.match(await approval.locator('#expires').textContent(), /Denied in \d+s/);
     await approval.setViewportSize({width:440,height:300});
     assert.ok(await approval.locator('#allow').isVisible());
     if (process.env.KEEBZY_VISUAL) await approval.locator('main').screenshot({path:join(work,'review.png')});

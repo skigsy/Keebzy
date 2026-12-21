@@ -1,4 +1,49 @@
-# Windows fixture measurements
+# Windows trials for 0.5.0
+
+The same Windows PC ran three repetitions of each strategy per version, using isolated debug builds with the test harness. Each cell gives median / slowest elapsed milliseconds. All 72 checks passed. Three observations do not support a population tail estimate. Earlier runs overlapped compilation, so this table uses the paired rerun. Machine load varied.
+
+| Task | 0.4 single | 0.5 single | 0.4 verified | 0.5 verified |
+| --- | ---: | ---: | ---: | ---: |
+| Changing dialog | 1650 / 1656 | 1608 / 1622 | 945 / 982 | 1000 / 1025 |
+| Two Windows buttons | 735 / 760 | 816 / 867 | 890 / 1018 | 1249 / 1268 |
+| Grid sum | 566 / 595 | 536 / 590 | 536 / 558 | 555 / 672 |
+| Windows form | 589 / 1286 | 650 / 1357 | 650 / 1274 | 739 / 2308 |
+| Parallel tabs | 480 / 496 | 481 / 492 | 473 / 505 | 501 / 528 |
+| Chrome to Windows | 2348 / 2572 | 2766 / 3001 | 2567 / 2614 | 2836 / 3045 |
+
+Only the dialog and Windows buttons changed strategy. On 0.5.0 the dialog went from five calls and 4,210 bytes to one call and 160 bytes. Two Windows buttons took three individual calls and 5,977 bytes, or two calls and 2,162 bytes with the verified plan. Individual actions remained faster on Windows. Several Windows timings rose in this sample.
+
+Separate editor runs checked the Jspreadsheet sum and Excalidraw rectangle selection three times per build. All 12 passed. Medians went from 522 to 564 ms and 532 to 639 ms respectively. The drawing check covered tool selection only.
+
+## Automatic tool choice
+
+One uncoached Codex CLI 0.179.0 trial per task and build used identical prompts, disposable Chrome profiles and independent end-state checks. Counts include calls that failed before dispatch. These samples used an intermediate candidate before the final audit and permission changes. Timings include model time and automatic review.
+
+| Task | Version | Result | MCP calls | Seconds | Input / cached / output tokens |
+| --- | --- | --- | ---: | ---: | ---: |
+| Two fields and calculate | 0.4.0 | 204, each field once | 8 | 39.44 | 112482 / 102096 / 490 |
+| Two fields and calculate | 0.5.0 | 204, each field once | 3 | 28.06 | 96759 / 86258 / 341 |
+| Changing dialog | 0.4.0 | Timed out before input | 8 started | 125 cap | Unavailable |
+| Changing dialog | 0.5.0 | Complete, three actions | 3 | 22.46 | 80060 / 70094 / 342 |
+
+Both versions selected the batch form and verified sequence on their one eligible task each. The candidate needed no extra snapshots or repeated input. Each completed task took one client turn. Model ID and monetary cost were unavailable. This sample cannot establish adoption rates across providers. The scripted trials above measure execution only.
+
+## Release build checks
+
+With 45 tabs in a regular Chrome profile, a 0.4.0 inventory request timed out at 10,149 ms. With 0.5.0 loaded in Chrome and the native host, all 15 consecutive inventory calls returned 45 tabs. The median was 249 ms and the slowest was 617 ms. The timeout is a lower bound on the old execution time. These figures measure a single machine.
+
+A second uncoached run used release executables and the same prompts. Independent checks found exactly one write per field and one calculation, or exactly three dialog actions, in every case. Each task used one client turn. The new version used no extra snapshots. These results precede a build path redaction with unchanged runtime source.
+
+| Task | Version | MCP calls | Seconds | Input / cached / output tokens |
+| --- | --- | ---: | ---: | ---: |
+| Two fields and calculate | 0.4.0 | 5 | 30.64 | 113015 / 102885 / 411 |
+| Two fields and calculate | 0.5.0 | 3 | 23.21 | 95279 / 85151 / 342 |
+| Changing dialog | 0.4.0 | 7 | 32.19 | 140048 / 130461 / 480 |
+| Changing dialog | 0.5.0 | 3 | 25.52 | 94805 / 84892 / 340 |
+
+## Historical measurements before 0.5.0
+
+### Windows fixture measurements
 
 Development snapshot before the final dispatch checks. These are historical measurements of intermediate debug builds. Rerun against a proposed release before making performance claims.
 

@@ -417,6 +417,9 @@ downstream.on('line',line=>{
   const resolve=internal.get(msg.id);internal.delete(msg.id);resolve(msg.result);return;
  }
  if(!msg.method&&passthrough.delete(msg.id)){
+  if(route==='Cua'&&msg.result?.serverInfo){
+    msg.result.instructions="Use the enrolled Windows tools only. For a known exact title combine list_windows and observation via observe_title except during browser handoff. Verify PID, window_id and title. Reuse fresh elements. Prefer individual background actions for simple buttons. For predictable ordinary multi-field edits use run_verified with unique labels. Verify effects. Never replay uncertain input. On owner Stop end the turn. Resume only on a new explicit request, then observe again. Browser handoff requires its session on every call.";
+  }
   if(Array.isArray(msg.result?.tools))msg.result.tools=publicTools(msg.result.tools);
   const listing=route==='Cua'&&msg.result?.tools?.find(t=>t.name==='list_windows');
   if(listing?.inputSchema?.properties){

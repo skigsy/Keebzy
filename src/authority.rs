@@ -135,15 +135,79 @@ impl Desk {
         )
         .map(|_| ())
     }
+    pub fn control_status(&self) -> &'static str {
+        match self
+            .send(json!({"op":"gate","client":"keebzy-host","route":"Chrome","id":identifier()}))
+        {
+            Ok(reply) => match reply["scopedPause"].as_bool() {
+                Some(false) => "running",
+                Some(true) => "paused",
+                None => "offline",
+            },
+            Err(e) if e.starts_with("stopped:") => "stopped",
+            Err(_) => "offline",
+        }
+    }
+
+    /// One fresh, non-interactive controller decision per bounded pipe frame.
+    /// A partial reply or changed generation invalidates the entire inventory.
+    pub fn inventory(&self, stamp: &Value, sites: &[Value]) -> Option<Vec<Value>> {
+        if sites.is_empty() || sites.len() > 128 {
+            return None;
+        }
+        let mut allowed = Vec::new();
+        let mut start = 0;
+        while start < sites.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            for site in &sites[start..] {
+                let origin = site.as_str()?;
+                if origin.is_empty() || origin.len() > 512 {
+                    return None;
+                }
+                bytes += site.to_string().len() + 1;
+                if bytes > 3700 {
+                    break;
+                }
+                end += 1;
+            }
+            if end == start {
+                return None;
+            }
+            let chunk = &sites[start..end];
+            let req = json!({"op":"witness","route":"Chrome","client":stamp["client"],"id":stamp["id"],"sites":chunk,"observe":true});
+            if req.to_string().len() >= 4095 {
+                return None;
+            }
+            let reply = self.send(req).ok()?;
+            if reply["generation"] != stamp["epoch"] {
+                return None;
+            }
+            let bits = reply["inventory"].as_str()?;
+            if bits.len() != chunk.len() {
+                return None;
+            }
+            for (site, bit) in chunk.iter().zip(bits.bytes()) {
+                match bit {
+                    b'1' => allowed.push(site.clone()),
+                    b'0' => (),
+                    _ => return None,
+                }
+            }
+            start = end;
+        }
+        Some(allowed)
+    }
     pub fn enter(
         &self,
         client: &str,
         thread: Option<&str>,
         name: &str,
         observe: bool,
+        label: &str,
     ) -> Result<Lease, String> {
         let req = json!({"op":"enter","client":client,"id":identifier(),"route":"Chrome","thread":thread,
-            "action":name,"observe":observe,"input":!observe});
+            "action":name,"colorKey":crate::colors::key(label),"observe":observe,"input":!observe});
         let res = self.send(req.clone())?;
         if !res["source"]
             .as_str()

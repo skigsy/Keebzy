@@ -69,7 +69,7 @@ internal sealed class PresenceWindow : Form {
             float lx=(p.X+Origin)/ScaleFactor,ly=p.Y/ScaleFactor;
             if(PassiveMode){
                 if(lx<PassiveHideLeft||lx>PassiveHideRight||ly<ButtonTop-3||ly>ButtonTop+33){m.Result=(IntPtr)(-1);return;}
-            }else if(lx<DeskStyle.ActionsLeft||ly<ButtonTop-3||ly>ButtonTop+33){m.Result=(IntPtr)(-1);return;}
+            }else{m.Result=(IntPtr)(-1);return;}
         }
         base.WndProc(ref m);
     }
@@ -82,12 +82,18 @@ internal sealed class PresenceWindow : Form {
     protected override void OnMouseLeave(EventArgs e){
         if(hover!=""){hover="";Cursor=Cursors.Default;if(Hovered!=null)Hovered("");}
     }
+    BarHit pressed;
+    protected override void OnMouseDown(MouseEventArgs e){
+        pressed=e.Button==MouseButtons.Left?HitAt(e.Location):null;
+    }
     protected override void OnMouseUp(MouseEventArgs e){
         if(pointer||e.Button!=MouseButtons.Left||Chosen==null)return;
         LastOwner=OwnerInput.Owner();
         if(Hits.Count>0){
             var h=HitAt(e.Location);
-            if(h!=null)Chosen(h.action);
+            var down=pressed;pressed=null;
+            // Never turn a Stop press into Resume or accept a replacement approval.
+            if(h!=null&&(h.action=="stop"||down!=null&&down.action==h.action&&down.request==h.request))Chosen(h.action);
             return;
         }
         float x=(e.X+Origin)/ScaleFactor;
@@ -95,9 +101,6 @@ internal sealed class PresenceWindow : Form {
             if(x>=PassiveHideLeft&&x<PassiveHideRight)Chosen("hide");
             return;
         }
-        if(x>=DeskStyle.ExpandLeft&&x<DeskStyle.ExpandLeft+DeskStyle.ExpandWidth)Chosen("expand");
-        if(x>=DeskStyle.StopLeft&&x<DeskStyle.StopLeft+DeskStyle.StopWidth)Chosen("stop");
-        if(x>=DeskStyle.HideLeft&&x<DeskStyle.HideRight)Chosen("hide");
     }
     // One bit of window state, like Visible. Never store a position or action history.
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool SetProp(IntPtr h,string name,IntPtr value);
@@ -107,7 +110,7 @@ internal sealed class PresenceWindow : Form {
         if(!SetWindowPos(Handle,new IntPtr(-1),center.X-Width/2,center.Y-Height/2,0,0,0x11))
             Hide();
     }
-    // Direction A unified layered bar: interactive only inside hits, click-through everywhere else.
+    // Unified layered bar: interactive only inside hits, click-through everywhere else.
     public void PaintBarA(PresenceWindow unused,Bitmap image,Point location,float scale,System.Collections.Generic.List<BarHit> hits){
         PassiveMode=false;
         ScaleFactor=scale;
@@ -116,18 +119,6 @@ internal sealed class PresenceWindow : Form {
         if(hits!=null)Hits.AddRange(hits);
         if(unused!=null&&unused.Visible)unused.Hide();
         PaintAt(image,location);
-    }
-    // Keep the title click-through. Only the control region owns pointer input.
-    public void PaintActions(PresenceWindow title,Bitmap image,Point location,float scale){
-        PassiveMode=false;
-        Hits.Clear();
-        ScaleFactor=scale;
-        Origin=(int)(DeskStyle.ActionsLeft*scale);
-        ButtonTop=DeskStyle.ButtonTop((int)Math.Round(image.Height/scale));
-        using(var label=image.Clone(new Rectangle(0,0,Origin,image.Height),image.PixelFormat))
-            title.PaintAt(label,location);
-        using(var buttons=image.Clone(new Rectangle(Origin,0,image.Width-Origin,image.Height),image.PixelFormat))
-            PaintAt(buttons,new Point(location.X+Origin,location.Y));
     }
     public void PaintPassiveActions(PresenceWindow title,Bitmap image,Point location,float scale,int hideLeft,int hideRight){
         PassiveMode=true;
@@ -181,15 +172,14 @@ internal sealed class Presence : ApplicationContext {
         }
     }
     internal static readonly Bitmap wordmark=Asset("wordmark.png");
-    internal static readonly Bitmap robot=Asset("orb.png"),nib=Asset("orb.png"),defaultLogo=Asset("orb.png");
+    internal static readonly Bitmap robot=Asset("orb.png");
     internal static readonly Bitmap orbIdle=Asset("orb-idle.png")??robot,orbPaused=Asset("orb-paused.png")??robot,orbReview=Asset("orb-review.png")??robot;
     internal static Bitmap AgentRing(float scale,float pulse,Source source){
         return Companion(scale,pulse,source,false,false);
     }
-    // Luminous sculpted pearlescent-gold arrow matching cua.default's glowing living aesthetic,
-    // tinted in source accent (champagne gold for T3, pearl blue for Muse) + gold click ripples + pill tag.
+    // Keep the real pointer visible for physical input. The virtual arrow uses the same agent color.
     internal static Bitmap Companion(float scale,float pulse,Source source,bool virtualArrow,bool flip,float idlePhase=0f){
-        var color=source.accent;
+        var color=Crew.Get(source).Color;
         int side=(int)Math.Ceiling(144*scale/2)*2;
         int width=Math.Max(side,2*(int)Math.Ceiling((44+source.name.Length*12)*scale));
         var image=new Bitmap(width,side,PixelFormat.Format32bppPArgb);
@@ -206,8 +196,8 @@ internal sealed class Presence : ApplicationContext {
                     using(var fpath=new GraphicsPath()){
                         fpath.AddEllipse(-fr,-fr,fr*2,fr*2);
                         using(var fb=new PathGradientBrush(fpath)){
-                            fb.CenterColor=Color.FromArgb(fa,DeskStyle.GoldBottom);
-                            fb.SurroundColors=new[]{Color.FromArgb(0,DeskStyle.GoldBottom)};
+                            fb.CenterColor=Color.FromArgb(fa,color);
+                            fb.SurroundColors=new[]{Color.FromArgb(0,color)};
                             g.FillPath(fb,fpath);
                         }
                     }
@@ -217,7 +207,7 @@ internal sealed class Presence : ApplicationContext {
                     if(t<0||t>=1)continue;
                     float r=10+35*(1-(1-t)*(1-t));
                     int a=(int)(240*Math.Pow(1-t,1.35));
-                    Color ringCol=n==0?Color.FromArgb(207,168,92):color;
+                    Color ringCol=color;
                     using(var wave=new Pen(Color.FromArgb(a,ringCol),n==0?2.2f:1.6f))
                         g.DrawEllipse(wave,-r,-r,r*2,r*2);
                 }
@@ -249,62 +239,22 @@ internal sealed class Presence : ApplicationContext {
         }
         return image;
     }
-    // Sculpted pearlescent-gold arrow with soft multi-layer luminous aura and subtle living hover-sway.
     static void SleekArrow(Graphics g,Color accent,float idlePhase,bool clicking){
-        var st=g.Save();
-        float glowBoost=clicking?1.32f:1f;
-        if(idlePhase>0f){
-            float dx=(float)Math.Sin(idlePhase*2.1f)*1.35f;
-            float dy=(float)Math.Sin(idlePhase*4.2f)*0.85f;
-            float tilt=(float)Math.Sin(idlePhase*1.7f)*2.4f;
-            glowBoost*=0.86f+0.18f*(float)Math.Sin(idlePhase*2.6f);
-            g.TranslateTransform(dx,dy);
-            g.RotateTransform(tilt);
-        }
-        // Soft multi-layer ambient glow radiating behind the arrow body (goldish-tinted luminous aura).
-        Color glowCore=Crew.Mix(accent,Color.White,0.58f);
-        Color glowMid=Crew.Mix(accent,Color.White,0.22f);
-        float gx=7.5f,gy=9.5f;
-        float rOuter=25f*glowBoost;
-        using(var gp=new GraphicsPath()){
-            gp.AddEllipse(gx-rOuter,gy-rOuter,rOuter*2f,rOuter*2f);
-            using(var gb=new PathGradientBrush(gp)){
-                gb.CenterColor=Color.FromArgb(Math.Min(195,(int)(122*glowBoost)),glowCore);
-                gb.SurroundColors=new[]{Color.FromArgb(0,glowMid)};
-                g.FillPath(gb,gp);
+        // Animate only the glow so the tip stays on the actual input coordinate.
+        float radius=clicking?32f:25f+(idlePhase>0?(float)Math.Sin(idlePhase*2.6f):0f);
+        using(var halo=new GraphicsPath()){
+            halo.AddEllipse(8-radius,10-radius,2*radius,2*radius);
+            using(var glow=new PathGradientBrush(halo)){
+                glow.CenterColor=Color.FromArgb(155,accent);
+                glow.SurroundColors=new[]{Color.FromArgb(0,accent)};
+                g.FillPath(glow,halo);
             }
         }
-        float rInner=14f*glowBoost;
-        using(var gp2=new GraphicsPath()){
-            gp2.AddEllipse(gx-rInner,gy-rInner,rInner*2f,rInner*2f);
-            using(var gb2=new PathGradientBrush(gp2)){
-                gb2.CenterColor=Color.FromArgb(Math.Min(215,(int)(142*glowBoost)),Color.FromArgb(255,252,238));
-                gb2.SurroundColors=new[]{Color.FromArgb(0,glowCore)};
-                g.FillPath(gb2,gp2);
-            }
+        using(var arrow=ArrowShape())
+        using(var edge=new Pen(Color.White,1.75f){LineJoin=LineJoin.Round})
+        using(var fill=new SolidBrush(accent)){
+            g.FillPath(fill,arrow);g.DrawPath(edge,arrow);
         }
-        using(var path=ArrowShape()){
-            var sh=g.Save();
-            g.TranslateTransform(0.9f,2.1f);
-            using(var sb=new SolidBrush(Color.FromArgb(72,8,6,4)))g.FillPath(sb,path);
-            g.Restore(sh);
-            // Luminous pearlescent champagne-gold gradient (bright ivory-gold core -> warm gold edge).
-            Color hi=Crew.Mix(accent,Color.White,0.84f);
-            Color mid=Crew.Mix(accent,Color.White,0.46f);
-            Color lo=Crew.Mix(accent,Color.FromArgb(204,158,72),0.32f);
-            using(var fill=new LinearGradientBrush(new PointF(0,0),new PointF(18,21),hi,lo)){
-                fill.InterpolationColors=new ColorBlend{
-                    Colors=new[]{hi,mid,lo},
-                    Positions=new[]{0f,0.52f,1f}
-                };
-                g.FillPath(fill,path);
-            }
-            using(var outer=new Pen(Color.FromArgb(165,24,18,8),1.65f){LineJoin=LineJoin.Round})
-                g.DrawPath(outer,path);
-            using(var inner=new Pen(Color.FromArgb(215,255,252,240),0.9f){LineJoin=LineJoin.Round})
-                g.DrawPath(inner,path);
-        }
-        g.Restore(st);
     }
     // Mathematically symmetric soft rounded-nose pointer (tilted 35 deg, hotspot at top-left).
     static GraphicsPath ArrowShape(){
@@ -319,7 +269,7 @@ internal sealed class Presence : ApplicationContext {
         p.CloseFigure();
         return p;
     }
-    // Luminous gold follow ring hugging a validated Windows element bounding box.
+    // Agent-colored follow ring hugging a validated Windows element bounding box.
     internal static Bitmap FollowRing(float scale,int boxW,int boxH,float pulse,Color accent,out int margin){
         int pad=Math.Max(5,(int)Math.Round(7*scale));
         int glow=Math.Max(10,(int)Math.Round(16*scale));
@@ -347,15 +297,6 @@ internal sealed class Presence : ApplicationContext {
             }
         }
         return image;
-    }
-    static void Nib(Graphics g,Color accent){
-        var outline=new[]{new PointF(0,0),new PointF(25,14),new PointF(14,16),new PointF(8,27)};
-        using(var path=new GraphicsPath()){
-            path.AddPolygon(outline);
-            using(var dark=new Pen(Color.FromArgb(7,8,12),4){LineJoin=LineJoin.Round})using(var ink=new SolidBrush(Color.FromArgb(7,8,12))){g.FillPath(ink,path);g.DrawPath(dark,path);}
-            using(var rim=new Pen(accent,2.5f){LineJoin=LineJoin.Round})using(var body=new SolidBrush(Color.FromArgb(13,17,23))){g.FillPath(body,path);g.DrawPath(rim,path);}
-        }
-        using(var split=new SolidBrush(accent))g.FillPolygon(split,new[]{new PointF(0,0),new PointF(14,16),new PointF(8,27)});
     }
     static Bitmap Draw(bool pointer,float scale,float pulse,out System.Collections.Generic.List<BarHit> hits){
         hits=null;

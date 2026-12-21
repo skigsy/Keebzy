@@ -5,7 +5,7 @@ using System.Linq;
 
 internal sealed class SessionRow {
     internal Source source;
-    internal string label,surface,activity,lastActivity,client,route,key;
+    internal string label,surface,activity,lastActivity,client,route,key,colorKey;
     internal bool pointer,waiting,chrome,active,stopped;
     internal long seq;
     internal string Accessible {get {return label+", "+surface+", "+activity+(pointer?", has the mouse":"");}}
@@ -19,7 +19,8 @@ internal sealed class RouteRow {
 // One agent: a T3 thread, a Muse session, or a thread-less client.
 internal sealed class AgentRow {
     internal Source source;
-    internal string thread,title,label,state,environment,detail,was;
+    internal string thread,title,label,state,environment,detail,was,colorKey;
+    internal Crew.Preference ColorPreference {get{return Crew.Get(source,colorKey);}}
     internal bool pointer,question,review;
     internal long seq;
     internal readonly List<RouteRow> routes=new List<RouteRow>();
@@ -41,6 +42,10 @@ internal static class DeskProjection {
     internal static string Activity(Work job){
         if(!job.active)return "Waiting";
         switch(job.action){
+            case "fill form":return "Filling form";
+            case "run verified":return "Completing steps";
+            case "list pages":return "Finding tabs";
+            case "wait for":return "Waiting for page";
             case "list windows":return "Finding windows";
             case "get window state":return "Reading window";
             case "get screen size":return "Checking display";
@@ -77,9 +82,15 @@ internal static class DeskProjection {
             string key=unit!=""?unit:group.Key;
             var parkedItem=s.scoped.parked.FirstOrDefault(p=>p.key==key);
             string liveAct=Capital(IsWorkstation(job)?WorkstationActivity(job):Activity(job));
+            if(job.active&&!String.IsNullOrEmpty(job.subject)){
+                Uri uri;
+                if(Uri.TryCreate(job.subject,UriKind.Absolute,out uri)&&!String.IsNullOrEmpty(uri.Host)
+                    &&(uri.Scheme=="https"||uri.Scheme=="http"))liveAct+=" · "+uri.Host;
+                else if(System.IO.Path.IsPathRooted(job.subject))liveAct+=" · "+System.IO.Path.GetFileName(job.subject);
+            }
             string lastAct=parkedItem!=null&&!String.IsNullOrEmpty(parkedItem.last)?Capital(parkedItem.last):liveAct;
             rows.Add(new SessionRow{
-                source=job.source??Sources.Unknown,client=group.Key,surface=Surface(job.route),route=job.route,key=key,
+                source=job.source??Sources.Unknown,client=group.Key,surface=Surface(job.route),route=job.route,key=key,colorKey=job.colorKey,
                 activity=stopped?"Paused":waiting?"Waiting for mouse":liveAct,lastActivity=lastAct,
                 pointer=pointer,waiting=waiting,chrome=job.route=="Chrome",active=job.active&&!job.contender,stopped=stopped,seq=s.FirstSeen(group.Key)
             });
@@ -112,9 +123,10 @@ internal static class DeskProjection {
                 agent=new AgentRow{source=row.source,thread=thread,seq=row.seq,title=meta!=null?meta.title:"",environment=meta!=null?meta.environment:"",question=meta!=null&&meta.question};
                 agents.Add(agent);
             }
+            if(!String.IsNullOrEmpty(row.colorKey))agent.colorKey=row.colorKey;
             agent.seq=Math.Min(agent.seq,row.seq);
             agent.routes.Add(new RouteRow{client=row.client,route=row.route,surface=row.surface,activity=row.activity,lastActivity=row.lastActivity,key=row.key,pointer=row.pointer,waiting=row.waiting,
-                active=row.active,stopped=row.stopped,seq=row.seq,acting=row.active&&!Observing.Contains(row.activity)});
+                active=row.active,stopped=row.stopped,seq=row.seq,acting=row.active&&!Observing.Contains(row.activity.Split('·')[0].TrimEnd())});
         }
         foreach(var a in agents){
             a.routes.Sort((x,y)=>String.CompareOrdinal(x.surface,y.surface));

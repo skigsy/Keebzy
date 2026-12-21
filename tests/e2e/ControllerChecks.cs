@@ -32,7 +32,7 @@ sealed class ControllerChecks {
                 Assert(source.id=="test-node","unattributed fixture");
                 if(op=="poll"&&++polls==2)state.Hold("stopped");
                 var result=state.Handle(request,source);
-                var bytes=Encoding.UTF8.GetBytes(json.Serialize(new{result,source=source.id,generation=state.generation})+"\n");
+                var bytes=Encoding.UTF8.GetBytes(json.Serialize(new{result,source=source.id,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation})+"\n");
                 stream.Write(bytes,0,bytes.Length);
             }
         }
@@ -68,7 +68,7 @@ sealed class ControllerChecks {
                     Assert(source.id==(native?"fixture-node":"browser-test"),"unexpected fixture client");
                     var result=state.Handle(request,source);
                     Console.WriteLine(request.op+" "+result);
-                    var data=Encoding.UTF8.GetBytes(json.Serialize(new{source=source.id,result,generation=state.generation,compact=true,mode="Gold",busy=false})+"\n");
+                    var data=Encoding.UTF8.GetBytes(json.Serialize(new{source=source.id,result,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation,compact=true,mode="Gold",busy=false})+"\n");
                     stream.Write(data,0,data.Length);
                 }
             }
@@ -90,7 +90,19 @@ sealed class ControllerChecks {
             visit.op="witness";visit.site="https://example.invalid";
             sites.settings.ask=true;
             Assert(sites.Handle(visit,fixture)=="blocked_target","unapproved site inventory hidden");
+            visit.sites=new[]{"https://allowed.invalid","https://example.invalid","bad"};
+            visit.site=null;
+            sites.settings.permissions[visit.sites[0]]="allow";
+            Assert(sites.Handle(visit,fixture)=="ok"&&visit.inventory=="100","batch inventory filters unknown and invalid sites");
+            string generationBeforeEdit=sites.generation;
+            sites.settings.permissions[visit.sites[0]]="block";
+            sites.PolicyChanged();
+            Assert(generationBeforeEdit!=sites.generation,"policy changes invalidate inventory and handoff generation");
+            Assert(sites.Handle(visit,fixture)=="ok"&&visit.inventory=="000","inventory honors changed permission");
+            Assert(sites.Handle(visit,Sources.Unknown)=="unattributed_source","inventory requires identity");
             visit.observe=false;
+            Assert(sites.Handle(visit,fixture)=="invalid_request","inventory cannot grant dispatch");
+            visit.sites=null;visit.site="https://example.invalid";
             int asks=0;
             sites.askOwner=(a,b,c)=>{asks++;return "once";};
             Assert(sites.Handle(visit,fixture)=="ok"&&sites.Handle(visit,fixture)=="ok"&&asks==1,"one decision per call");

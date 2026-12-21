@@ -105,7 +105,7 @@ internal static class CuaPointer {
         quietShown=true;
         var area=Screen.PrimaryScreen.WorkingArea;
         float scale=Presence.Dpi(area.Location);
-        using(var img=DeskStyle.Background(click,scale)){
+        using(var img=DeskStyle.Background(click,scale,Crew.Get(source).Color)){
             quiet.PaintAt(img,new Point(area.Right-img.Width-18,area.Top+18));
         }
     }
@@ -156,7 +156,7 @@ internal static class CuaPointer {
         float ph=pulse?(elapsed-glideMs)/(float)dwell:-1;
         if(!reduced&&!pinBox.IsEmpty){
             int margin;
-            using(var rb=Presence.FollowRing(Presence.Dpi(pin),pinBox.Width,pinBox.Height,ph,source.accent,out margin))
+            using(var rb=Presence.FollowRing(Presence.Dpi(pin),pinBox.Width,pinBox.Height,ph,Crew.Get(source).Color,out margin))
                 ringWin.PaintAt(rb,new Point(pinBox.X-margin,pinBox.Y-margin),255,false);
         }else ringWin.Hide();
         DrawPin(at,ph);

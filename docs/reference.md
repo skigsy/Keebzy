@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.4.0. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.0. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -12,7 +12,9 @@ Paste the [one-prompt install](../README.md#install-in-one-prompt) into your age
 
 ## Setup profiles
 
-The same Windows executable runs the command line and the guided setup. Launch `KeebzySetup.exe` without arguments to review the scope before installation. Cancel with Enter.
+The same Windows executable runs the command line and the guided setup. Launch `KeebzySetup.exe` without arguments to review the scope before installation. Choose Chrome only, Windows only or both, then select **Install Keebzy**. Nothing is preselected. In Chrome, load the displayed folder, open the popup and choose the sites you want to allow. Select **Verify installation** and copy the MCP entry. Existing installs offer **Check installation** and **Upgrade**. Use your controller deployment workflow for managed upgrades. Explicit CLI modes and JSON output remain available.
+
+![Setup before selecting a mode](media/installer.png)
 
 | Choice | Preview command | Access |
 | --- | --- | --- |
@@ -172,7 +174,16 @@ The connected agent receives page text, URLs, controls, screenshots or accessibl
 
 The installation's private `state` directory stores pairing, connection and Stop data, each agent's automatic and chosen color under `state/colors`, and a local SQLite audit log. The log records timestamps, process and client labels, operations and outcomes. Each write drops records older than 30 days and keeps at most the newest 10,000 events. An idle installation keeps its last log until the next write or removal. Removal deletes this directory. Remove the extension separately to clear its profile data. Tabs opened by agents stay in Chrome, and changes made in apps or on websites remain.
 
+### Local performance records
+
+The MCP server uses the existing local SQLite audit database. Rows with process `metrics` store a known client family or "other", tool name, duration, result bytes, outcome flags, form and sequence candidates, and possible repeated observations. They share the 30-day and 10,000-event maximum. No values, page content, screenshots, raw errors, target identifiers or prompts go into those rows. They stay on this PC.
+
+A candidate means several ordinary fields were visible before a fill, a click led to another click or wait, or the client already batched the task. An unfiltered snapshot on the same page within 15 seconds of a fresh view may be redundant. These are diagnostic hints. Page changes, intent and actual task completion require separate checks. A successful finish event records tab cleanup only. The client does not reliably identify the underlying model or its cost.
+
 ## While it works
+
+![Chrome page notice and named cursor](media/notice.png)
+
 
 - The page notice names the agent. The badge counts clients working now or within the last 15 seconds. The popup lists live activity with the page title when available; click a row to bring that tab forward, or click the colored dot to choose or reset that agent's color.
 - Desktop and combined installs also show one always-on-top **agents overlay** at the top of the main screen while any agent works. It lists every conversation in this installation, browser and desktop alike, with the same color as its tab group, what it is doing and the page or window title. Click it for the full list; click an agent row to choose one of the eight colors or **Auto**. It never takes focus, publishes no URLs or typed values, hides after a minute without activity and exits shortly after the last client closes.

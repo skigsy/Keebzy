@@ -195,28 +195,5 @@ internal static class Delivery {
         Audit("end",source,thread,"all",outcome);
         return outcome;
     }
-    // The tile art: the source's own app icon, embedded logo resource, glyph, or the default fallback logo.
-    static readonly System.Collections.Generic.Dictionary<string,Bitmap> icons=new System.Collections.Generic.Dictionary<string,Bitmap>();
-    internal static void ClearArtCache(){icons.Clear();}
-    internal static Bitmap Art(Source source){
-        if(source==null)return Presence.defaultLogo;
-        Bitmap art;
-        if(icons.TryGetValue(source.id,out art))return art??Presence.defaultLogo;
-        try{
-            if(source.iconKind=="resource"&&!String.IsNullOrEmpty(source.iconImage)){
-                art=source.iconImage=="logo-default.png"?Presence.defaultLogo:Presence.Asset(source.iconImage);
-            }else if(source.iconKind=="app-image"){
-                string image=Sources.Expand(source.iconImage);
-                if(File.Exists(image))using(var ico=System.Drawing.Icon.ExtractAssociatedIcon(image))if(ico!=null)art=new System.Drawing.Icon(ico,48,48).ToBitmap();
-            }else if(source.iconKind=="file"){
-                string image=Sources.Expand(source.iconImage);
-                if(File.Exists(image)){
-                    if(image.EndsWith(".png",StringComparison.OrdinalIgnoreCase)||image.EndsWith(".jpg",StringComparison.OrdinalIgnoreCase))using(var b=new Bitmap(image))art=new Bitmap(b);
-                    else using(var ico=System.Drawing.Icon.ExtractAssociatedIcon(image))if(ico!=null)art=new System.Drawing.Icon(ico,48,48).ToBitmap();
-                }
-            }else if(source.iconKind=="glyph"&&source.glyph=="nib"&&Presence.nib!=null)art=new Bitmap(Presence.nib);
-        }catch{art=null;}
-        icons[source.id]=art;
-        return art??Presence.defaultLogo;
-    }
+
 }

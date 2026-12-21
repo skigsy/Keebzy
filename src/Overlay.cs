@@ -1,6 +1,6 @@
 // One always-on-top summary of every Keebzy agent on this desktop. It reads
 // only the names, actions and titles each `keebzy mcp` process publishes, and
-// its only writes are the owner's Stop and Resume. It never takes focus and
+// it saves only control and appearance choices. It never takes focus and
 // exits a few seconds after the last conversation closes.
 using System;
 using System.IO;
@@ -23,20 +23,23 @@ sealed class Overlay : PresenceWindow {
     [DllImport("user32.dll")] static extern bool GetCurrentInputMessageSource(out InputSource source);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int z,uint flags);
     [StructLayout(LayoutKind.Sequential)] struct InputSource {public int device,origin;}
-    const float W=320, PillH=44, RowH=46, BrandH=32, PaletteH=36, Pad=12;
+    const float W=344, PillH=48, RowH=50, BrandH=38, PaletteH=38, Pad=12;
     const int MaxRows=8;
     const long RecentMs=60000;
     static readonly string state=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state");
     static readonly string activity=Path.Combine(state,"activity"), colorsDir=Path.Combine(state,"colors"), control=Path.Combine(state,"control.json"), status=Path.Combine(state,"overlay.json");
     static readonly string[] Palette={"blue","purple","cyan","green","orange","pink","yellow","red"};
-    static readonly Color Ink=Color.FromArgb(240,240,244), Muted=Color.FromArgb(161,161,170), Faint=Color.FromArgb(118,118,128),
-        GoldTop=Color.FromArgb(246,230,190), GoldBottom=Color.FromArgb(196,154,76), Coral=Color.FromArgb(240,136,126);
+    static readonly Color Ink=Color.FromArgb(240,240,244), Muted=Color.FromArgb(179,192,216), Faint=Color.FromArgb(158,174,201),
+        GoldTop=Color.FromArgb(246,230,190), GoldBottom=Color.FromArgb(196,154,76), Coral=Color.FromArgb(255,135,130);
     static readonly Dictionary<string,Color> Dots=new Dictionary<string,Color>{
-        {"blue",Color.FromArgb(138,180,248)},{"purple",Color.FromArgb(197,138,249)},{"cyan",Color.FromArgb(120,217,236)},
-        {"green",Color.FromArgb(129,201,149)},{"orange",Color.FromArgb(252,173,112)},{"pink",Color.FromArgb(255,139,203)},
-        {"yellow",Color.FromArgb(253,214,99)},{"red",Color.FromArgb(242,139,130)}};
+        {"blue",Color.FromArgb(92,161,255)},{"purple",Color.FromArgb(182,137,255)},{"cyan",Color.FromArgb(43,216,238)},
+        {"green",Color.FromArgb(63,224,163)},{"orange",Color.FromArgb(255,152,85)},{"pink",Color.FromArgb(255,120,187)},
+        {"yellow",Color.FromArgb(255,210,92)},{"red",Color.FromArgb(255,108,114)}};
     static readonly Font Title=Fonts.Ui(13f,true), Body=Fonts.Ui(12f,false), AgentName=Fonts.Ui(12.5f,true), Small=Fonts.Ui(11.5f,false), Button=Fonts.Ui(12f,true);
     readonly System.Windows.Forms.Timer tick=new System.Windows.Forms.Timer{Interval=400};
+    readonly System.Windows.Forms.Timer reveal=new System.Windows.Forms.Timer{Interval=16};
+    long opening;
+    Settings settings;
     readonly Stopwatch clock=Stopwatch.StartNew();
     readonly JavaScriptSerializer json=new JavaScriptSerializer();
     readonly List<KeyValuePair<RectangleF,string>> hits=new List<KeyValuePair<RectangleF,string>>();
@@ -78,10 +81,26 @@ sealed class Overlay : PresenceWindow {
                 using(var icon=TrayOrb())
                 using(var menu=new ContextMenuStrip())
                 using(var tray=new NotifyIcon{Text="Keebzy",Icon=icon,ContextMenuStrip=menu}){
-                    menu.Items.Add("Stop all agents",null,(s,e)=>{
+                    menu.Renderer=new TrayRenderer();menu.ShowImageMargin=false;menu.BackColor=Color.FromArgb(16,24,40);menu.ForeColor=Ink;menu.Font=AgentName;
+                    var summary=menu.Items.Add("Keebzy",null,(s,e)=>{overlay.expanded=true;overlay.Render();});
+                    var toggle=menu.Items.Add("Stop all",null,(s,e)=>{
+                        if(overlay.stopped){
+                            // Only the capsule verifies the hardware mouse event needed to resume.
+                            overlay.expanded=true;overlay.Render();return;
+                        }
                         try{overlay.StopAll();}catch{tray.ShowBalloonTip(5000,"Keebzy","Stop could not be saved. Use Esc.",ToolTipIcon.Error);}
                     });
-                    tray.Click+=(s,e)=>{overlay.expanded=true;overlay.Render();};
+                    menu.Items.Add("Settings…",null,(s,e)=>{
+                        if(overlay.settings==null||overlay.settings.IsDisposed)
+                            overlay.settings=new Settings(overlay,overlay.scale);
+                        overlay.settings.Show();overlay.settings.Activate();
+                    });
+                    menu.Opening+=(s,e)=>{
+                        summary.Text=overlay.Summary();
+                        toggle.Text=overlay.stopped?"Show Resume button":"Stop all";
+                        toggle.ForeColor=overlay.stopped?GoldTop:Coral;
+                    };
+                    tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left){overlay.expanded=true;overlay.Render();}};
                     tray.Visible=true;
                     try{Application.Run();}finally{tray.Visible=false;}
                 }
@@ -89,14 +108,73 @@ sealed class Overlay : PresenceWindow {
             finally{try{File.Delete(status);}catch{}seat.ReleaseMutex();}
         }
     }
-    Overlay(){
+    internal Overlay(bool observe=true){
         Text="Keebzy agents";
+        if(!observe)return;
         var created=Handle;
         // Give the process that started this a moment to publish.
         lastLive=clock.ElapsedMilliseconds+3000;
+        reveal.Tick+=(s,e)=>{
+            if(clock.ElapsedMilliseconds-opening>=125||!visible||!expanded||stopped)reveal.Stop();
+            drawn="";Render();
+        };
         tick.Tick+=(s,e)=>Poll();
         tick.Start();
         Poll();
+    }
+    static readonly string reduced=Path.Combine(state,"reduce-motion");
+    internal static bool Motion {get{return SystemInformation.IsMenuAnimationEnabled&&!File.Exists(reduced);}}
+    string Summary(){
+        return shown.Count+(shown.Count==1?" agent  ·  ":" agents  ·  ")+(stopped?"Stopped":shown.Count(a=>a.busy)+" working");
+    }
+    sealed class TrayRenderer : ToolStripProfessionalRenderer {
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e){
+            using(var b=new SolidBrush(e.Item.Selected?Color.FromArgb(40,51,76):e.ToolStrip.BackColor))
+                e.Graphics.FillRectangle(b,new Rectangle(Point.Empty,e.Item.Size));
+        }
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e){
+            e.Graphics.Clear(e.ToolStrip.BackColor);
+        }
+    }
+    sealed class Settings : Form {
+        readonly Label activity=new UiLabel();
+        readonly float scale;
+        int Px(int n){return (int)Math.Round(scale*n);}
+        void Place(Control c,string text,int y,int h,bool heading){
+            c.SetBounds(Px(26),Px(y),Px(392),Px(h));c.Text=text;
+            c.ForeColor=heading?GoldTop:Ink;
+            c.Font=Fonts.Ui((heading?14:13)*scale,heading);Controls.Add(c);
+        }
+        internal Settings(Overlay overlay,float dpi){
+            scale=dpi;Text="Keebzy settings";Icon=TrayOrb();
+            AutoScaleMode=AutoScaleMode.None;FormBorderStyle=FormBorderStyle.FixedDialog;
+            BackColor=Color.FromArgb(13,20,34);StartPosition=FormStartPosition.CenterScreen;
+            ClientSize=new Size(Px(444),Px(380));MinimizeBox=MaximizeBox=false;
+            Place(new UiLabel(),"Activity",72,23,true);
+            Place(activity,overlay.Summary(),97,24,false);
+            Place(new UiLabel(),"Appearance",132,23,true);
+            var motion=new CheckBox{Checked=File.Exists(reduced),UseCompatibleTextRendering=true};
+            Place(motion,"Reduce motion",152,27,false);
+            motion.CheckedChanged+=(s,e)=>{
+                try{
+                    if(motion.Checked)Write(reduced,"1");else File.Delete(reduced);
+                    if(motion.Checked)overlay.reveal.Stop();
+                    overlay.drawn="";overlay.Render();
+                }catch{motion.Enabled=false;motion.Text="Unable to save the motion preference.";}
+            };
+            Place(new UiLabel(),"Select an agent in the roster to change its color.",185,34,false);
+            Place(new UiLabel(),"Permissions",227,23,true);
+            Place(new UiLabel(),"Review input on the approval card. Manage website access in the Chrome popup.",251,43,false);
+            Place(new UiLabel(),"Advanced",302,23,true);
+            Map config=null;
+            try{config=overlay.json.Deserialize<Map>(Read(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"keebzy.json")));}catch{}
+            Place(new UiLabel(),config==null?"Settings unavailable":("Mode   "+Str(config,"mode")+"     ·     Controller detection   "+Str(config,"yield_to")),328,36,false);
+        }
+        internal void UpdateActivity(string value){if(activity.Text!=value)activity.Text=value;}
+        protected override void OnPaint(PaintEventArgs e){
+            base.OnPaint(e);e.Graphics.ScaleTransform(scale,scale);
+            Brand.DrawOrb(e.Graphics,26,20,30);Brand.Draw(e.Graphics,64,21,29);
+        }
     }
     static string Read(string path){
         using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -117,8 +195,9 @@ sealed class Overlay : PresenceWindow {
     }
     static string Str(Map m,string key){object v;return m.TryGetValue(key,out v)&&v is string?(string)v:"";}
     static bool Usable(string color){return Array.IndexOf(Palette,color)>=0;}
+    static bool ValidKey(string key){return key!=null&&key.Length==64&&key.All(c=>c>='0'&&c<='9'||c>='a'&&c<='f');}
     void ApplyColor(Agent a){
-        if(String.IsNullOrEmpty(a.key))return;
+        if(!ValidKey(a.key))return;
         try{
             string path=Path.Combine(colorsDir,a.key+".json");
             if(!File.Exists(path))return;
@@ -132,7 +211,7 @@ sealed class Overlay : PresenceWindow {
         }catch{}
     }
     void WriteColor(Agent a,string chosen){
-        if(String.IsNullOrEmpty(a.key))return;
+        if(!ValidKey(a.key))return;
         try{
             Directory.CreateDirectory(colorsDir);
             string path=Path.Combine(colorsDir,a.key+".json");
@@ -182,6 +261,7 @@ sealed class Overlay : PresenceWindow {
         }catch{stopped=true;}
         shown=agents.OrderByDescending(a=>a.busy).ThenByDescending(a=>a.changed).ToList();
         visible=shown.Count>0||(stopped&&live);
+        if(settings!=null&&!settings.IsDisposed)settings.UpdateActivity(Summary());
         if(!visible)expanded=false;
         if(!expanded)picker="";
         if(picker!=""&&!shown.Take(MaxRows).Any(a=>a.key==picker))picker="";
@@ -195,7 +275,7 @@ sealed class Overlay : PresenceWindow {
         try{Write(status,body);reported=body;}catch{}
     }
     void Render(){
-        if(!visible){if(Visible)Hide();drawn="";return;}
+        if(!visible){reveal.Stop();if(Visible)Hide();drawn="";return;}
         uint dpi=0;try{dpi=GetDpiForWindow(Handle);}catch{}
         scale=dpi>=96&&dpi<=768?dpi/96f:1f;
         string key=scale+"|"+stopped+"|"+expanded+"|"+picker+"|"+hot+"|"+String.Join("|",shown.Select(a=>a.label+"/"+a.color+"/"+a.custom+"/"+a.route+"/"+a.action+"/"+a.target+"/"+a.busy));
@@ -209,11 +289,17 @@ sealed class Overlay : PresenceWindow {
             var area=Screen.PrimaryScreen.WorkingArea;
             // Top center, like the owner bar, clear of title-bar buttons.
             var at=new Point(area.Left+(area.Width-bmp.Width)/2,area.Top+(int)Math.Round((10-Pad)*scale));
-            PaintAt(bmp,at);
+            if(reveal.Enabled&&expanded&&!stopped){
+                // Reveal only the roster. The Stop all target never moves or fades.
+                int top=(int)((Pad+PillH+4)*scale);
+                double progress=Math.Min(1,(clock.ElapsedMilliseconds-opening)/125d);
+                int height=Math.Max(top,(int)(bmp.Height-(bmp.Height-top)*Math.Pow(1-progress,3)));
+                using(var frame=bmp.Clone(new Rectangle(0,0,bmp.Width,height),bmp.PixelFormat))PaintAt(frame,at);
+            }else PaintAt(bmp,at);
         }
         raised=clock.ElapsedMilliseconds;
     }
-    static GraphicsPath Shape(RectangleF r,float radius){
+    internal static GraphicsPath Shape(RectangleF r,float radius){
         var p=new GraphicsPath();float d=Math.Min(radius*2,Math.Min(r.Width,r.Height));
         p.AddArc(r.X,r.Y,d,d,180,90);p.AddArc(r.Right-d,r.Y,d,d,270,90);
         p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);p.AddArc(r.X,r.Bottom-d,d,d,90,90);p.CloseFigure();return p;
@@ -224,7 +310,7 @@ sealed class Overlay : PresenceWindow {
             using(var path=Shape(s,radius+i*1.5f))using(var b=new SolidBrush(Color.FromArgb(16,0,0,0)))g.FillPath(b,path);
         }
         using(var path=Shape(r,radius)){
-            using(var b=new LinearGradientBrush(r,Color.FromArgb(246,30,30,35),Color.FromArgb(246,19,19,23),90f))g.FillPath(b,path);
+            using(var b=new LinearGradientBrush(r,Color.FromArgb(251,27,36,55),Color.FromArgb(251,11,17,30),90f))g.FillPath(b,path);
             using(var pen=new Pen(Color.FromArgb(30,255,255,255),1f))g.DrawPath(pen,path);
         }
     }
@@ -234,17 +320,18 @@ sealed class Overlay : PresenceWindow {
     }
     static Color Dot(string color){Color c;return Dots.TryGetValue(color??"",out c)?c:Color.FromArgb(218,220,224);}
     void DrawPalette(Graphics g,RectangleF card,float y,Agent a){
-        float cy=y+PaletteH/2, x=card.X+24;
+        float cy=y+PaletteH/2, x=card.X+25;
         for(int i=0;i<Palette.Length;i++){
             string name=Palette[i];
             bool selected=a.custom&&a.color==name;
-            if(selected)using(var ring=new Pen(Ink,1.6f))g.DrawEllipse(ring,x-7f,cy-7f,14,14);
-            else if(hot=="set:"+a.key+":"+name)using(var ring=new Pen(Color.FromArgb(170,255,255,255),1.2f))g.DrawEllipse(ring,x-7f,cy-7f,14,14);
-            using(var b=new SolidBrush(Dot(name)))g.FillEllipse(b,x-4.5f,cy-4.5f,9,9);
-            hits.Add(new KeyValuePair<RectangleF,string>(new RectangleF(x-10,cy-12,20,24),"set:"+a.key+":"+name));
-            x+=24;
+            if(selected)using(var ring=new Pen(Ink,1.6f))g.DrawEllipse(ring,x-11,cy-11,22,22);
+            else if(hot=="set:"+a.key+":"+name)using(var ring=new Pen(Color.FromArgb(170,255,255,255),1.2f))g.DrawEllipse(ring,x-11,cy-11,22,22);
+            using(var b=new SolidBrush(Dot(name)))g.FillEllipse(b,x-8.5f,cy-8.5f,17,17);
+            if(selected)using(var check=new Pen(Color.FromArgb(9,14,26),1.8f))g.DrawLines(check,new[]{new PointF(x-4,cy),new PointF(x-1,cy+3),new PointF(x+4,cy-3)});
+            hits.Add(new KeyValuePair<RectangleF,string>(new RectangleF(x-14,cy-14,28,28),"set:"+a.key+":"+name));
+            x+=30;
         }
-        var autoRect=new RectangleF(x+2,cy-11,48,22);
+        var autoRect=new RectangleF(x+2,cy-13,58,26);
         string autoHot="auto:"+a.key;
         using(var path=Shape(autoRect,11)){
             using(var b=new SolidBrush(!a.custom?Color.FromArgb(52,54,64):(hot==autoHot?Color.FromArgb(52,56,66):Color.FromArgb(30,33,41))))g.FillPath(b,path);
@@ -269,13 +356,9 @@ sealed class Overlay : PresenceWindow {
             var pill=new RectangleF(Pad,Pad,W,PillH);
             Panel(g,pill,PillH/2);
             float cy=pill.Y+PillH/2;
-            // The same Keebzy orb as the owner bar, ringed while anyone works.
-            if(!stopped&&shown.Any(a=>a.busy))using(var ring=new Pen(Color.FromArgb(110,227,201,143),2f))g.DrawEllipse(ring,pill.X+9,cy-13,26,26);
-            using(var orb=new LinearGradientBrush(new RectangleF(pill.X+12,cy-10,20,20),Color.Ivory,Color.FromArgb(197,141,61),75f)){
-                g.FillEllipse(orb,pill.X+12,cy-10,20,20);
-                g.FillEllipse(Brushes.Black,pill.X+18,cy-3,2.6f,5f);g.FillEllipse(Brushes.Black,pill.X+23.4f,cy-3,2.6f,5f);
-            }
-            var button=new RectangleF(pill.Right-8-72,pill.Y+8,72,28);
+            if(!stopped&&shown.Any(a=>a.busy))using(var ring=new Pen(Color.FromArgb(100,227,201,143),1.4f))g.DrawEllipse(ring,pill.X+8,cy-16,32,32);
+            Brand.DrawOrb(g,pill.X+10,cy-14,28);
+            var button=new RectangleF(pill.Right-9-76,pill.Y+9,76,30);
             hits.Add(new KeyValuePair<RectangleF,string>(button,"button"));
             bool hotButton=hot=="button";
             using(var path=Shape(button,14)){
@@ -299,29 +382,36 @@ sealed class Overlay : PresenceWindow {
                 right=chx-10;
                 int n=Math.Min(4,shown.Count);
                 for(int i=n-1;i>=0;i--){
-                    float x=right-9-i*7;
-                    using(var edge=new SolidBrush(Color.FromArgb(255,22,22,26)))g.FillEllipse(edge,x-1.5f,cy-6,12,12);
-                    using(var b=new SolidBrush(Color.FromArgb(shown[i].busy?255:140,Dot(shown[i].color))))g.FillEllipse(b,x,cy-4.5f,9,9);
+                    float x=right-11-i*8;
+                    using(var edge=new SolidBrush(Color.FromArgb(255,22,22,26)))g.FillEllipse(edge,x-1.5f,cy-7,14,14);
+                    using(var b=new SolidBrush(Color.FromArgb(shown[i].busy?255:140,Dot(shown[i].color))))g.FillEllipse(b,x,cy-5.5f,11,11);
                 }
-                right-=9+(n-1)*7+8;
+                right-=11+(n-1)*8+6;
             }
             hits.Add(new KeyValuePair<RectangleF,string>(pill,"pill"));
             string head,tail;
             int busy=shown.Count(a=>a.busy);
-            if(stopped){head="Stopped";tail=shown.Count>0?"agents held":"";}
-            else if(shown.Count==1){head=shown[0].label;tail=shown[0].action;}
+            if(stopped){head="Stopped";tail=shown.Count>0?shown.Count+" held":"";}
+            else if(shown.Count==1){head=shown[0].label;tail=shown[0].busy?shown[0].action:"Idle";}
             else{head=shown.Count+" agents";tail=busy>0?busy+" working":"idle";}
-            float x0=pill.X+44,width=Math.Max(10,right-x0);
-            float headW;
-            using(var f=new StringFormat(StringFormatFlags.NoWrap))headW=Math.Min(width,g.MeasureString(head,Title,new SizeF(width,PillH),f).Width+1);
-            Label(g,head,Title,stopped?Coral:Ink,new RectangleF(x0,pill.Y,headW,PillH));
-            if(tail!=""&&width-headW>24)Label(g,"·  "+tail,Body,Muted,new RectangleF(x0+headW+6,pill.Y,width-headW-6,PillH));
+            float x0=pill.X+48,width=right-x0;
+            float headW=g.MeasureString(head,Title).Width+1;
+            string summary="·  "+tail;
+            float tailW=g.MeasureString(summary,Body).Width+2;
+            if(tail!=""&&headW+tailW+4>width){
+                // Keep both counts legible at every scale, including long names and large crews.
+                Label(g,head,Title,stopped?Coral:Ink,new RectangleF(x0,pill.Y+4,width,20));
+                Label(g,tail,Body,Muted,new RectangleF(x0,pill.Y+23,width,19));
+            }else{
+                Label(g,head,Title,stopped?Coral:Ink,new RectangleF(x0,pill.Y,Math.Min(width,headW),PillH));
+                if(tail!="")Label(g,summary,Body,Muted,new RectangleF(x0+headW+4,pill.Y,width-headW-4,PillH));
+            }
             if(rows>0){
                 var card=new RectangleF(Pad,pill.Bottom+8,W,cardH);
                 Panel(g,card,16);
                 float y=card.Y+4;
                 if(header){
-                    Brand.Draw(g,card.X+16,y+3,22);
+                    Brand.Draw(g,card.X+16,y+3,26);
                     y+=BrandH;
                     using(var pen=new Pen(Color.FromArgb(16,255,255,255),1f))g.DrawLine(pen,card.X+14,y,card.Right-14,y);
                 }
@@ -334,15 +424,15 @@ sealed class Overlay : PresenceWindow {
                     if(a.key!=""&&(hot==rowHit||picker==a.key)){
                         using(var path=Shape(new RectangleF(card.X+8,y+1,W-16,RowH-2),10))using(var bg=new SolidBrush(Color.FromArgb(hot==rowHit?16:10,255,255,255)))g.FillPath(bg,path);
                     }
-                    if(a.busy)using(var halo=new SolidBrush(Color.FromArgb(60,c)))g.FillEllipse(halo,card.X+13,y+7,16,16);
+                    if(!stopped&&a.busy)using(var halo=new SolidBrush(Color.FromArgb(60,c)))g.FillEllipse(halo,card.X+13,y+7,16,16);
                     using(var b=new SolidBrush(Color.FromArgb(a.busy?255:140,c)))g.FillEllipse(b,card.X+16,y+10,10,10);
                     if(picker==a.key)using(var ring=new Pen(Ink,1.4f))g.DrawEllipse(ring,card.X+14,y+8,14,14);
                     Label(g,a.label,AgentName,Ink,new RectangleF(card.X+34,y+4,W-34-84,20));
                     Label(g,a.route=="desktop"?"Desktop":"Chrome",Small,Faint,new RectangleF(card.Right-84,y+4,70,20),StringAlignment.Far);
-                    string detail=(a.busy?a.action:"Idle")+(a.target!=""?"  ·  "+a.target:"");
+                    string detail=(stopped?"Paused":a.busy?a.action:"Idle")+(a.target!=""?"  ·  "+a.target:"");
                     Label(g,detail,Small,Muted,new RectangleF(card.X+34,y+23,W-34-14,18));
                     y+=RowH;
-                    if(picker==a.key&&a.key!=""){
+                    if(picker==a.key&&a.key!=""&&shown.FindIndex(x=>x.key==a.key)==i){
                         DrawPalette(g,card,y,a);
                         y+=PaletteH;
                     }
@@ -378,7 +468,11 @@ sealed class Overlay : PresenceWindow {
                 InputSource src;
                 if(GetCurrentInputMessageSource(out src)&&src.origin==1)
                     Write(control,"{\"state\":\"running\",\"by\":\"overlay\",\"changed_ms\":"+ms+"}");
-            }else if(h=="pill"&&shown.Count>0){expanded=!expanded;if(!expanded)picker="";}
+            }else if(h=="pill"&&shown.Count>0){
+                expanded=!expanded;
+                if(!expanded){picker="";reveal.Stop();}
+                else if(!stopped&&Motion){opening=clock.ElapsedMilliseconds;reveal.Start();}
+            }
             else if(h.StartsWith("pick:")){
                 string k=h.Substring(5);
                 if(k!="")picker=picker==k?"":k;

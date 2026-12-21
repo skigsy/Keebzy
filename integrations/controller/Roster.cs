@@ -1,8 +1,4 @@
-// Direction A drop list that opens from the Keebzy orb or count chip.
-// Lists every agent in ranked order (mouse owner first, then needs-you, Acting, Reading,
-// Waiting, Paused) while freezing order on pointer hover so clicking Pause never shifts
-// another row under the cursor. Each row has its app logo (opens thread/app), Pause -> Play,
-// End (only once paused), and inline expanded Show routes.
+// Freeze ranked rows on hover. Every action carries its stable agent key.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -16,31 +12,58 @@ using System.Windows.Forms;
 internal sealed class RosterHit {
     internal RectangleF area;
     internal string action,key,client,route,tip;
-    internal int agent=-1;
+    internal string choice,record;
     internal string name;
 }
 internal sealed class RosterView {
     internal List<AgentRow> agents=new List<AgentRow>();
-    internal string expandedKey="";
+    internal string expandedKey="",picker="";
     internal int scroll;
     internal string hover="";
     internal bool reduced,cooling;
 }
 internal static class Roster {
-    internal const int CardWidth=410,Pad=6,RowHeight=44,DetailTitleH=22,DetailRouteH=26,DetailPad=6,MaxHeight=384;
+    internal const int CardWidth=DeskStyle.PillWidth,Pad=6,Header=38,PaletteHeight=42,RowHeight=50,DetailTitleH=22,DetailRouteH=26,DetailPad=6,MaxHeight=384;
     internal static int Width {get{return CardWidth+DeskStyle.ShadowX*2;}}
     static int DetailHeight(AgentRow a){
         if(a==null)return 0;
-        return (String.IsNullOrEmpty(a.title)?0:DetailTitleH)+a.routes.Count*DetailRouteH+DetailPad;
+        return (a.source.open!=null||a.AllStopped?32:0)+(String.IsNullOrEmpty(a.title)?0:DetailTitleH)+a.routes.Count*DetailRouteH+DetailPad;
     }
-    static int RowTotalHeight(AgentRow a,string expandedKey){
-        return RowHeight+(a.Key==expandedKey?DetailHeight(a):0);
+    static int RowTotalHeight(AgentRow a,RosterView v){
+        return RowHeight+(a.Key==v.expandedKey?DetailHeight(a):a.Key==v.picker?PaletteHeight:0);
     }
     internal static int ContentHeight(RosterView v){
-        if(v.agents.Count==0)return Pad*2+RowHeight;
-        int total=Pad*2;
-        for(int i=0;i<v.agents.Count;i++)total+=RowTotalHeight(v.agents[i],v.expandedKey)+(i>0?2:0);
-        return total;
+        return Header+Pad+v.agents.Sum(a=>RowTotalHeight(a,v)+2);
+    }
+    internal static void Reveal(RosterView v,string key){
+        int y=0;
+        foreach(var a in v.agents){
+            int h=RowTotalHeight(a,v)+2;
+            if(a.Key==key){
+                v.scroll=Math.Min(y,Math.Max(v.scroll,y+h+Header+Pad-MaxHeight));
+                return;
+            }
+            y+=h;
+        }
+    }
+    static void Palette(Graphics g,AgentRow a,float x,float y,Font font,List<RosterHit> hits){
+        var pref=a.ColorPreference;
+        for(int i=0;i<=Crew.Palette.Length;i++){
+            bool auto=i==Crew.Palette.Length;
+            string color=auto?null:Crew.Palette[i];
+            var area=new RectangleF(x+32*i,y,auto?56:30,30);
+            bool selected=pref.chosen==color;
+            if(auto){
+                DeskStyle.Box(g,RectangleF.Inflate(area,0,-2),13,DeskStyle.Raised,selected?DeskStyle.Gold:DeskStyle.RaisedEdge);
+                DeskStyle.Write(g,"Auto",font,selected?DeskStyle.Gold:DeskStyle.Text,area,true);
+            }else{
+                using(var fill=new SolidBrush(Crew.Colors[i]))g.FillEllipse(fill,area.X+5,y+5,20,20);
+                if(selected)using(var check=new Pen(Crew.Ink,2f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+                    g.DrawLines(check,new[]{new PointF(area.X+10,y+15),new PointF(area.X+14,y+19),new PointF(area.X+20,y+11)});
+            }
+            string label=(color??"Auto")+(selected?" (selected)":"");
+            hits.Add(new RosterHit{area=area,action="color",key=a.Key,choice=color,record=pref.path,tip=label,name=label});
+        }
     }
     internal static int Height(RosterView v){
         int inner=Math.Min(MaxHeight,ContentHeight(v));
@@ -48,10 +71,10 @@ internal static class Roster {
     }
     static string Hover(RosterView v,string action,string key){return v.hover==action+"|"+key?"hot":"";}
     static string ResumeTip(AgentRow a){
-        if(a.source.resume=="open")return "Play \u00b7 opens "+a.source.name+" so you can tell it to continue";
-        if(a.question)return "Play \u00b7 "+a.label+" is waiting on your answer, so this opens its thread instead";
-        if(a.source.resume=="message")return "Play \u00b7 sends a resume message to "+a.label+"'s thread";
-        return "Play \u00b7 clears the pause for "+a.label;
+        if(a.source.resume=="open")return "Resume \u00b7 opens "+a.source.name+" so you can tell it to continue";
+        if(a.question)return "Resume \u00b7 "+a.label+" is waiting on your answer, so this opens its thread instead";
+        if(a.source.resume=="message")return "Resume \u00b7 sends a resume message to "+a.label+"'s thread";
+        return "Resume \u00b7 clears the pause for "+a.label;
     }
     internal static Bitmap Draw(RosterView v,float scale,List<RosterHit> hits,List<TextTip> tips=null){
         hits.Clear();
@@ -65,8 +88,8 @@ internal static class Roster {
         var card=new RectangleF(left,top,CardWidth,innerH);
 
         using(var g=Graphics.FromImage(image))
-        using(var nameFont=DeskStyle.UiFont(12.5f,FontStyle.Bold))
-        using(var subFont=DeskStyle.UiFont(11.5f))
+        using(var nameFont=DeskStyle.UiFont(13.5f,FontStyle.Bold))
+        using(var subFont=DeskStyle.UiFont(12.5f))
         using(var stateFont=DeskStyle.UiFont(11f,FontStyle.Bold))
         using(var detBold=DeskStyle.UiFont(11.5f,FontStyle.Bold)){
             g.ScaleTransform(scale,scale);
@@ -74,116 +97,83 @@ internal static class Roster {
             g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
             g.InterpolationMode=InterpolationMode.HighQualityBicubic;
 
-            // Dark frosted-glass container matching Direction A.
             DeskStyle.DrawShadow(g,card,18f,7,4f);
+            DeskStyle.DrawCard(g,card,18f);
             using(var cardPath=DeskStyle.Shape(card,18f)){
-                using(var fill=new SolidBrush(Color.FromArgb(242,24,24,27)))g.FillPath(fill,cardPath);
-                using(var inner=DeskStyle.Shape(RectangleF.Inflate(card,-1f,-1f),17f))
-                using(var hi=new LinearGradientBrush(new PointF(card.X,card.Y+1f),new PointF(card.X,card.Bottom-1f),
-                    Color.FromArgb(18,255,255,255),Color.FromArgb(0,255,255,255)))
-                using(var hiPen=new Pen(hi,1f))g.DrawPath(hiPen,inner);
-                using(var rim=new Pen(Color.FromArgb(30,255,255,255),1f))g.DrawPath(rim,cardPath);
-
-                // Clip rows to the rounded glass interior.
+                if(Presence.wordmark!=null){
+                    float width=23f*Presence.wordmark.Width/Presence.wordmark.Height;
+                    g.DrawImage(Presence.wordmark,left+15,top+8,width,23f);
+                }
+                using(var line=new Pen(DeskStyle.Line))g.DrawLine(line,left+12,top+Header-1,card.Right-12,top+Header-1);
+                float y=top+Header-v.scroll;
+                float viewTop=top+Header,viewBot=top+innerH-4;
                 var clipSave=g.Save();
+                var viewport=new RectangleF(left,viewTop,CardWidth,viewBot-viewTop);
                 g.SetClip(cardPath,CombineMode.Intersect);
-                float y=top+Pad-v.scroll;
-                float viewTop=top+2f,viewBot=top+innerH-2f;
+                g.SetClip(viewport,CombineMode.Intersect);
                 for(int i=0;i<v.agents.Count;i++){
                     var a=v.agents[i];
                     bool exp=a.Key==v.expandedKey;
-                    int rh=RowTotalHeight(a,v.expandedKey);
+                    bool picker=a.Key==v.picker;
+                    int rh=RowTotalHeight(a,v);
                     if(y+rh>=viewTop&&y<=viewBot){
                         var rowRect=new RectangleF(left+Pad,y,CardWidth-Pad*2,rh);
                         var mainRect=new RectangleF(left+Pad,y,CardWidth-Pad*2,RowHeight);
-                        if(exp)DeskStyle.Box(g,rowRect,13f,Color.FromArgb(14,255,255,255),Color.FromArgb(16,255,255,255));
+                        if(exp||picker)DeskStyle.Box(g,rowRect,13f,Color.FromArgb(14,255,255,255),Color.FromArgb(16,255,255,255));
                         else if(Hover(v,"pick",a.Key)!="")DeskStyle.Box(g,mainRect,13f,Color.FromArgb(14,255,255,255),Color.Empty);
 
                         // Row hit (behind buttons, added first so buttons win hit-test).
                         if(mainRect.Bottom>viewTop&&mainRect.Top<viewBot){
                             var visMain=RectangleF.Intersect(mainRect,new RectangleF(left+Pad,viewTop,CardWidth-Pad*2,viewBot-viewTop));
-                            hits.Add(new RosterHit{area=visMain,action="pick",key=a.Key,agent=i,name=a.Accessible});
+                            hits.Add(new RosterHit{area=visMain,action="pick",key=a.Key,name=a.Accessible});
                         }
 
-                        // App logo button (26x26) on the left: opens thread/app/URL.
-                        var logoRect=new RectangleF(mainRect.X+7f,y+(RowHeight-26f)/2f,26f,26f);
-                        bool logoHot=Hover(v,"open",a.Key)!="";
-                        if(logoHot){
-                            using(var lp=DeskStyle.Shape(logoRect,7f))
-                            using(var lb=new SolidBrush(Color.FromArgb(26,255,255,255)))g.FillPath(lb,lp);
-                        }
-                        var art=Delivery.Art(a.source);
-                        if(art!=null)g.DrawImage(art,RectangleF.Inflate(logoRect,-2f,-2f));
-                        if(logoRect.Bottom>viewTop&&logoRect.Top<viewBot){
-                            string openTip=a.source.open!=null?a.source.OpenLabel:a.source.accessible;
-                            if(a.source.open!=null)hits.Add(new RosterHit{area=logoRect,action="open",key=a.Key,agent=i,tip=openTip,name=openTip});
-                            else tips.Add(new TextTip{area=logoRect,x=logoRect.X,text=openTip});
-                        }
-
-                        // Right-side controls: Pause (active) OR End + Play (paused).
-                        float right=mainRect.Right-7f;
+                        var dot=new RectangleF(mainRect.X+2,y+9,30,32);
+                        DeskStyle.DrawGlowDot(g,dot.X+15,y+25,Hover(v,"palette",a.Key)==""?5f:6f,a.ColorPreference.Color);
+                        hits.Add(new RosterHit{area=dot,action="palette",key=a.Key,tip="Change color",name="Color for "+a.label});
                         bool paused=a.AllStopped;
-                        var primaryBtn=new RectangleF(right-24f,y+(RowHeight-24f)/2f,24f,24f);
-                        if(paused){
-                            bool playHot=Hover(v,"resume",a.Key)!="";
-                            DeskStyle.DrawPlayCircle(g,primaryBtn,playHot&&!v.cooling,v.cooling);
-                            if(!v.cooling&&primaryBtn.Bottom>viewTop&&primaryBtn.Top<viewBot)
-                                hits.Add(new RosterHit{area=primaryBtn,action="resume",key=a.Key,agent=i,tip=ResumeTip(a),name="Play "+a.label});
-                            var endBtn=new RectangleF(primaryBtn.X-28f,y+(RowHeight-24f)/2f,24f,24f);
-                            bool endHot=Hover(v,"end",a.Key)!="";
-                            DeskStyle.DrawEndCircle(g,endBtn,endHot&&!v.cooling,v.cooling);
-                            if(!v.cooling&&endBtn.Bottom>viewTop&&endBtn.Top<viewBot)
-                                hits.Add(new RosterHit{area=endBtn,action="end",key=a.Key,agent=i,tip="End task \u00b7 tells "+a.label+" it's over and removes it",name="End "+a.label});
-                            right=endBtn.X-6f;
-                        }else{
-                            bool pauseHot=Hover(v,"pause",a.Key)!="";
-                            DeskStyle.DrawPauseCircle(g,primaryBtn,false,pauseHot);
-                            if(primaryBtn.Bottom>viewTop&&primaryBtn.Top<viewBot)
-                                hits.Add(new RosterHit{area=primaryBtn,action="pause",key=a.Key,agent=i,tip="Pause "+a.label,name="Pause "+a.label});
-                            right=primaryBtn.X-6f;
-                        }
-
-                        // Colored state text.
-                        string stateText=a.DisplayState;
-                        float stateW=Math.Max(42f,DeskStyle.TextWidth(g,stateText,stateFont));
-                        DeskStyle.Write(g,stateText,stateFont,DeskStyle.StateInk(stateText),new RectangleF(right-stateW,y,stateW,RowHeight));
-                        right-=stateW+6f;
-
-                        // Gold needs-you dot if live and needs attention.
-                        if(!paused&&(a.review||a.question)){
-                            DeskStyle.DrawGlowDot(g,right-4f,y+RowHeight/2f,3f,DeskStyle.Gold);
-                            tips.Add(new TextTip{area=new RectangleF(right-10f,y+12f,12f,20f),x=right-10f,text="Needs you"});
-                            right-=13f;
-                        }
-
-                        // Small vector route glyphs (Chrome / Windows).
-                        var surfaces=a.routes.Select(r=>r.surface).Distinct().ToList();
-                        for(int s=surfaces.Count-1;s>=0;s--){
-                            right-=14f;
-                            DeskStyle.DrawSurfaceGlyph(g,surfaces[s],right,y+(RowHeight-12f)/2f,12f,Color.FromArgb(145,152,161));
-                            tips.Add(new TextTip{area=new RectangleF(right-1f,y+12f,14f,20f),x=right,text=surfaces[s]});
-                            right-=3f;
-                        }
-                        right-=5f;
-
-                        // Text column: line 1 = alias (source accent), line 2 = action (or last activity when paused).
-                        float tx=logoRect.Right+9f;
-                        float room=Math.Max(24f,right-tx);
-                        Color nameInk=paused?Color.FromArgb(148,150,158):Crew.Mix(a.source.accent,Color.White,0.22f);
-                        DeskStyle.Write(g,a.label,nameFont,nameInk,new RectangleF(tx,y+5f,room,17f));
-                        string sub=paused?a.was:a.detail;
-                        Color subInk=paused?Color.FromArgb(108,108,115):Color.FromArgb(200,200,205);
-                        DeskStyle.Write(g,sub,subFont,subInk,new RectangleF(tx,y+22f,room,17f));
-                        if(mainRect.Bottom>viewTop&&mainRect.Top<viewBot){
-                            string tipText=!String.IsNullOrEmpty(a.title)?a.title+" \u2014 "+sub:sub;
-                            if(!DeskStyle.Fits(g,sub,subFont,room)||!String.IsNullOrEmpty(a.title))
-                                tips.Add(new TextTip{area=new RectangleF(tx,y+4f,room,RowHeight-8f),x=tx,text=tipText});
-                        }
-
+                        float right=mainRect.Right-8;
+                        var button=new RectangleF(right-26,y+12,26,26);
+                        string action=paused?"resume":"pause";
+                        bool hot=Hover(v,action,a.Key)!="";
+                        if(paused)DeskStyle.DrawPlayCircle(g,button,hot&&!v.cooling,v.cooling);
+                        else DeskStyle.DrawPauseCircle(g,button,false,hot);
+                        if(!paused||!v.cooling)
+                            hits.Add(new RosterHit{area=button,action=action,key=a.Key,tip=paused?ResumeTip(a):"Pause "+a.label,name=(paused?"Resume ":"Pause ")+a.label});
+                        right=button.Left-8;
+                        string surface=DeskStyle.Surfaces(a).Replace("Windows","Desktop");
+                        float sw=DeskStyle.TextWidth(g,surface,detBold);
+                        DeskStyle.Write(g,surface,detBold,DeskStyle.Muted,new RectangleF(right-sw,y+5,sw,19));
+                        float tx=dot.Right+1,room=right-tx;
+                        DeskStyle.Write(g,a.label,nameFont,DeskStyle.Text,new RectangleF(tx,y+4,Math.Max(20,room-sw-5),20));
+                        string sub=paused?"Paused · "+a.was:a.detail;
+                        if(!paused&&a.routes.Any(r=>r.stopped))sub+=" · Route paused";
+                        Color subInk=paused?DeskStyle.Coral:a.review||a.question?DeskStyle.Gold:DeskStyle.Muted;
+                        DeskStyle.Write(g,sub,subFont,subInk,new RectangleF(tx,y+24,room,20));
+                        if(!DeskStyle.Fits(g,sub,subFont,room)||!String.IsNullOrEmpty(a.title))
+                            tips.Add(new TextTip{area=new RectangleF(tx,y+4,room,RowHeight-8),x=tx,text=String.IsNullOrEmpty(a.title)?sub:a.title+" · "+sub});
+                        if(picker)Palette(g,a,mainRect.X+10,y+RowHeight+5,detBold,hits);
+                        if(!exp&&!picker&&i<v.agents.Count-1)
+                            using(var line=new Pen(DeskStyle.Line))g.DrawLine(line,tx,y+rh,mainRect.Right-8,y+rh);
                         // Expanded inline detail: task title + clickable Show route lines.
                         if(exp){
                             float dy=y+RowHeight;
-                            float dx=mainRect.X+42f,dw=mainRect.Right-dx-8f;
+                            float dx=tx,dw=mainRect.Right-dx-8f;
+                            if(a.source.open!=null||paused){
+                                if(a.source.open!=null){
+                                    var open=new RectangleF(dx,dy,145,26);
+                                    DeskStyle.DrawDarkButton(g,open,13,Hover(v,"open",a.Key)!="");
+                                    DeskStyle.Write(g,a.source.open.kind=="thread"?"Open thread":"Open app",detBold,DeskStyle.GoldTop,open,true);
+                                    hits.Add(new RosterHit{area=open,action="open",key=a.Key,tip=a.source.OpenLabel,name=a.source.OpenLabel});
+                                }
+                                if(paused){
+                                    var end=new RectangleF(dx+dw-84,dy,84,26);
+                                    DeskStyle.DrawDarkButton(g,end,13,Hover(v,"end",a.Key)!="");
+                                    DeskStyle.Write(g,"End task",detBold,DeskStyle.Coral,end,true);
+                                    if(!v.cooling)hits.Add(new RosterHit{area=end,action="end",key=a.Key,tip="End task and remove "+a.label,name="End "+a.label});
+                                }
+                                dy+=32;
+                            }
                             if(!String.IsNullOrEmpty(a.title)){
                                 DeskStyle.Write(g,a.title,subFont,Color.FromArgb(212,212,216),new RectangleF(dx+6f,dy,dw-12f,DetailTitleH));
                                 if(!DeskStyle.Fits(g,a.title,subFont,dw-12f)&&dy+DetailTitleH>viewTop&&dy<viewBot)
@@ -192,7 +182,7 @@ internal static class Roster {
                             }
                             foreach(var r in a.routes){
                                 var rRect=new RectangleF(dx,dy,dw,DetailRouteH-2f);
-                                bool rHot=!r.stopped&&Hover(v,"show",r.client)!="";
+                                bool rHot=!r.stopped&&Hover(v,"show",a.Key)!="";
                                 if(rHot)DeskStyle.Box(g,rRect,8f,Color.FromArgb(18,255,255,255),Color.Empty);
                                 Color glyphCol=r.stopped?Color.FromArgb(95,98,105):Color.FromArgb(161,161,168);
                                 DeskStyle.DrawSurfaceGlyph(g,r.surface,rRect.X+7f,rRect.Y+(rRect.Height-12f)/2f,12f,glyphCol);
@@ -206,7 +196,7 @@ internal static class Roster {
                                 DeskStyle.Write(g,rText,subFont,rInk,new RectangleF(sx+surfW,rRect.Y,rRoom,rRect.Height));
                                 if(!r.stopped&&rRect.Bottom>viewTop&&rRect.Top<viewBot){
                                     string st=r.surface=="Chrome"?"Show this tab":"Show this window";
-                                    hits.Add(new RosterHit{area=rRect,action="show",key=r.client,client=r.client,route=r.route,agent=i,tip=st,name="Show "+a.label+" "+r.surface});
+                                    hits.Add(new RosterHit{area=rRect,action="show",key=a.Key,client=r.client,route=r.route,tip=st,name="Show "+a.label+" "+r.surface});
                                 }
                                 dy+=DetailRouteH;
                             }
@@ -214,12 +204,13 @@ internal static class Roster {
                     }
                     y+=rh+2;
                 }
-                // Soft bottom fade when more content lies below the scroll fold.
-                if(v.scroll<maxScroll-2){
-                    var fadeRect=new RectangleF(left+1f,top+innerH-28f,CardWidth-2f,27f);
-                    using(var fade=new LinearGradientBrush(new PointF(fadeRect.X,fadeRect.Y),new PointF(fadeRect.X,fadeRect.Bottom),
-                        Color.FromArgb(0,24,24,27),Color.FromArgb(245,24,24,27)))
-                        g.FillRectangle(fade,fadeRect);
+                // Keep off-screen and partly hidden controls out of hit testing.
+                hits.RemoveAll(hit=>hit.action!="pick"&&!viewport.Contains(hit.area));
+                tips.RemoveAll(tip=>!viewport.Contains(tip.area));
+                if(maxScroll>0){
+                    float track=viewport.Height-16;
+                    float thumb=Math.Max(12,track*viewport.Height/(viewport.Height+maxScroll));
+                    DeskStyle.Box(g,new RectangleF(card.Right-6,viewTop+8+(track-thumb)*v.scroll/maxScroll,3,thumb),1.5f,DeskStyle.Faint,Color.Empty);
                 }
                 g.Restore(clipSave);
             }
@@ -283,17 +274,23 @@ internal sealed class RosterWindow : Form {
         if(insideList){insideList=false;if(PointerInside!=null)PointerInside(false);}
         if(hover!=""){hover="";if(Hovered!=null)Hovered("");}
     }
+    RosterHit pressed;
+    protected override void OnMouseDown(MouseEventArgs e){
+        pressed=e.Button==MouseButtons.Left?At(e.Location):null;
+    }
     protected override void OnMouseUp(MouseEventArgs e){
         if(e.Button!=MouseButtons.Left||Chosen==null)return;
         var hit=At(e.Location);
-        if(hit!=null)Chosen(hit,OwnerInput.Owner());
+        var down=pressed;pressed=null;
+        if(hit!=null&&down!=null&&hit.action==down.action&&hit.key==down.key&&hit.client==down.client&&
+            hit.route==down.route&&hit.choice==down.choice&&hit.record==down.record)Chosen(hit,OwnerInput.Owner());
     }
     protected override void OnMouseWheel(MouseEventArgs e){if(Wheel!=null)Wheel(e.Delta>0?-44:44);}
-    internal void PaintAt(Bitmap bmp,Point loc){
+    internal void PaintAt(Bitmap bmp,Point loc,byte alpha){
         IntPtr screen=GetDC(IntPtr.Zero),mem=CreateCompatibleDC(screen);
         IntPtr hb=bmp.GetHbitmap(Color.FromArgb(0)),old=SelectObject(mem,hb);
         var zero=Point.Empty;Size size=bmp.Size;
-        var blend=new Blend{alpha=255,format=1};
+        var blend=new Blend{alpha=alpha,format=1};
         try{
             if(!UpdateLayeredWindow(Handle,screen,ref loc,ref size,mem,ref zero,0,ref blend,2)){Hide();return;}
             if(!Visible)Show();

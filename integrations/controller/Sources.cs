@@ -234,18 +234,21 @@ internal static class Sources {
             }
             return fixture?LocalTest:Unknown;
         }
+        // Never reuse identity across requests. Each match uses the same verified chain.
+        var chain=new Lazy<List<string>>(()=>Parents(pid));
+        Func<string,bool> ancestor=host=>chain.Value.Any(imagePath=>MatchesHost(imagePath,host));
         // 1. Primary driver host (T3 Code) wins when present in the process tree.
         foreach(var s in All.Where(x=>x.match=="adapter"&&x.primaryHost!="")){
             if((s.matchClient!="uuid"||Uuid(r.client))&&
-               Adapter(s,r,full)&&Ancestor(pid,s.primaryHost))return s;
+               Adapter(s,r,full)&&ancestor(s.primaryHost))return s;
         }
         // 2. Standalone native AI apps constrained to a host app (or exact image).
         foreach(var s in All.Where(x=>x.matchHost!=""||x.match=="image")){
             if(s.match=="adapter"){
                 if((s.matchClient!="uuid"||Uuid(r.client))&&
-                   Adapter(s,r,full)&&Ancestor(pid,s.matchHost))return s;
+                   Adapter(s,r,full)&&ancestor(s.matchHost))return s;
             }else if(s.match=="image"){
-                if(Same(full,s.matchImage)&&(s.matchClient!="uuid"||Uuid(r.client))&&(s.matchHost==""||Ancestor(pid,s.matchHost)))return s;
+                if(Same(full,s.matchImage)&&(s.matchClient!="uuid"||Uuid(r.client))&&(s.matchHost==""||ancestor(s.matchHost)))return s;
             }
         }
         // 3. Only explicitly host-independent adapters may match without an ancestor.
@@ -279,25 +282,26 @@ internal static class Sources {
         }finally{CloseHandle(h);}
     }
     // Walk the client's parents. A parent created after its child is a recycled PID, not an ancestor.
-    internal static bool Ancestor(int pid,string host){
+    static List<string> Parents(int pid){
+        var chain=new List<string>();
         var parents=new Dictionary<uint,uint>();
         IntPtr snap=CreateToolhelp32Snapshot(2,0);
-        if(snap==IntPtr.Zero||snap==new IntPtr(-1))return false;
+        if(snap==IntPtr.Zero||snap==new IntPtr(-1))return chain;
         try{
             var e=new ProcessEntry{size=(uint)Marshal.SizeOf(typeof(ProcessEntry))};
             for(bool ok=Process32FirstW(snap,ref e);ok;ok=Process32NextW(snap,ref e))parents[e.pid]=e.parent;
         }finally{CloseHandle(snap);}
         uint child=(uint)pid;string image;long childCreated;
-        if(!Describe(child,out image,out childCreated))return false;
+        if(!Describe(child,out image,out childCreated))return chain;
         for(int depth=0;depth<8;depth++){
             uint parent;
-            if(!parents.TryGetValue(child,out parent)||parent==0||parent==child)return false;
+            if(!parents.TryGetValue(child,out parent)||parent==0||parent==child)return chain;
             long created;
-            if(!Describe(parent,out image,out created)||created>childCreated)return false;
-            if(MatchesHost(image,host))return true;
+            if(!Describe(parent,out image,out created)||created>childCreated)return chain;
+            chain.Add(image);
             child=parent;childCreated=created;
         }
-        return false;
+        return chain;
     }
     // The client stays connected while this runs, so its PID cannot be recycled.
     internal static bool Client(IntPtr pipe,out int pid,out string image){

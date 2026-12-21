@@ -56,6 +56,7 @@ pub const METHODS: &[&str] = &[
 
 enum Event {
     Browser(io::Result<Option<Value>>),
+    Inventory(String, String, Value, Option<Vec<Value>>),
     Site(String, String, Value, &'static str),
     Joined(String, TcpStream),
     Line(String, Value),
@@ -163,6 +164,7 @@ struct Host {
     leases: HashMap<String, (String, Value)>,
     last_check: Option<Instant>,
     paused: bool,
+    scoped_pause: bool,
     monitor: crate::peer::Monitor,
     root: Root,
     tx: mpsc::Sender<Event>,
@@ -253,7 +255,9 @@ impl Host {
                 .is_none_or(|last| last.elapsed() >= Duration::from_millis(125))
             {
                 self.last_check = Some(Instant::now());
-                self.paused = desk.signal("keebzy-host", "gate", None).is_err();
+                let status = desk.control_status();
+                self.paused = matches!(status, "offline" | "stopped");
+                self.scoped_pause = status == "paused";
                 let revoked: Vec<_> = self
                     .leases
                     .iter()
@@ -294,7 +298,7 @@ impl Host {
             None
         };
         let status = json!({"status": {
-            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":self.monitor.enabled()||self.desk.is_some(),"managed":self.desk.is_some(),
+            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":self.monitor.enabled()||self.desk.is_some(),"managed":self.desk.is_some(),"scopedPause":self.scoped_pause,
             "paired": paired,
             "control": if control.stopped { "stopped" } else { "running" },
             "version": env!("CARGO_PKG_VERSION"),
@@ -392,6 +396,33 @@ impl Host {
                 self.root.pair(mine.as_deref().unwrap(), true)?;
             }
             // Recheck after a human decision, before the extension sends input.
+            Some("check_sites") => {
+                self.refresh()?;
+                if let (Some(desk), Some(peer), Some(sites)) =
+                    (&self.desk, msg["peer"].as_str(), msg["sites"].as_array())
+                {
+                    if let Some((id, stamp)) = self.leases.get(peer) {
+                        if msg["call"] == *id && (1..=128).contains(&sites.len()) {
+                            let (tx, desk, stamp) = (self.tx.clone(), desk.clone(), stamp.clone());
+                            let (peer, id, checked, sites) = (
+                                peer.to_owned(),
+                                id.clone(),
+                                msg["id"].clone(),
+                                sites.clone(),
+                            );
+                            thread::spawn(move || {
+                                let allowed = desk.inventory(&stamp, &sites);
+                                let _ = tx.send(Event::Inventory(peer, id, checked, allowed));
+                            });
+                            return Ok(());
+                        }
+                    }
+                }
+                write_native(
+                    &json!({"checked":msg["id"],"authorized":false,"reason":"control_offline"}),
+                )?;
+                return Ok(());
+            }
             Some("check_peer") => {
                 self.refresh()?;
                 if let (Some(desk), Some(site), Some(peer)) =
@@ -508,7 +539,7 @@ impl Host {
                 "hostVersion": env!("CARGO_PKG_VERSION"),
                 "extensionVersion": self.extension_version,
                 "paired": self.paired,
-                "control": if self.paused||self.root.control().stopped { "stopped" } else { "running" },
+                "control": if self.paused||self.root.control().stopped { "stopped" } else if self.scoped_pause {"paused"}else { "running" },
                 "peerBlock": self.sent["status"]["peerBlock"],
             });
             self.send_peer(id, &json!({"id": call, "result": result}));
@@ -576,6 +607,7 @@ pub fn run(origin: &str) -> io::Result<()> {
         desk: crate::authority::Desk::configured(&config)?,
         last_check: None,
         paused: false,
+        scoped_pause: false,
         leases: HashMap::new(),
         monitor: crate::peer::Monitor::new(&config),
         root,
@@ -619,6 +651,21 @@ pub fn run(origin: &str) -> io::Result<()> {
                     host.refresh()?;
                     host.on_peer(&id, msg)?;
                     continue;
+                }
+                Ok(Event::Inventory(peer, id, checked, allowed)) => {
+                    host.refresh()?;
+                    let live = host.leases.get(&peer).is_some_and(|(current, stamp)| {
+                        *current == id && host.desk.as_ref().is_some_and(|desk| desk.witness(stamp))
+                    });
+                    if let Some(sites) = allowed.filter(|_| live) {
+                        write_native(
+                            &json!({"checked":checked,"authorized":true,"allowed":sites}),
+                        )?;
+                    } else {
+                        write_native(
+                            &json!({"checked":checked,"authorized":false,"reason":"control_offline"}),
+                        )?;
+                    }
                 }
                 Ok(Event::Site(peer, id, checked, decision)) => {
                     host.refresh()?;

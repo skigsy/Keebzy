@@ -1,6 +1,6 @@
 # Build the optional managed controller from the portable source only.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Output,[string]$BrowserChecks)
+param([Parameter(Mandatory)][string]$Output,[string]$BrowserChecks,[string]$RenderChecks)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $base=Split-Path $PSScriptRoot -Parent
@@ -12,10 +12,12 @@ $csc=Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $shared=@('PresenceOverlay','ControlState','ControlDesk','DeskStyle','DesktopFrame','Sources','DeskProjection','Delivery','Crew','Roster') |
     ForEach-Object {Join-Path $native "$_.cs"}
 $shared+=(Join-Path $base "src/Protection.cs")
+$shared+=(Join-Path $base "src/Fonts.cs")
 $res=@("/resource:$native/defaults.json,sources.json","/resource:$base/extension/solid.png,orb.png",
     "/resource:$base/extension/idle.png,orb-idle.png","/resource:$base/extension/paused.png,orb-paused.png",
+    "/resource:$base/assets/fonts/Inter-Regular.ttf,Inter-Regular.ttf","/resource:$base/assets/fonts/Inter-SemiBold.ttf,Inter-SemiBold.ttf",
     "/resource:$base/extension/review.png,orb-review.png","/resource:$base/extension/keebzy-wordmark.png,wordmark.png")
-$flags=@('/nologo','/optimize+','/target:winexe','/platform:x64','/define:PRODUCTION',
+$flags=@('/nologo','/codepage:65001','/optimize+','/target:winexe','/platform:x64','/define:PRODUCTION',
     '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll')
 & $csc @flags @res "/out:$dest/T3PresenceOverlay.exe" @shared
 if($LASTEXITCODE){throw 'Controller build failed'}
@@ -29,6 +31,14 @@ try{
     if($BrowserChecks){Copy-Item -LiteralPath "$checks/checks.exe" -Destination $BrowserChecks -ErrorAction Stop}
     & "$checks/checks.exe"
     if($LASTEXITCODE){throw 'Controller safety checks failed'}
+    if($RenderChecks){
+        $render=(New-Item -ItemType Directory -Path $RenderChecks).FullName
+        New-Item -ItemType Directory "$checks/ui" | Out-Null
+        & $csc @flags @res /main:ManagedRenders /target:exe "/out:$checks/ui/renders.exe" @shared (Join-Path $base 'tests/e2e/ManagedRenders.cs')
+        if($LASTEXITCODE){throw 'Controller rendering checks failed to compile'}
+        & "$checks/ui/renders.exe" $render
+        if($LASTEXITCODE){throw 'Controller rendering checks failed'}
+    }
     node "$base/tests/e2e/adapter.mjs" $checks $js "$native/defaults.json"
     if($LASTEXITCODE){throw 'Adapter tests failed'}
 } finally {

@@ -25,7 +25,12 @@ const checks = new Map();
 // One shared color record per agent lives under the install's state/colors.
 // The host resolves and persists random defaults and the owner's choices;
 // this worker caches the snapshot for the popup, badges and tab groups.
-const agentInk = { blue:'#8ab4f8', purple:'#c58af9', cyan:'#78d9ec', green:'#81c995', orange:'#fcad70', pink:'#ff8bcb', yellow:'#fdd663', red:'#f28b82' };
+const agentInk = { blue:'#5ca1ff', purple:'#b689ff', cyan:'#2bd8ee', green:'#3fe0a3', orange:'#ff9855', pink:'#ff78bb', yellow:'#ffd25c', red:'#ff6c72' };
+const activityText = {
+  open:'opening a tab', navigate:'navigating', snapshot:'reading', pages:'reading', click:'clicking',
+  fill:'filling', fill_form:'filling', append:'typing', key:'typing', back:'going back', reload:'reloading',
+  hover:'hovering', scroll:'scrolling', screenshot:'capturing', wait:'waiting', verified:'checking progress',
+};
 const activeOrb = fetch(chrome.runtime.getURL('solid.png')).then(r => r.arrayBuffer())
   .then(bytes => 'data:image/png;base64,' + btoa(String.fromCharCode(...new Uint8Array(bytes)))).catch(() => null);
 const GROUP_COLORS = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
@@ -73,34 +78,43 @@ function applyColors(snapshot) {
   badge();
 }
 
+// A name alone does not establish ownership. Leave renamed, handed off,
+// mixed and user-created groups alone, even if they use the same title.
 async function recolorGroups() {
-  try {
-    const groups = await chrome.tabGroups.query({});
-    const updates = [];
-    for (const group of groups) {
-      if (typeof group.title !== 'string' || !group.title.startsWith('Keebzy · ')) continue;
-      const label = group.title.slice('Keebzy · '.length);
-      const color = colors.get(colorKey(label))?.color;
-      if (color && color !== group.color) updates.push(chrome.tabGroups.update(group.id, { color }).catch(() => {}));
+  if (!link.connected || link.paired !== 'this' || link.control !== 'running') return;
+  const updates = [];
+  for (const session of peers.values()) {
+    const color = colors.get(colorKey(session.preference))?.color;
+    if (!color) continue;
+    for (const [key, id] of session.groups) {
+      updates.push((async () => {
+        const group = await chrome.tabGroups.get(id);
+        if (group.color === color || key !== group.windowId + '|' + group.title) return;
+        const tabs = await chrome.tabs.query({ groupId:id });
+        if (link.control !== 'running' || session.groups.get(key) !== id ||
+            color !== agentColor(session.preference) || !tabs.length ||
+            tabs.some(t => !owns(t.id, session))) return;
+        await chrome.tabGroups.update(id, { color });
+      })().catch(() => {}));
     }
-    await Promise.all(updates);
-  } catch {}
+  }
+  await Promise.all(updates);
 }
 
 async function ensureSessionColor(session) {
-  const key = colorKey(session.client);
+  const key = colorKey(session.preference);
   if (session.colorResolved && colors.has(key)) return;
   const avoid = [];
   for (const other of peers.values()) {
     if (other === session) continue;
-    const color = colors.get(colorKey(other.client))?.color;
+    const color = colors.get(colorKey(other.preference))?.color;
     if (color) avoid.push(color);
   }
-  const reply = await hostColor({ action: 'resolve', agent: session.client, avoid });
+  const reply = await hostColor({ action: 'resolve', agent: session.preference, avoid });
   if (reply?.ok && GROUP_COLORS.includes(reply.color)) {
     colors.set(key, { color: reply.color, custom: reply.custom === true });
   } else if (!colors.has(key)) {
-    colors.set(key, { color: fallbackColor(session.client), custom: false });
+    colors.set(key, { color: fallbackColor(session.preference), custom: false });
   }
   session.colorResolved = true;
 }
@@ -132,6 +146,17 @@ function forgetTab(id) {
   for (const session of peers.values()) session.snapshots.delete(id);
 }
 chrome.tabs.onRemoved.addListener(forgetTab);
+chrome.permissions.onRemoved.addListener(()=>{
+  // A tab query may already contain title/URL data. Withhold it on revocation.
+  for (const session of peers.values()) {
+    session.snapshots.clear();
+    session.refresh=true;
+    if(session.call){
+      session.call.peerError='site_permission_required';
+      session.call.cancelCheck?.();
+    }
+  }
+});
 chrome.tabs.onUpdated.addListener((id, change) => {
   if (change.status === 'loading' || change.url) invalidateOthers(id);
 });
@@ -139,7 +164,10 @@ chrome.tabs.onUpdated.addListener((id, change) => {
 function revoke(peer, disconnected) {
   const session = peers.get(peer);
   if (!session) return;
-  if (session.call) session.call.cancelled = true;
+  if (session.call) {
+    session.call.cancelled = true;
+    session.call.cancelCheck?.();
+  }
   if (session.notice) {
     const { tabId, token } = session.notice;
     session.notice = null;
@@ -173,7 +201,9 @@ function sessionFor(peer, name) {
     const used = new Set([...peers.values()].map(s => s.client));
     let client = name;
     for (let i = 2; used.has(client); i++) client = name + ' #' + i;
-    peers.set(peer, { client, snapshots: new Map(), groups: new Map(), at: 0, target: '', pageId: null, colorResolved: false });
+    // Number same-name sessions for tab ownership only. Preferences use
+    // the same stable label the host, desktop and controller hash.
+    peers.set(peer, { client, preference:name, snapshots: new Map(), groups: new Map(), at: 0, target: '', pageId: null, colorResolved: false });
   }
   return peers.get(peer);
 }
@@ -184,17 +214,44 @@ function current(call) {
 }
 
 // The host sends any changed status first, on the same ordered port.
-async function recheck(call, site=call.site, listing=false) {
+async function hostCheck(call, request, timeoutMs) {
   current(call);
   const id = crypto.randomUUID();
+  let timer;
   try {
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(fail('peer_unavailable')), site ? 32000 : 3000);
-      checks.set(id, (ok,reason) => { clearTimeout(timeout); if(ok)resolve();else reject(fail(reason||'stopped')); });
-      call.port.postMessage({ op: 'check_peer', id, peer:call.peer, call:call.id, site, listing });
+    const reply = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(fail('peer_unavailable')), timeoutMs);
+      call.cancelCheck = () => reject(fail(call.peerError || 'stopped'));
+      checks.set(id, resolve);
+      call.port.postMessage({ ...request, id, peer:call.peer, call:call.id });
     });
     current(call);
-  } finally { checks.delete(id); }
+    if (reply.authorized !== true) throw fail(reply.reason || 'stopped');
+    return reply;
+  } finally {
+    clearTimeout(timer);
+    checks.delete(id);
+    delete call.cancelCheck;
+  }
+}
+
+function recheck(call, site = call.site) {
+  return hostCheck(call, { op:'check_peer', site }, site ? 32000 : 3000);
+}
+
+// Scope every decision to this call. A listing never requests a new grant.
+async function listedTabs(call, tabs) {
+  const ready = tabs.filter(tab => !tab.pendingUrl);
+  const origins = [...new Set(ready.map(tab => new URL(tab.url).origin))];
+  const visible = new Set();
+  for (let i = 0; i < origins.length; i += 128) {
+    const sites = origins.slice(i, i + 128);
+    const { allowed } = await hostCheck(call, { op:'check_sites', sites }, 5000);
+    if (!Array.isArray(allowed) || allowed.length > sites.length ||
+        !allowed.every(site => sites.includes(site))) throw fail('peer_unavailable');
+    for (const site of allowed) visible.add(site);
+  }
+  return ready.filter(tab => visible.has(new URL(tab.url).origin));
 }
 
 function fail(code, message) {
@@ -259,7 +316,7 @@ async function connect() {
 }
 
 async function fromHost(msg) {
-  if (msg.checked) return checks.get(msg.checked)?.(msg.authorized===true,msg.reason);
+  if (msg.checked) return checks.get(msg.checked)?.(msg);
   if (msg.colorReply) {
     const finish = colorRequests.get(msg.colorReply.id);
     if (finish) { colorRequests.delete(msg.colorReply.id); finish(msg.colorReply); }
@@ -305,7 +362,7 @@ async function stop(via) {
 
 function activity() {
   return [...peers.values()].filter(s => s.call || Date.now() - s.at < WORKING_MS)
-    .map(({ client, method, at, call, target, pageId }) => ({ client, color: agentColor(client), custom: agentCustom(client), method, at, pending: !!call, target: target || '', pageId: pageId || null }));
+    .map(({ client, preference, method, at, call, target, pageId }) => ({ client, color: agentColor(preference), custom: agentCustom(preference), method, at, pending: !!call, target: target || '', pageId: pageId || null }));
 }
 
 function badge() {
@@ -323,6 +380,8 @@ function badge() {
   }
   chrome.action.setBadgeText({ text });
   chrome.action.setBadgeBackgroundColor({ color: active.length && link.control === 'running' ? '#715223' : color });
+  if (link.scopedPause && link.paired === 'this' && link.control === 'running')
+    title = active.length ? title + ' · Some agents paused' : 'Keebzy · Only resumed agents can work';
   chrome.action.setTitle({ title });
 }
 
@@ -428,8 +487,10 @@ async function target(pageId,call) {
   return tab;
 }
 
-async function info(tab, session) {
-  const group = tab.groupId >= 0 ? await chrome.tabGroups.get(tab.groupId).catch(() => null) : null;
+async function info(tab, session, groups = new Map()) {
+  if (tab.groupId >= 0 && !groups.has(tab.groupId))
+    groups.set(tab.groupId, chrome.tabGroups.get(tab.groupId).catch(() => null));
+  const group = await groups.get(tab.groupId);
   const owner = owners.get(tab.id);
   return {
     pageId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, status: tab.status,
@@ -474,13 +535,13 @@ async function group(tabId, call, title) {
         (await chrome.tabs.query({groupId:existing.id})).every(t=>owns(t.id,call.session))) {
       current(call);
       await chrome.tabs.group({ groupId: existing.id, tabIds: [tabId] });
-      await chrome.tabGroups.update(existing.id, { title, color: agentColor(call.client) }).catch(() => {});
+      await chrome.tabGroups.update(existing.id, { title, color: agentColor(call.session.preference) }).catch(() => {});
       return;
     }
     const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
     current(call);
     call.session.groups.set(key, groupId);
-    await chrome.tabGroups.update(groupId, { title, color: agentColor(call.client) });
+    await chrome.tabGroups.update(groupId, { title, color: agentColor(call.session.preference) });
   } catch {}
 }
 
@@ -497,7 +558,7 @@ async function page(tabId, action) {
   return frame.result;
 }
 
-async function notice(tabId, call) {
+async function notice(tabId, call, method = call.session.method) {
   current(call);
   const previous = call.session.notice;
   if (previous && previous.tabId !== tabId) {
@@ -507,7 +568,7 @@ async function notice(tabId, call) {
   call.session.notice = {tabId, token};
   const orb = await activeOrb;
   current(call);
-  await page(tabId, { kind: 'notice', label: call.client, color:agentInk[agentColor(call.client)], orb, state: link.control, token });
+  await page(tabId, { kind: 'notice', label: call.client, activity:activityText[method], color:agentInk[agentColor(call.session.preference)], orb, state: link.control, token });
   current(call);
 }
 
@@ -579,7 +640,7 @@ async function act(pageId, call, action, glide = 160) {
   if (action.uid ? !snapshots?.has(action.uid) : !snapshots) throw fail('stale_uid', 'Take a fresh snapshot of this tab before acting.');
   if (action.trusted && action.kind==="key") action.focus=snapshots.focus||null;
   const tab = await target(pageId,call);
-  await notice(pageId, call);
+  await notice(pageId, call, action.append ? 'append' : action.kind);
   if (link.checkPeer) await recheck(call);
   invalidateOthers(pageId, call.session);
   if (action.kind === 'click' || action.kind === 'fill') {
@@ -606,7 +667,8 @@ async function act(pageId, call, action, glide = 160) {
     const pulse = setInterval(() => page(pageId, {kind:'extend',token}).catch(() => {}), 5000);
     try {
       if (result.origin !== new URL(tab.url).origin) throw fail('target_changed','Observe the page again before approval.');
-      await approve(call.session, { client: call.client, origin: result.origin, kind: result.approval });
+      await approve(call.session, { client:call.client, color:agentInk[agentColor(call.session.preference)], origin:result.origin,
+        destination:result.destination, kind:result.approval });
     } finally { clearInterval(pulse); }
     if (link.checkPeer) await recheck(call);
     current(call);
@@ -730,15 +792,10 @@ const methods = {
     const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
     const tabs = await chrome.tabs.query({windowType:'normal',...(windowId?{windowId}:{})});
     let visible=tabs.filter(t=>!t.incognito&&/^https?:/.test(t.url||'')&&!siteBlocked(t.url));
-    if(link.managed){
-      const allowed=new Set();
-      for(const site of new Set(visible.filter(t=>!t.pendingUrl).map(t=>new URL(t.url).origin))){
-        try{await recheck(call,site,true);allowed.add(site)}
-        catch(e){if(e.code!=='blocked_target')throw e}
-      }
-      visible=visible.filter(t=>!t.pendingUrl&&allowed.has(new URL(t.url).origin));
-    }
-    const all=await Promise.all(visible.map(tab=>info(tab,call.session)));
+    if (link.managed) visible = await listedTabs(call, visible);
+    const groups = new Map();
+    const all = await Promise.all(visible.map(tab => info(tab, call.session, groups)));
+    current(call);
     const pages=all.filter(t=>words.every(w=>[t.title,t.url,t.group].join(' ').toLowerCase().includes(w)));
     const out={pages};
     if(observeTitle){
@@ -1014,13 +1071,14 @@ const methods = {
 function approve(session, details) {
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
+    const timeout = config?.approvalTimeoutMs || 45000;
     const entry = {
-      session, details, windowId: null,
+      session, details, expiresAt:Date.now() + timeout, windowId: null,
       settle(decision) { decision === 'allow' ? resolve() : reject(fail(decision)); },
     };
     approvals.set(id, entry);
-    entry.timer = setTimeout(() => settleApproval(id, 'approval_timeout'), config?.approvalTimeoutMs || 45000);
-    chrome.windows.create({ url: APPROVE + '#' + id, type: 'popup', width: 460, height: 360, focused: true })
+    entry.timer = setTimeout(() => settleApproval(id, 'approval_timeout'), timeout);
+    chrome.windows.create({ url: APPROVE + '#' + id, type: 'popup', width: 480, height: 424, focused: true })
       .then(async (win) => {
         entry.windowId = win.id;
         if (!approvals.has(id)) { chrome.windows.remove(win.id).catch(() => {}); return; }
@@ -1070,6 +1128,17 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       if (!fromPopup || !port) return;
       secret().then((s) => { port?.postMessage({ op: 'pair', secret: s }); respond({ ok: true }); });
       return true;
+    case 'noticeFont':
+      if (!fromPage) return;
+      // Serve only the bundled typeface, once per document. No web-accessible URLs.
+      fetch(chrome.runtime.getURL('inter.woff2')).then(r => r.arrayBuffer())
+        .then(bytes => {
+          let data = '';
+          for (let i = 0; i < bytes.byteLength; i += 8192)
+            data += String.fromCharCode(...new Uint8Array(bytes, i, Math.min(8192, bytes.byteLength - i)));
+          respond(btoa(data));
+        }).catch(() => respond(null));
+      return true;
     case 'status':
       if (!fromPopup) return;
       connect().then(() => respond({ ...link, active: activity(), version: VERSION }));
@@ -1091,14 +1160,16 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
         return true;
       }
       (async () => {
-        const payload = { action, agent: client };
+        const agent = [...peers.values()].find(s=>s.client===client)?.preference;
+        if (!agent) return respond({ok:false,code:'unavailable'});
+        const payload = { action, agent };
         if (action === 'set') payload.color = msg.color;
         const reply = await hostColor(payload);
         if (!reply?.ok || !GROUP_COLORS.includes(reply.color)) {
           respond({ ok: false, code: reply?.code || 'unavailable' });
           return;
         }
-        colors.set(colorKey(client), { color: reply.color, custom: reply.custom === true });
+        colors.set(colorKey(agent), { color: reply.color, custom: reply.custom === true });
         await recolorGroups();
         badge();
         respond({ ok: true, color: reply.color, custom: reply.custom === true });
@@ -1108,7 +1179,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     case 'approval':
       if (fromApprove) {
         const entry = approvals.get(msg.id);
-        respond(entry ? { ...entry.details, timeoutMs: config?.approvalTimeoutMs || 45000 } : null);
+        respond(entry ? { ...entry.details, expiresAt:entry.expiresAt } : null);
       }
       return;
     case 'decide':
@@ -1201,7 +1272,13 @@ function pageAction(a) {
   const hidden = el => secret(el) || payment(el);
   const review = (el, kind) => {
     const identity = JSON.stringify([location.href, kind, el.localName, el.type, label(el), el.form?.action, el.formAction, el.href, el.target, el.form?.method, el.formMethod, el.formTarget]);
-    if (!a.approved) return { approval: kind, review: identity, origin: location.origin };
+    if (!a.approved) {
+      // Show the receiving origin separately for cross-site links and forms.
+      // Keep paths, queries and field contents out of the review.
+      const href = el.href || (el.hasAttribute('formaction') ? el.formAction : el.form?.action);
+      const destination = href ? new URL(href, location.href).origin : location.origin;
+      return { approval:kind, review:identity, origin:location.origin, destination };
+    }
     if (a.approved !== identity) return { error: 'target_changed', message: 'The reviewed control changed. Observe again.' };
   };
   const role = (el) => {
@@ -1266,13 +1343,14 @@ function pageAction(a) {
       bar.style.bottom = y < 76 ? '12px' : 'auto';
       const tag = root.querySelector('.agent-tag');
       if (tag) {
-        tag.style.left = Math.max(4, Math.min(x + 20, innerWidth - 155)) + 'px';
-        tag.style.top = Math.max(4, Math.min(y + 26, innerHeight - 29)) + 'px';
         tag.style.display = 'block';
+        const width = tag.offsetWidth;
+        tag.style.left = Math.max(4, x + width + 21 > innerWidth ? x - width - 5 : x + 16) + 'px';
+        tag.style.top = Math.max(4, y + 50 > innerHeight ? y - 28 : y + 21) + 'px';
       }
       pointer.style.display = 'block';
       pointer.style.transform = 'translate(' + x + 'px,' + y + 'px)';
-      return { x: x + 12, y: y + 14 };
+      return { x, y };
     }
     pointer.style.display = 'none';
     root.querySelector('.agent-tag')?.style.setProperty('display','none');
@@ -1308,35 +1386,49 @@ function pageAction(a) {
       const host = document.createElement('keebzy-notice');
       host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;inset:0!important;pointer-events:none!important;';
       const root = host.attachShadow({ mode: 'open' });
+      chrome.runtime.sendMessage({type:'noticeFont'}).then(async encoded => {
+        if (!encoded) return;
+        const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+        const face = new FontFace('Keebzy Inter', bytes, {weight:'100 900'});
+        document.fonts.add(await face.load());
+      }).catch(() => {});
       const style = document.createElement('style');
       style.textContent = `
-        .edge { position:fixed; inset:0; box-shadow:inset 0 0 0 2px #e3c98f,inset 0 0 18px #e3c98f60; animation:edge .35s ease-out both; }
-        .bar { position:fixed; top:12px; left:50%; transform:translateX(-50%); max-width:calc(100vw - 32px);
-          display:flex; gap:10px; align-items:center; font:13px/1.3 Inter,"Segoe UI",system-ui,sans-serif; color:#f0f6fc;
-          background:linear-gradient(#191e26,#0c1016); border-radius:14px; padding:8px 9px 8px 13px;
-          box-shadow:0 8px 26px #01040970,inset 0 0 0 1px #ffffff1c; white-space:nowrap; }
-        .bar::before { content:""; border-radius:50%; width:19px; height:19px; flex:none;
-          background:radial-gradient(ellipse 2px 4px at 36% 55%,#241b12 90%,transparent),
-            radial-gradient(ellipse 2px 4px at 64% 55%,#241b12 90%,transparent),
-            radial-gradient(circle at 40% 22%,#fff6de,#e4bd75 62%,#85612c);box-shadow:0 0 11px #e3c98f60; }
+        .edge { position:fixed; inset:0; box-shadow:inset 0 0 0 2px #e6c385,inset 0 0 14px #ebb75436; }
+        .bar { position:fixed; top:12px; left:50%; transform:translateX(-50%); max-width:calc(100vw - 24px);
+          display:flex; box-sizing:border-box; gap:9px; align-items:center; font:500 13px/1.35 "Keebzy Inter",Inter,"Segoe UI",system-ui,sans-serif;
+          color:#f5f7ff; background:linear-gradient(#202534,#0b0f19); border-radius:28px; padding:7px 8px 7px 11px;
+          border:1px solid #454b5c; box-shadow:0 7px 22px #0104094d,inset 0 1px #ffffff0c; white-space:nowrap; }
+        .orb { width:25px; height:25px; flex:none; filter:drop-shadow(0 0 5px #f4cc7855); }
         .brand { display:flex; align-items:center; flex:none; }
-        .brand svg { display:block; width:auto; height:20px; overflow:visible; }
-        .who { border-left:1px solid #ffffff25; padding-left:10px; text-overflow:ellipsis; overflow:hidden; color:#e9d7af; unicode-bidi:isolate; }
-        button { pointer-events:auto; font:600 12px/1.25 Inter,"Segoe UI",system-ui; border:0; border-radius:8px; padding:7px 10px; color:#18150f;
-          background:linear-gradient(#f9e8c1,#d5b06e); cursor:pointer; }
-        kbd { margin-left:6px; font:11px system-ui; opacity:.7 }
-        svg.pointer { position:fixed; left:0; top:0; overflow:visible; display:none; filter:drop-shadow(0 1px 3px #100d0980) drop-shadow(0 0 7px #e3c98fa8) }
-        .ripple { position:fixed; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%; border:2px solid #f3d391;
-          box-shadow:0 0 16px #e3c98fc4; pointer-events:none; animation:ripple .5s cubic-bezier(.2,.7,.3,1) forwards; }
+        .brand svg { display:block; width:auto; height:21px; overflow:visible; }
+        .who { border-left:1px solid #ffffff25; padding:1px 3px 1px 10px; text-overflow:ellipsis; overflow:hidden; unicode-bidi:isolate; }
+        .who::before { content:""; display:inline-block; vertical-align:1px; width:8px; height:8px; background:var(--ink);
+          border-radius:50%; margin-right:7px; box-shadow:0 0 8px color-mix(in srgb,var(--ink) 45%,transparent); }
+        button { flex:none; pointer-events:auto; font:600 12px/1.25 "Keebzy Inter",Inter,"Segoe UI",system-ui;
+          border:1px solid #bc5e64; border-radius:18px; padding:7px 12px; color:#ffb6b1; background:#49242d; cursor:pointer; }
+        button:hover { background:#602c35; }
+        kbd { margin-left:6px; font:11px "Keebzy Inter",system-ui; color:#ffceca }
+        svg.pointer { position:fixed; left:0; top:0; overflow:visible; display:none;
+          filter:drop-shadow(0 1px 2px #0006) drop-shadow(0 0 6px color-mix(in srgb,var(--ink) 75%,transparent)); }
+        .agent-tag { position:fixed; display:none; max-width:min(160px,43vw); pointer-events:none;
+          padding:4px 11px; border-radius:14px; font:650 12px/1.3 "Keebzy Inter",Inter,"Segoe UI",system-ui;
+          color:#090e1a; background:var(--ink); white-space:nowrap; unicode-bidi:isolate; text-overflow:ellipsis; overflow:hidden;
+          box-shadow:0 2px 5px #0003,0 0 11px color-mix(in srgb,var(--ink) 38%,transparent); }
+        .ripple { position:fixed; box-sizing:border-box; width:28px; height:28px; margin:-14px 0 0 -14px; border-radius:50%;
+          border:2px solid var(--ink); box-shadow:0 0 9px var(--ink); pointer-events:none; }
         @media(prefers-reduced-motion:no-preference) {
-          .bar { animation:slide .26s cubic-bezier(.2,.8,.3,1) both; }
-          svg.pointer { transition:transform .26s cubic-bezier(.2,.8,.3,1) } svg.pointer path { animation:float 2.6s ease-in-out infinite }
+          .bar { animation:slide .17s ease-out both; }
+          .edge { animation:edge .17s ease-out both; }
+          .ripple { animation:ripple .48s cubic-bezier(.2,.7,.3,1) forwards; }
+          svg.pointer { transition:transform .1s ease-out; }
+          .agent-tag { transition:left .1s ease-out,top .1s ease-out; }
         }
-        @keyframes slide { from { transform:translate(-50%,-12px); opacity:0 } to { transform:translate(-50%,0); opacity:1 } }
-        @keyframes edge { from { opacity:0 } to { opacity:1 } }
-        @keyframes ripple { from { transform:scale(.25); opacity:.95 } to { transform:scale(2.2); opacity:0 } }
-        @keyframes float { 50% { transform:translate(1px,1px) rotate(2deg) } }
-        @media(max-width:380px) { .brand,kbd { display:none } }
+        @keyframes slide { from { transform:translate(-50%,-5px); opacity:0 } }
+        @keyframes edge { from { opacity:0 } }
+        @keyframes ripple { from { transform:scale(.35); opacity:.95 } to { transform:scale(2.1); opacity:0 } }
+        @media(max-width:440px) { .brand,kbd { display:none } .bar {gap:5px} }
+        @media(max-width:250px) { .orb { display:none } .who {padding:0;border:0} }
         @media print { :host{display:none!important} }`;
       const edge = document.createElement('div');
       edge.className = 'edge';
@@ -1346,13 +1438,11 @@ function pageAction(a) {
       pointer.setAttribute('width', '25');
       pointer.setAttribute('height', '28');
       pointer.setAttribute('aria-hidden', 'true');
-      pointer.innerHTML = '<defs><linearGradient id="gold" x2=".4" y2="1"><stop stop-color="#fffbed"/><stop offset="1" stop-color="#dbad59"/></linearGradient></defs>' +
-        '<path fill="url(#gold)" stroke="#392913" stroke-width="1" d="M.82 3.58C.3 1.28 1.53 .42 3.52 1.69L17.04 9.31C18.87 10.35 18.75 12.63 16.71 13.2C14.19 13.87 11.85 13.68 10.54 14.59C9.23 15.51 8.62 17.77 7.13 19.92C5.89 21.64 3.71 20.96 3.36 18.89Z"/>';
+      pointer.innerHTML = '<path fill="var(--ink)" stroke="white" stroke-linejoin="round" stroke-width="1.45" d="M1 1 L18.8 10.9 L10.2 12.6 L5.2 20.8 Z"/>';
       addEventListener('scroll', () => { pointer.style.display = 'none'; }, true);
       addEventListener('resize', () => { pointer.style.display = 'none'; });
       const tag = document.createElement('span');
       tag.className = 'agent-tag';
-      tag.style.cssText = 'display:none;position:fixed;max-width:138px;padding:3px 8px;border-radius:12px;font:600 12px/1.25 system-ui;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:#16151d;pointer-events:none';
       for (const event of ['scroll','resize']) addEventListener(event, () => { tag.style.display = 'none'; }, true);
       root.append(edge, pointer, tag);
       const bar = document.createElement('div');
@@ -1378,7 +1468,7 @@ function pageAction(a) {
       who.className = 'who';
       const button = document.createElement('button');
       button.type = 'button';
-      button.textContent = 'Stop';
+      button.textContent = 'Stop all';
       const kbd = document.createElement('kbd');
       kbd.textContent = 'Esc';
       button.append(kbd);
@@ -1387,7 +1477,12 @@ function pageAction(a) {
       addEventListener('keydown', (e) => {
         if (e.isTrusted && e.key === 'Escape' && S.host?.isConnected && S.host.style.display !== 'none' && !S.stopped) stopNow('esc');
       }, true);
-      bar.append(brand, who, button);
+      const orb = document.createElement('img');
+      orb.alt = '';
+      orb.className = 'orb';
+      if (a.orb) orb.src = a.orb;
+      orb.onerror = () => orb.remove();
+      bar.append(orb, brand, who, button);
       root.append(style, bar);
       S.host = host;
     }
@@ -1401,14 +1496,9 @@ function pageAction(a) {
       document.head.append(S.orb);
     }
     if (S.stopped) clearMark();
-    const ink = a.color || '#fdd663';
-    const tag = root.querySelector('.agent-tag');
-    tag.textContent = a.label;
-    tag.style.backgroundColor = ink;
-    tag.style.boxShadow = '0 0 14px ' + ink + '88';
-    root.querySelector('svg.pointer stop:last-child').setAttribute('stop-color', ink);
-    root.querySelector('svg.pointer').style.filter = 'drop-shadow(0 0 7px ' + ink + ')';
-    root.querySelector('.who').textContent = S.stopped ? 'Stopped' : a.label + ' is working';
+    S.host.style.setProperty('--ink', a.color || '#ffd25c', 'important');
+    root.querySelector('.agent-tag').textContent = a.label;
+    root.querySelector('.who').textContent = S.stopped ? 'Stopped' : a.label + ' is ' + (a.activity || 'reading');
     root.querySelector('button').style.display = S.stopped ? 'none' : '';
     S.host.style.setProperty('display', 'block', 'important');
     arm();

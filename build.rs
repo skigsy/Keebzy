@@ -7,9 +7,15 @@ fn main() {
         ("extension/keebzy-wordmark.png", "KeebzyWordmark.png"),
         ("extension/solid.png", "KeebzyOrb.png"),
     ];
-    for file in ["src/Desktop.cs", "src/Overlay.cs", "src/Protection.cs"]
-        .into_iter()
-        .chain(resources.iter().map(|r| r.0))
+    for file in [
+        "src/Desktop.cs",
+        "src/Overlay.cs",
+        "src/SetupWizard.cs",
+        "src/Fonts.cs",
+        "src/Protection.cs",
+    ]
+    .into_iter()
+    .chain(resources.iter().map(|r| r.0))
     {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -56,6 +62,8 @@ fn main() {
         .arg(root.join("src").join("Protection.cs"))
         .arg(root.join("src").join("Desktop.cs"))
         .arg(root.join("src").join("Overlay.cs"))
+        .arg(root.join("src").join("SetupWizard.cs"))
+        .arg(root.join("src").join("Fonts.cs"))
         .status()
         .expect("Windows .NET Framework 4 compiler");
     assert!(status.success(), "Could not compile desktop helper");

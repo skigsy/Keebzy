@@ -10,43 +10,21 @@ using System.Drawing.Text;
 using System.Windows.Forms;
 
 internal static class DeskStyle {
-    // Direction A warm obsidian dark glass. Gold stays the primary action color and Muse keeps its blue.
-    internal static readonly Color Ink=Color.FromArgb(24,18,8), Surface=Color.FromArgb(20,20,24),
-        SurfaceTop=Color.FromArgb(28,28,33), SurfaceBottom=Color.FromArgb(18,18,22),
-        BarTop=Color.FromArgb(30,30,35), BarBottom=Color.FromArgb(19,19,23),
-        Line=Color.FromArgb(38,38,45), LineBright=Color.FromArgb(54,54,64),
-        Gold=Color.FromArgb(227,201,143), GoldTop=Color.FromArgb(246,230,190), GoldBottom=Color.FromArgb(196,154,76),
-        Text=Color.FromArgb(240,240,244), Muted=Color.FromArgb(161,161,170), Faint=Color.FromArgb(108,108,117),
-        Coral=Color.FromArgb(240,136,126), Emerald=Color.FromArgb(130,226,193),
-        Raised=Color.FromArgb(34,34,40), RaisedEdge=Color.FromArgb(62,62,72), Selected=Color.FromArgb(27,27,32), Footer=Color.FromArgb(14,14,17);
-    static readonly Color WarmRimTop=Color.FromArgb(56,56,66), WarmRimBottom=Color.FromArgb(36,36,44);
-
-    static readonly PrivateFontCollection Fonts=LoadFonts();
-    static FontFamily fraunces,inter;
-    static PrivateFontCollection LoadFonts(){
-        var col=new PrivateFontCollection();
-        try{
-            string root=AppDomain.CurrentDomain.BaseDirectory;
-            foreach(string sub in new[]{"extension","assets",""}){
-                string f=Path.Combine(root,sub,"fraunces-regular.ttf");
-                string i=Path.Combine(root,sub,"inter-regular.ttf");
-                if(File.Exists(f)&&fraunces==null){col.AddFontFile(f);fraunces=col.Families.FirstOrDefault(x=>x.Name.IndexOf("Fraunces",StringComparison.OrdinalIgnoreCase)>=0);}
-                if(File.Exists(i)&&inter==null){col.AddFontFile(i);inter=col.Families.FirstOrDefault(x=>x.Name.IndexOf("Inter",StringComparison.OrdinalIgnoreCase)>=0);}
-            }
-        }catch{}
-        return col;
-    }
+    internal static readonly Color Ink=Color.FromArgb(24,18,8), Surface=Color.FromArgb(16,20,32),
+        SurfaceTop=Color.FromArgb(31,36,52), SurfaceBottom=Color.FromArgb(11,15,25),
+        BarTop=Color.FromArgb(31,35,50), BarBottom=Color.FromArgb(12,15,25),
+        Line=Color.FromArgb(42,48,63), LineBright=Color.FromArgb(68,77,95),
+        Gold=Color.FromArgb(255,210,133), GoldTop=Color.FromArgb(255,225,166), GoldBottom=Color.FromArgb(243,188,94),
+        Text=Color.FromArgb(245,247,253), Muted=Color.FromArgb(184,194,214), Faint=Color.FromArgb(151,164,185),
+        Coral=Color.FromArgb(255,146,139), Emerald=Color.FromArgb(130,226,193),
+        Raised=Color.FromArgb(38,44,59), RaisedEdge=Color.FromArgb(66,74,93), Selected=Color.FromArgb(31,36,51), Footer=Color.FromArgb(12,15,25);
+    static readonly Color WarmRimTop=LineBright,WarmRimBottom=Line;
     internal static Font BrandFont(float size,GraphicsUnit unit=GraphicsUnit.Pixel){
         return UiFont(size,FontStyle.Bold,unit);
     }
     internal static Font UiFont(float size,FontStyle style=FontStyle.Regular,GraphicsUnit unit=GraphicsUnit.Pixel){
-        if(inter!=null){
-            try{return new Font(inter,size,style,unit);}catch{}
-        }
-        return style==FontStyle.Bold?new Font("Segoe UI",size,FontStyle.Bold,unit):
-            new Font(style==FontStyle.Regular?"Segoe UI":"Segoe UI Semibold",size,FontStyle.Regular,unit);
+        return Fonts.Make(size,style==FontStyle.Bold,unit);
     }
-
     internal static Color Tint(string mode){
         return mode=="Muse"?Sources.Muse.accent:mode=="Blue"?Color.FromArgb(77,150,255):mode=="Teal"?Color.FromArgb(28,196,176):
             mode=="Violet"?Color.FromArgb(148,108,246):Gold;
@@ -177,19 +155,6 @@ internal static class DeskStyle {
         using(var fmt=new StringFormat(StringFormat.GenericTypographic){FormatFlags=StringFormatFlags.NoWrap|StringFormatFlags.MeasureTrailingSpaces})
             return g.MeasureString(text,font,PointF.Empty,fmt).Width;
     }
-    internal static float DrawSourcePill(Graphics g,string label,Color accent,float x,float y,float height,Font font){
-        float tw=(float)Math.Ceiling(MeasureText(g,label,font));
-        float w=tw+24f;
-        var rect=new RectangleF(x,y,w,height);
-        using(var path=Shape(rect,height/2f)){
-            using(var fill=new SolidBrush(Color.FromArgb(30,accent)))g.FillPath(fill,path);
-            using(var pen=new Pen(Color.FromArgb(92,accent),1f))g.DrawPath(pen,path);
-        }
-        DrawGlowDot(g,x+10f,y+height/2f,2.6f,accent);
-        Color ink=Color.FromArgb(255,Math.Min(255,(int)accent.R+48),Math.Min(255,(int)accent.G+44),Math.Min(255,(int)accent.B+38));
-        Write(g,label,font,ink,new RectangleF(x+16f,y-0.5f,tw+6f,height+1f));
-        return w;
-    }
     internal static float DrawSurfaceChip(Graphics g,string surface,float x,float y,float height,Font font){
         if(String.IsNullOrEmpty(surface))return 0f;
         float tw=(float)Math.Ceiling(MeasureText(g,surface,font));
@@ -242,19 +207,14 @@ internal static class DeskStyle {
     }
 
     internal const int ShadowX=10,ShadowTop=6,ShadowBottom=12;
-    // Direction A: floating gold orb above a single calm dark-glass pill.
-    internal const int OrbCenterY=ShadowTop+36,OrbHitRadius=34;
-    internal const int PillTop=ShadowTop+74,PillHeight=38;
-    internal const int PillWidth=440,AskPillWidth=610;
-    internal const int CapsuleWidth=PillWidth,BarWidth=AskPillWidth+ShadowX*2;
-    internal const int ActionsLeft=ShadowX+370,ExpandLeft=ShadowX+374,ExpandWidth=54;
-    internal const int StopLeft=ShadowX+436,StopWidth=92,HideLeft=ShadowX+532,HideRight=ShadowX+556;
-    internal const int RowsLeft=ShadowX+102;
+    internal const int PillTop=ShadowTop,PillHeight=48;
+    internal const int PillWidth=344,AskPillWidth=546;
+    internal const int BarWidth=PillWidth+ShadowX*2;
     internal const int PassiveWidth=320+ShadowX*2;
     internal static int CapsuleHeight(int rows){return PillHeight;}
     internal static int BarHeight(int rows){return PillTop+PillHeight+ShadowBottom;}
-    internal static int ButtonTop(int totalHeight){return PillTop+(PillHeight-28)/2;}
-    internal static float BarScale(float dpi,int width){return Math.Min(dpi,width/(float)(BarWidth+20));}
+    internal static int ButtonTop(int totalHeight){return ShadowTop+5;}
+    internal static float BarScale(float dpi,int width,bool asking=false){return Math.Min(dpi,width/(float)((asking?AskPillWidth+ShadowX*2:BarWidth)+20));}
     internal static Size BarSize(float scale,bool passive=false,int rows=1){
         int w=passive?PassiveWidth:BarWidth;
         int h=passive?48+ShadowTop+ShadowBottom:BarHeight(1);
@@ -401,167 +361,142 @@ internal static class DeskStyle {
         using(var b=new SolidBrush(Color.FromArgb(alpha,243,223,174)))
             g.FillPolygon(b,new[]{new PointF(cx-w*0.35f,cy-h),new PointF(cx+w*0.65f,cy),new PointF(cx-w*0.35f,cy+h)});
     }
-    // Round End (X) button, only shown on paused rows to the left of Play.
-    internal static void DrawEndCircle(Graphics g,RectangleF r,bool hot,bool disabled=false){
-        g.SmoothingMode=SmoothingMode.AntiAlias;
-        int alpha=disabled?95:255;
-        Color bg=hot?Color.FromArgb(40,240,120,110):Color.FromArgb(16,255,255,255);
-        Color ink=hot?Color.FromArgb(alpha,244,176,168):Color.FromArgb(alpha,161,161,168);
-        using(var fill=new SolidBrush(bg))g.FillEllipse(fill,r);
-        float cx=r.X+r.Width/2f,cy=r.Y+r.Height/2f,d=3.8f;
-        using(var pen=new Pen(ink,1.5f){StartCap=LineCap.Round,EndCap=LineCap.Round}){
-            g.DrawLine(pen,cx-d,cy-d,cx+d,cy+d);
-            g.DrawLine(pen,cx+d,cy-d,cx-d,cy+d);
+    // Keep the name and count distinct, including when the global gate is on
+    // but the owner has explicitly resumed one agent.
+    internal static string Summary(List<AgentRow> agents,bool stopped,out string title){
+        int paused=agents.Count(a=>a.AllStopped);
+        int working=agents.Count(a=>a.routes.Any(r=>r.active&&!r.stopped));
+        if(stopped){title="Stopped";return paused==0?"New work held":"All "+paused+" held";}
+        if(agents.Count==1){
+            title=agents[0].label;
+            return agents[0].detail??"Waiting";
+        }
+        title=paused==0?DeskProjection.Header(agents):working>0?working+" working":(agents.Count-paused)+" waiting";
+        return paused>0?paused+" paused":working>0?working+" working":"Waiting";
+    }
+    internal static bool CanResume(List<AgentRow> agents,bool held){
+        return agents.Count>0?agents.All(a=>a.AllStopped):held;
+    }
+    static void Decision(Graphics g,BarView view,RectangleF area,Font font,string text,string action,string tip){
+        if(action=="allow")DrawGoldButton(g,area,15,view.hover==action,false);
+        else DrawDarkButton(g,area,15,view.hover==action,false);
+        Write(g,text,font,action=="allow"?Ink:Text,area,true);
+        view.hits.Add(new BarHit{area=area,action=action,tip=tip,request=view.request});
+    }
+    internal static int TargetHeight(string subject,float width,float scale){
+        using(var probe=new Bitmap(1,1))
+        using(var g=Graphics.FromImage(probe))
+        using(var font=UiFont(13f*scale)){
+            g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+            return (int)Math.Ceiling(g.MeasureString(subject,font,(int)((width-8)*scale)).Height/scale)+10;
         }
     }
-    // Direction A pill + orb surface. Returns the layered bitmap and populates view.hits and view.tips.
+    internal static void DrawTarget(Graphics g,string subject,Font font,RectangleF area){
+        using(var ink=new SolidBrush(Text))
+        using(var format=new StringFormat{Trimming=StringTrimming.None,LineAlignment=StringAlignment.Center})
+            g.DrawString(subject,font,ink,area,format);
+    }
     internal static Bitmap Bar(List<AgentRow> agents,float scale,BarView view){
-        int totalW=BarWidth,totalH=BarHeight(1);
-        var image=new Bitmap((int)Math.Ceiling(totalW*scale),(int)Math.Ceiling(totalH*scale),PixelFormat.Format32bppPArgb);
         view.hits.Clear();view.tips.Clear();
-        bool allPaused=agents.Count>0&&agents.TrueForAll(x=>x.AllStopped);
-        bool showPlayAll=allPaused||view.allHeld;
-        var front=agents.FirstOrDefault(a=>a.pointer&&!a.AllStopped)??agents.FirstOrDefault(a=>!a.AllStopped);
-        var subject=view.askAgent??front;
-        var needOthers=agents.Where(a=>a!=subject&&!a.AllStopped&&(a.review||a.question)).ToList();
         bool asking=!String.IsNullOrEmpty(view.askSubject);
-        float pw=asking?AskPillWidth:PillWidth;
-        float px=(totalW-pw)/2f,py=PillTop;
-        var pill=new RectangleF(px,py,pw,PillHeight);
+        bool resume=!asking&&CanResume(agents,view.allHeld);
+        int w=asking?AskPillWidth:PillWidth;
+        int h=asking?94+TargetHeight(view.askSubject,w-36,scale):PillHeight;
+        var image=new Bitmap((int)Math.Ceiling((w+ShadowX*2)*scale),(int)Math.Ceiling((h+ShadowTop+ShadowBottom)*scale),PixelFormat.Format32bppPArgb);
+        var pill=new RectangleF(ShadowX,ShadowTop,w,h);
         view.pillRect=pill;
-        float orbCx=totalW/2f,orbCy=OrbCenterY;
-        view.hits.Add(new BarHit{area=new RectangleF(orbCx-OrbHitRadius,orbCy-OrbHitRadius,OrbHitRadius*2f,OrbHitRadius*2f),action="expand",tip="Show all agents"});
-
         using(var g=Graphics.FromImage(image))
-        using(var nameFont=UiFont(13f,FontStyle.Bold))
-        using(var bodyFont=UiFont(13f))
-        using(var countFont=UiFont(11.5f,FontStyle.Bold))
-        using(var btnFont=UiFont(12f,FontStyle.Bold)){
+        using(var name=UiFont(13.5f,FontStyle.Bold))
+        using(var body=UiFont(13f))
+        using(var button=UiFont(12f,FontStyle.Bold)){
             g.ScaleTransform(scale,scale);
             g.SmoothingMode=SmoothingMode.AntiAlias;
             g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-            g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-
-            // Dark glass pill with optional gold approval aura.
-            DrawShadow(g,pill,PillHeight/2f,7,4f);
+            DrawCapsule(g,pill,asking?18f:24f);
+            var main=new RectangleF(pill.Right-85,pill.Y+9,76,30);
+            string action=resume?"resume":"stop";
+            bool hot=view.hover==action;
+            if(resume)DrawGoldButton(g,main,15,hot,false);
+            else Box(g,main,15,Color.FromArgb(hot?102:53,245,84,80),Color.FromArgb(hot?208:134,255,115,110));
+            Write(g,resume?"Resume":"Stop all",button,resume?Ink:Color.FromArgb(255,176,171),main,true);
+            view.hits.Add(new BarHit{area=main,action=action,tip=resume?"Resume everyone still paused":"Stop all · Esc"});
+            float x=pill.Left+46,cy=PillTop+24;
             if(asking){
-                using(var aura=Shape(RectangleF.Inflate(pill,3f,3f),PillHeight/2f+3f))
-                using(var b=new SolidBrush(Color.FromArgb(34,227,201,143)))g.FillPath(b,aura);
+                string who=view.askAgent==null?"Keebzy":view.askAgent.label;
+                Write(g,who+"  ·  "+view.askAction+"  ·  "+view.askRisk,name,GoldTop,new RectangleF(x,PillTop,main.X-x-8,48));
+                var target=new RectangleF(pill.Left+18,PillTop+42,w-36,h-94);
+                int fitted,lines;
+                using(var format=new StringFormat{Trimming=StringTrimming.None})
+                    g.MeasureString(view.askSubject,body,target.Size,format,out fitted,out lines);
+                bool visible=fitted==view.askSubject.Length;
+                DrawTarget(g,visible?view.askSubject:"Destination does not fit. Decline this request.",body,target);
+                float bottom=pill.Bottom-42;
+                Write(g,"Expires after 25 seconds",button,Muted,new RectangleF(pill.Left+16,bottom,169,30));
+                if(visible)Decision(g,view,new RectangleF(pill.Right-116,bottom,102,30),button,"Allow once","allow","Allow this action once");
+                if(visible&&view.askRisk=="Access")
+                    Decision(g,view,new RectangleF(pill.Right-222,bottom,98,30),button,"Remember","remember","Always allow this destination");
+                Decision(g,view,new RectangleF(pill.Right-(view.askRisk=="Access"?312:206),bottom,82,30),button,"Decline","deny","Decline this request");
+                return image;
             }
-            using(var path=Shape(pill,PillHeight/2f)){
-                using(var fill=new LinearGradientBrush(new PointF(pill.X,pill.Y),new PointF(pill.X,pill.Bottom),
-                    Color.FromArgb(236,27,27,31),Color.FromArgb(238,18,18,22)))
-                    g.FillPath(fill,path);
-                using(var inner=Shape(RectangleF.Inflate(pill,-1f,-1f),PillHeight/2f-1f))
-                using(var hi=new LinearGradientBrush(new PointF(pill.X,pill.Y+1f),new PointF(pill.X,pill.Bottom-1f),
-                    Color.FromArgb(24,255,255,255),Color.FromArgb(0,255,255,255)))
-                using(var hiPen=new Pen(hi,1f))g.DrawPath(hiPen,inner);
-                Color edge=asking?Color.FromArgb(155,227,201,143):Color.FromArgb(34,255,255,255);
-                using(var pen=new Pen(edge,1f))g.DrawPath(pen,path);
-            }
-
-            // Right-aligned controls inside the pill: Pause/Play everyone circle + Count chip.
-            float right=pill.Right-5f;
-            var mainBtn=new RectangleF(right-28f,py+5f,28f,28f);
-            if(agents.Count>0||asking){
-                bool hot=view.hover=="stop";
-                if(showPlayAll&&!asking){
-                    DrawPlayCircle(g,mainBtn,hot,view.cooling);
-                    view.hits.Add(new BarHit{area=mainBtn,action="stop",tip="Resume everyone still paused"});
-                }else{
-                    DrawPauseCircle(g,mainBtn,true,hot);
-                    view.hits.Add(new BarHit{area=mainBtn,action="stop",tip="Pause everyone \u00b7 Esc"});
+            float cx=main.X-16;
+            if(agents.Count>0)Chevron(g,cx,cy,view.below==view.expanded,view.hover=="expand"?Text:Muted,4.5f,1.65f);
+            float end=cx-10;
+            int count=Math.Min(3,agents.Count);
+            for(int i=count-1;i>=0;i--){
+                float center=cx-18-8*(count-i-1);
+                Color tint=agents[i].AllStopped?Faint:agents[i].ColorPreference.Color;
+                using(var fill=new SolidBrush(tint))
+                using(var edge=new Pen(Surface,1.45f)){
+                    g.FillEllipse(fill,center-5.5f,cy-5.5f,11,11);
+                    g.DrawEllipse(edge,center-5.5f,cy-5.5f,11,11);
                 }
-                right=mainBtn.X-6f;
+                end=center-10;
             }
-
-            // Count chip: count number + optional gold needs-you dot + smaller padded chevron.
-            string countText=agents.Count.ToString();
-            float cntTextW=(float)Math.Ceiling(MeasureText(g,countText,countFont));
-            float cntW=cntTextW+(needOthers.Count>0?16f:0f)+30f;
-            var cntRect=new RectangleF(right-cntW,py+5f,cntW,28f);
-            if(view.hover=="expand"){
-                using(var cp=Shape(cntRect,14f))using(var cb=new SolidBrush(Color.FromArgb(22,255,255,255)))g.FillPath(cb,cp);
-            }
-            float cx=cntRect.X+6f;
-            Write(g,countText,countFont,Color.FromArgb(161,161,168),new RectangleF(cx,py,cntTextW+5f,PillHeight));
-            cx+=cntTextW+11f;
-            if(needOthers.Count>0){
-                DrawGlowDot(g,cx+2f,py+PillHeight/2f,3f,Gold);
-                cx+=11f;
-            }
-            Chevron(g,cntRect.Right-8.5f,py+PillHeight/2f+0.3f,view.below==view.expanded,Color.FromArgb(161,161,168),3.2f,1.35f);
-            string cntTip=agents.Count+(agents.Count==1?" agent":" agents")+(needOthers.Count>0?" \u00b7 "+String.Join(", ",needOthers.Select(a=>a.label))+(needOthers.Count==1?" needs you":" need you"):"");
-            view.hits.Add(new BarHit{area=cntRect,action="expand",tip=cntTip});
-            right=cntRect.X-6f;
-
-            // Approval buttons sit left of the count chip when an approval is active.
-            if(asking){
-                float allowW=82f,denyW=68f,remW=view.askRisk=="Access"?82f:0f;
-                var allowR=new RectangleF(right-allowW,py+6f,allowW,26f);
-                DrawDarkButton(g,allowR,13f,view.hover=="allow",false,Gold);
-                Write(g,"Allow once",btnFont,GoldTop,new RectangleF(allowR.X,allowR.Y-0.5f,allowR.Width,allowR.Height+1f),true);
-                view.hits.Add(new BarHit{area=allowR,action="allow",tip="Allow this action once"});
-                right=allowR.X-6f;
-                if(remW>0){
-                    var remR=new RectangleF(right-remW,py+6f,remW,26f);
-                    DrawDarkButton(g,remR,13f,view.hover=="remember");
-                    Write(g,"Remember",btnFont,Text,new RectangleF(remR.X,remR.Y-0.5f,remR.Width,remR.Height+1f),true);
-                    view.hits.Add(new BarHit{area=remR,action="remember",tip="Always allow "+view.askSubject});
-                    right=remR.X-6f;
-                }
-                var denyR=new RectangleF(right-denyW,py+6f,denyW,26f);
-                DrawDarkButton(g,denyR,13f,view.hover=="deny");
-                Write(g,"Decline",btnFont,Color.FromArgb(230,230,234),new RectangleF(denyR.X,denyR.Y-0.5f,denyR.Width,denyR.Height+1f),true);
-                view.hits.Add(new BarHit{area=denyR,action="deny",tip="Decline this request"});
-                right=denyR.X-8f;
-            }
-
-            // Left text content inside the pill.
-            float tx=pill.X+15f;
-            float room=Math.Max(20f,right-tx);
-            if(asking){
-                string who=view.askAgent!=null?view.askAgent.label:"Approval";
-                Color whoInk=view.askAgent!=null?Crew.Mix(view.askAgent.source.accent,Color.White,0.22f):GoldTop;
-                float ww=TextWidth(g,who,nameFont);
-                Write(g,who,nameFont,whoInk,new RectangleF(tx,py-0.5f,Math.Min(ww,room),PillHeight+1f));
-                tx+=Math.Min(ww,room)+5f;
-                room=Math.Max(10f,right-tx);
-                string askText=(view.askRisk=="Access"?"Access":"Approve")+" \u00b7 "+view.askAction+(String.IsNullOrEmpty(view.askSubject)?"":" ("+view.askSubject+")");
-                Write(g,askText,bodyFont,Text,new RectangleF(tx,py-0.5f,room,PillHeight+1f));
-                if(!Fits(g,askText,bodyFont,room))
-                    view.tips.Add(new TextTip{area=new RectangleF(pill.X+10f,py,right-pill.X-10f,PillHeight),x=tx,text=askText,avoid=pill});
-            }else if(!String.IsNullOrEmpty(view.toast)){
-                Write(g,view.toast,bodyFont,GoldTop,new RectangleF(tx,py-0.5f,room,PillHeight+1f));
-                if(!Fits(g,view.toast,bodyFont,room))
-                    view.tips.Add(new TextTip{area=new RectangleF(pill.X+10f,py,right-pill.X-10f,PillHeight),x=tx,text=view.toast,avoid=pill});
-            }else if(front!=null){
-                Color whoInk=Crew.Mix(front.source.accent,Color.White,0.22f);
-                float ww=TextWidth(g,front.label,nameFont);
-                Write(g,front.label,nameFont,whoInk,new RectangleF(tx,py-0.5f,Math.Min(ww,room),PillHeight+1f));
-                tx+=Math.Min(ww,room)+6f;
-                room=Math.Max(10f,right-tx);
-                string doing=front.detail;
-                Write(g,doing,bodyFont,Color.FromArgb(227,227,230),new RectangleF(tx,py-0.5f,room,PillHeight+1f));
-                if(!String.IsNullOrEmpty(doing)&&!Fits(g,doing,bodyFont,room))
-                    view.tips.Add(new TextTip{area=new RectangleF(pill.X+10f,py,right-pill.X-10f,PillHeight),x=tx,text=doing,avoid=pill});
+            string head;
+            string tail=Summary(agents,resume,out head);
+            string caption=head+" · "+tail;
+            var area=new RectangleF(x,PillTop,end-x,48);
+            if(!resume&&agents.Count==1&&!String.IsNullOrEmpty(view.toast)){
+                caption=view.toast;Write(g,caption,body,GoldTop,area);
             }else{
-                string idleText=agents.Count>0?"Everyone paused":"No agents";
-                Write(g,idleText,bodyFont,Color.FromArgb(161,161,168),new RectangleF(tx,py-0.5f,room,PillHeight+1f));
+                // Keep double-digit aggregate counts intact. For a single agent,
+                // long names and activity remain available in the hover tip.
+                bool dense=agents.Count!=1&&TextWidth(g,head,name)+TextWidth(g,"·  "+tail,body)>area.Width;
+                using(var compactName=UiFont(12f,FontStyle.Bold))
+                using(var compactText=UiFont(11.5f)){
+                    var titleFont=dense?compactName:name;
+                    float first=Math.Min(TextWidth(g,head,titleFont),area.Width-55);
+                    Write(g,head,titleFont,resume?Coral:Text,new RectangleF(x,PillTop,first,48));
+                    Write(g,"·  "+tail,dense?compactText:body,Muted,new RectangleF(x+first,PillTop,area.Width-first,48));
+                }
             }
+            if(agents.Count>0)view.hits.Add(new BarHit{area=new RectangleF(pill.X,pill.Y,main.X-pill.X-1,48),action="expand",tip=caption+" · "+(view.expanded?"Hide":"Show")+" all agents"});
         }
         return image;
-    }
-    // Paint the Keebzy gold orb and orbiting dots into the top region of the bar image.
-    internal static RectangleF CrewBox(int rows){
-        return new RectangleF(BarWidth/2f-42f,ShadowTop-4f,84f,80f);
     }
     internal static void CrewInto(Bitmap image,float scale,IList<AgentRow> agents,float phase,bool reduced){
         using(var g=Graphics.FromImage(image)){
             g.ScaleTransform(scale,scale);
             g.SmoothingMode=SmoothingMode.AntiAlias;
-            var front=agents!=null?(agents.FirstOrDefault(a=>a.pointer&&!a.AllStopped)??agents.FirstOrDefault(a=>!a.AllStopped)):null;
-            Crew.DrawOrb(g,BarWidth/2f,OrbCenterY,phase,agents,front,reduced);
+            g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+            float cx=ShadowX+24,cy=PillTop+24;
+            bool held=image.Width<(AskPillWidth*scale)&&agents.All(a=>a.AllStopped);
+            float radius=14f+(reduced?0f:0.5f*(float)Math.Sin(phase*2.8));
+            using(var rim=new Pen(Color.FromArgb(165,held?Coral:Gold),1.2f))
+                g.DrawEllipse(rim,cx-radius,cy-radius,radius*2,radius*2);
+            if(held){
+                // The live asset has a green activity indicator. Mirror its clear half
+                // for the resting gold orb, so a held session cannot appear live.
+                var orb=Presence.robot;
+                if(orb!=null){
+                    var save=g.Save();
+                    g.SetClip(new RectangleF(cx-12,cy-12,12,24));
+                    Logo(g,cx-12,cy-12,24);g.Restore(save);
+                    save=g.Save();g.TranslateTransform(2*cx,0);g.ScaleTransform(-1,1);
+                    g.SetClip(new RectangleF(cx-12,cy-12,12,24));
+                    Logo(g,cx-12,cy-12,24);g.Restore(save);
+                }
+            }else Logo(g,cx-12,cy-12,24);
         }
     }
     internal static void Chevron(Graphics g,float cx,float cy,bool up,Color color,float size=5f,float stroke=1.7f){
@@ -570,35 +505,17 @@ internal static class DeskStyle {
             g.DrawLines(pen,new[]{new PointF(cx-size,cy-h*d),new PointF(cx,cy+h*d),new PointF(cx+size,cy-h*d)});
         }
     }
-    internal static void Play(Graphics g,float x,float cy,Color color){
-        using(var b=new SolidBrush(color))g.FillPolygon(b,new[]{new PointF(x,cy-4.5f),new PointF(x+7.5f,cy),new PointF(x,cy+4.5f)});
-    }
-    // The physical owner's marker: the Split nib outline at row-text size.
-    static void PointerGlyph(Graphics g,float x,float y,Color accent){
-        var nib=new[]{new PointF(x,y),new PointF(x+11,y+6),new PointF(x+6.5f,y+7),new PointF(x+4,y+12)};
-        using(var pen=new Pen(accent,1.4f){LineJoin=LineJoin.Round})g.DrawPolygon(pen,nib);
-        using(var fill=new SolidBrush(accent))g.FillPolygon(fill,new[]{nib[0],nib[2],nib[3]});
-    }
-    // Sleek compact pill tag next to the Direction A agent arrow.
     internal static void Badge(Graphics g,Source source,float x,float y,bool flip){
-        using(var font=UiFont(11f,FontStyle.Bold)){
-            var old=g.TextRenderingHint;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-            float w=(float)Math.Ceiling(MeasureText(g,source.name,font))+15f;
-            var r=new RectangleF(flip?x-w:x,y,w,19f);
-            float rad=r.Height/2f;
-            DrawShadow(g,r,rad,layers:3,yOffset:1.5f);
-            using(var path=Shape(r,rad)){
-                using(var fill=new SolidBrush(Color.FromArgb(242,16,17,22)))
-                    g.FillPath(fill,path);
-                using(var pen=new Pen(Color.FromArgb(205,source.accent),1.15f))
-                    g.DrawPath(pen,path);
-            }
-            var ink=source==Sources.T3?Color.FromArgb(245,232,194):Crew.Mix(source.accent,Color.White,0.72f);
-            Write(g,source.name,font,ink,new RectangleF(r.X,r.Y+0.9f,r.Width,r.Height),true);
-            g.TextRenderingHint=old;
+        using(var font=UiFont(11.5f,FontStyle.Bold)){
+            g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+            float w=TextWidth(g,source.name,font)+12;
+            var r=new RectangleF(flip?x-w:x,y,w,21f);
+            DrawShadow(g,r,10.5f,layers:3,yOffset:1.5f);
+            Box(g,r,10.5f,Crew.Get(source).Color,Color.FromArgb(96,255,255,255));
+            Write(g,source.name,font,Crew.Ink,r,true);
         }
     }
-    internal static Bitmap Background(bool click,float scale){
+    internal static Bitmap Background(bool click,float scale,Color tint){
         using(var probe=new Bitmap(1,1))using(var pg=Graphics.FromImage(probe))
         using(var body=UiFont(12.5f))using(var strong=UiFont(11f,FontStyle.Bold)){
             float textW=(float)Math.Ceiling(MeasureText(pg,"Background",body))+6f;
@@ -614,13 +531,13 @@ internal static class DeskStyle {
                 DrawCapsule(g,new RectangleF(ShadowX,ShadowTop,capW,capH),capH/2f,warm:true,shadow:true);
                 Logo(g,ShadowX+10,ShadowTop+(capH-20)/2f,20);
                 Write(g,"Background",body,Color.FromArgb(226,226,232),new RectangleF(ShadowX+36,ShadowTop-0.5f,textW+4,capH));
-                DrawGlowDot(g,dotX,ShadowTop+capH/2f,3f,click?Coral:Gold);
+                DrawGlowDot(g,dotX,ShadowTop+capH/2f,3f,tint);
                 if(click){
                     var pill=new RectangleF(dotX+12f,ShadowTop+8f,58f,20f);
-                    using(var path=Shape(pill,10f))using(var fill=new SolidBrush(Color.FromArgb(34,Gold)))using(var pen=new Pen(Color.FromArgb(100,Gold),1f)){
+                    using(var path=Shape(pill,10f))using(var fill=new SolidBrush(Color.FromArgb(34,tint)))using(var pen=new Pen(Color.FromArgb(100,tint),1f)){
                         g.FillPath(fill,path);g.DrawPath(pen,path);
                     }
-                    Write(g,"Clicking",strong,GoldTop,new RectangleF(pill.X,pill.Y-0.5f,pill.Width,pill.Height+1f),true);
+                    Write(g,"Clicking",strong,tint,new RectangleF(pill.X,pill.Y-0.5f,pill.Width,pill.Height+1f),true);
                 }
             }
             return image;
@@ -649,12 +566,12 @@ internal sealed class TargetCard : Control {
     protected override void OnPaint(PaintEventArgs e){
         var g=e.Graphics;g.Clear(Parent!=null?Parent.BackColor:DeskStyle.Surface);
         DeskStyle.DrawCard(g,new RectangleF(0.5f,0.5f,Width-1.5f,Height-1.5f),11f);
-        TextRenderer.DrawText(g,Text,Font,Rectangle.Inflate(ClientRectangle,-14,-8),DeskStyle.Text,
-            TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix|TextFormatFlags.WordBreak|TextFormatFlags.EndEllipsis);
+        g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+        DeskStyle.DrawTarget(g,Text,Font,Rectangle.Inflate(ClientRectangle,-14,-8));
     }
 }
 
-// Uppercase Direction A section heading with crisp hairline rule.
+// Uppercase section heading with crisp hairline rule.
 internal sealed class SectionHeading : Control {
     internal SectionHeading(string title){
         Text=title.ToUpperInvariant();DoubleBuffered=true;TabStop=false;
@@ -691,12 +608,12 @@ internal sealed class DeskButton : Button {
         var g=e.Graphics;g.Clear(Parent!=null?Parent.BackColor:DeskStyle.Surface);
         if(Tag as string=="circle"){
             var cr=new RectangleF(1f,1f,Width-2f,Height-2f);
-            if(Text=="Play")DeskStyle.DrawPlayCircle(g,cr,hot);
+            if(Text=="Resume")DeskStyle.DrawPlayCircle(g,cr,hot);
             else DeskStyle.DrawPauseCircle(g,cr,false,hot);
             return;
         }
-        bool accent=Text=="Stop All"||Text=="Pause All"||Text=="Copy Reference"||Text=="Allow Once";
-        bool danger=Text=="Block";
+        bool accent=Text=="Resume all"||Text=="Copy Reference"||Text=="Allow Once";
+        bool danger=Text=="Block"||Text=="Stop all";
         var rect=new RectangleF(1f,1f,Width-3f,Height-3f);
         float rad=rect.Height/2f;
         if(accent)DeskStyle.DrawGoldButton(g,rect,rad,hot,down);
@@ -707,7 +624,7 @@ internal sealed class DeskButton : Button {
     }
 }
 
-// Direction A rounded tile with modern pill toggle switch on the right.
+// rounded tile with modern pill toggle switch on the right.
 internal sealed class DeskCheck : CheckBox {
     bool hot;
     internal DeskCheck(){DoubleBuffered=true;Cursor=Cursors.Hand;Font=DeskStyle.UiFont(9f,FontStyle.Regular,GraphicsUnit.Point);}
@@ -719,14 +636,14 @@ internal sealed class DeskCheck : CheckBox {
         var tile=new RectangleF(0.5f,0.5f,Width-1.5f,Height-1.5f);
         DeskStyle.Box(g,tile,11f,hot?Color.FromArgb(34,34,40):Color.FromArgb(26,26,31),
             hot?Color.FromArgb(48,255,255,255):Color.FromArgb(20,255,255,255));
-        float swW=32f,swH=18f,swX=Width-swW-11f,swY=(Height-swH)/2f;
+        float scale=Height/36f,swW=32f*scale,swH=18f*scale,swX=Width-swW-11f*scale,swY=(Height-swH)/2f;
         var track=new RectangleF(swX,swY,swW,swH);
         if(Checked)DeskStyle.DrawGoldButton(g,track,swH/2f,hot,false);
         else DeskStyle.Box(g,track,swH/2f,Color.FromArgb(38,255,255,255),Color.FromArgb(28,255,255,255));
-        float knob=12f,kx=Checked?swX+swW-knob-3f:swX+3f,ky=swY+(swH-knob)/2f;
+        float knob=12f*scale,kx=Checked?swX+swW-knob-3f*scale:swX+3f*scale,ky=swY+(swH-knob)/2f;
         using(var kb=new SolidBrush(Checked?DeskStyle.Ink:Color.FromArgb(212,212,220)))
             g.FillEllipse(kb,kx,ky,knob,knob);
-        var rect=new Rectangle(11,0,(int)(swX-16f),Height);
+        var rect=new Rectangle((int)(11*scale),0,(int)(swX-16f*scale),Height);
         TextRenderer.DrawText(g,Text,Font,rect,hot?DeskStyle.Text:Color.FromArgb(224,224,230),
             TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix|TextFormatFlags.EndEllipsis);
         if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-4,-4));
@@ -756,11 +673,13 @@ internal sealed class DeskMenuRenderer : ToolStripRenderer {
     internal static void Fit(ContextMenuStrip menu){
         // The default menu measures unadorned text and leaves no room for our glyphs.
         int height=menu.Padding.Vertical+4,width=0;
+        float scale=menu.Font.Height/16f;
         foreach(ToolStripItem item in menu.Items){
             height+=item.Height+item.Margin.Vertical;
             if(item is ToolStripMenuItem)
-                width=Math.Max(width,TextRenderer.MeasureText(item.Text,menu.Font).Width+84);
+                width=Math.Max(width,TextRenderer.MeasureText(item.Text,menu.Font).Width+(int)(84*scale));
         }
+        foreach(ToolStripItem item in menu.Items)if(item is ToolStripMenuItem)item.Width=width;
         menu.AutoSize=false;
         menu.Size=new Size(width+menu.Padding.Horizontal,height);
     }
@@ -781,21 +700,22 @@ internal sealed class DeskMenuRenderer : ToolStripRenderer {
     }
     protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e){
         if(!e.Item.Selected)return;
-        bool accent=e.Item.Text=="Stop All"||e.Item.Text=="Pause All"||e.Item.Text=="Resume All";
-        Color tint=accent?DeskStyle.Gold:Color.White;
+        bool accent=e.Item.Text=="Stop all"||e.Item.Text=="Resume all";
+        Color tint=e.Item.Text=="Stop all"?DeskStyle.Coral:accent?DeskStyle.Gold:Color.White;
         DeskStyle.Box(e.Graphics,new RectangleF(2,1,e.Item.Width-5,e.Item.Height-2),9f,
             Color.FromArgb(accent?32:18,tint),Color.FromArgb(accent?85:0,tint));
     }
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e){
         var i=e.Item;
-        bool pauseOrPlay=i.Text=="Stop All"||i.Text=="Pause All"||i.Text=="Resume All";
-        Color ink=pauseOrPlay?DeskStyle.GoldTop:i.Selected?DeskStyle.Text:Color.FromArgb(228,228,234);
+        bool pauseOrPlay=i.Text=="Stop all"||i.Text=="Resume all";
+        Color ink=i.Text=="Stop all"?DeskStyle.Coral:pauseOrPlay?DeskStyle.GoldTop:i.Selected?DeskStyle.Text:Color.FromArgb(228,228,234);
         var center=TextFormatFlags.NoPrefix|TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter;
-        using(var icons=new Font("Segoe MDL2 Assets",10.5f)){
-            TextRenderer.DrawText(e.Graphics,(string)i.Tag,icons,new Rectangle(7,0,28,i.Height),
-                pauseOrPlay?DeskStyle.Gold:DeskStyle.Muted,center);
+        float scale=i.Font.Height/16f;
+        using(var icons=new Font("Segoe MDL2 Assets",i.Font.Size*1.12f)){
+            TextRenderer.DrawText(e.Graphics,(string)i.Tag,icons,new Rectangle((int)(7*scale),0,(int)(28*scale),i.Height),
+                pauseOrPlay?ink:DeskStyle.Muted,center);
         }
-        TextRenderer.DrawText(e.Graphics,i.Text,i.Font,new Rectangle(39,0,i.Width-45,i.Height),ink,
+        TextRenderer.DrawText(e.Graphics,i.Text,i.Font,new Rectangle((int)(39*scale),0,i.Width-(int)(45*scale),i.Height),ink,
             TextFormatFlags.NoPrefix|TextFormatFlags.VerticalCenter);
     }
 }
@@ -818,8 +738,9 @@ internal sealed class AccentChoice : RadioButton {
         DeskStyle.Box(g,rect,rad,
             Checked?Color.FromArgb(28,DeskStyle.Gold):hot?Color.FromArgb(38,38,45):Color.FromArgb(26,26,31),
             Checked?Color.FromArgb(140,DeskStyle.Gold):hot?Color.FromArgb(55,255,255,255):Color.FromArgb(24,255,255,255));
-        DeskStyle.DrawGlowDot(g,16f,Height/2f,3.6f,color);
-        TextRenderer.DrawText(g,Text,Font,new Rectangle(26,0,Width-30,Height),Checked?DeskStyle.Text:DeskStyle.Muted,TextFormatFlags.VerticalCenter);
+        float scale=Height/30f;
+        DeskStyle.DrawGlowDot(g,16f*scale,Height/2f,3.6f*scale,color);
+        TextRenderer.DrawText(g,Text,Font,new Rectangle((int)(26*scale),0,Width-(int)(30*scale),Height),Checked?DeskStyle.Text:DeskStyle.Muted,TextFormatFlags.VerticalCenter);
         if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-6,-4));
     }
 }
@@ -831,43 +752,46 @@ internal sealed class SessionList : Panel {
     string signature="";
     internal SessionList(){BackColor=DeskStyle.SurfaceBottom;AutoScroll=true;DoubleBuffered=true;AccessibleName="Sessions";}
     internal void Display(List<SessionRow> rows,string[] feed,bool enabled){
-        string next=enabled+"#"+string.Join("|",rows.ConvertAll(r=>r.client+"/"+r.label+"/"+r.surface+"/"+r.activity+"/"+r.pointer+"/"+r.stopped).ToArray())+"#"+string.Join("|",feed);
+        int rowHeight=(int)Math.Round(48*Height/100f),button=(int)Math.Round(26*Height/100f);
+        int width=Width-((rows.Count+feed.Length)>2?SystemInformation.VerticalScrollBarWidth:0);
+        string next=Height+"#"+width+"#"+enabled+"#"+string.Join("|",rows.ConvertAll(r=>r.client+"/"+Crew.Get(r.source,r.colorKey).Color.ToArgb()+"/"+r.label+"/"+r.surface+"/"+r.activity+"/"+r.pointer+"/"+r.stopped).ToArray())+"#"+string.Join("|",feed);
         if(next==signature)return;
         signature=next;SuspendLayout();
         foreach(Control old in Controls.Cast<Control>().ToList()){Controls.Remove(old);old.Dispose();}
         int y=0;
         if(rows.Count==0&&feed.Length==0){
-            Controls.Add(new SessionRowView(null,"No active sessions","","",false,false){Left=0,Top=0,Width=Width,Height=48});
+            Controls.Add(new SessionRowView(null,"No active sessions","","",false,false){Left=0,Top=0,Width=width,Height=rowHeight});
         }
         foreach(var row in rows){
-            var view=new SessionRowView(row.source,row.label,row.surface,row.activity,row.pointer,row.stopped){Left=0,Top=y,Width=Width,Height=48,
-                AccessibleName=row.Accessible,Selected=row.client==Selected};
+            var view=new SessionRowView(row.source,row.label,row.surface,row.activity,row.pointer,row.stopped,row.colorKey){Left=0,Top=y,Width=width,Height=rowHeight,
+                AccessibleName=row.Accessible,Selected=Selected!=null&&row.client==Selected};
             string client=row.client;var bound=row;
             view.Click+=(o,e)=>{Selected=client;foreach(var v in Controls.OfType<SessionRowView>())v.Selected=v==o;};
             Controls.Add(view);
             if(row.stopped){
-                var resume=new DeskButton{Text="Play",Tag="circle",Left=Width-38,Top=y+11,Width=26,Height=26,AccessibleName="Play "+row.label+" "+row.surface};
+                var resume=new DeskButton{Text="Resume",Tag="circle",Left=width-button-rowHeight/4,Top=y+(rowHeight-button)/2,Width=button,Height=button,AccessibleName="Resume "+row.label+" "+row.surface};
                 resume.Click+=(o,e)=>{if(Resume!=null)Resume(bound);};
                 Controls.Add(resume);resume.BringToFront();
             }else if(enabled){
-                var stop=new DeskButton{Text="Pause",Tag="circle",Left=Width-38,Top=y+11,Width=26,Height=26,AccessibleName="Pause "+row.label+" "+row.surface};
+                var stop=new DeskButton{Text="Pause",Tag="circle",Left=width-button-rowHeight/4,Top=y+(rowHeight-button)/2,Width=button,Height=button,AccessibleName="Pause "+row.label+" "+row.surface};
                 stop.Click+=(o,e)=>{if(Stop!=null)Stop(bound);};
                 Controls.Add(stop);stop.BringToFront();
             }
-            y+=48;
+            y+=rowHeight;
         }
         foreach(var part in feed){
             string title,detail;DeskStyle.SplitFeed(part,out title,out detail);
-            Controls.Add(new SessionRowView(null,title,"External",detail,false,false){Left=0,Top=y,Width=Width,Height=48});
-            y+=48;
+            Controls.Add(new SessionRowView(null,title,"External",detail,false,false){Left=0,Top=y,Width=width,Height=rowHeight});
+            y+=rowHeight;
         }
         ResumeLayout();
     }
 }
 internal sealed class SessionRowView : Control {
-    readonly Source source;readonly string label,surface,activity;readonly bool pointer,stopped;bool selected;
+    readonly Source source;readonly string label,surface,activity,colorKey;readonly bool pointer,stopped;bool selected;
     internal bool Selected {get{return selected;}set{if(selected!=value){selected=value;Invalidate();}}}
-    internal SessionRowView(Source source,string label,string surface,string activity,bool pointer,bool stopped){
+    internal SessionRowView(Source source,string label,string surface,string activity,bool pointer,bool stopped,string colorKey=null){
+        this.colorKey=colorKey;
         this.source=source;this.label=label;this.surface=surface;this.activity=activity;this.pointer=pointer;this.stopped=stopped;
         DoubleBuffered=true;Font=DeskStyle.UiFont(9.5f,FontStyle.Regular,GraphicsUnit.Point);TabStop=false;AccessibleRole=AccessibleRole.ListItem;
         AccessibleName=label+(surface==""?"":", "+surface)+(activity==""?"":", "+activity);
@@ -878,38 +802,36 @@ internal sealed class SessionRowView : Control {
         g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
         g.InterpolationMode=InterpolationMode.HighQualityBicubic;
         using(var bg=new SolidBrush(DeskStyle.SurfaceBottom))g.FillRectangle(bg,ClientRectangle);
+        float scale=Height/48f;
+        g.ScaleTransform(scale,scale);
+        float w=Width/scale;
         if(selected){
-            Color accent=source!=null?source.accent:DeskStyle.Gold;
-            DeskStyle.Box(g,new RectangleF(5,3,Width-10,Height-6),10f,Color.FromArgb(24,accent),Color.FromArgb(95,accent));
+            Color accent=source!=null?Crew.Get(source,colorKey).Color:DeskStyle.Gold;
+            DeskStyle.Box(g,new RectangleF(5,3,w-10,42),10f,Color.FromArgb(24,accent),Color.FromArgb(95,accent));
         }
-        if(Top>0)using(var line=new Pen(Color.FromArgb(18,255,255,255)))g.DrawLine(line,12,0,Width-12,0);
+        if(Top>0)using(var line=new Pen(Color.FromArgb(18,255,255,255)))g.DrawLine(line,12,0,w-12,0);
         if(source==null&&surface==""){
             using(var body=DeskStyle.UiFont(12.5f))
-                DeskStyle.Write(g,label,body,DeskStyle.Muted,new RectangleF(16,0,Width-32,Height));
+                DeskStyle.Write(g,label,body,DeskStyle.Muted,new RectangleF(16,0,w-32,48));
             return;
         }
-        // Real AI app logo inside a clean Direction A icon well.
-        var well=new RectangleF(12,(Height-28)/2f,28,28);
-        DeskStyle.Box(g,well,8f,Color.FromArgb(14,255,255,255),Color.Empty);
-        var art=source!=null?Delivery.Art(source):Presence.orbIdle;
-        if(art!=null)g.DrawImage(art,RectangleF.Inflate(well,-3f,-3f));
-        float tx=well.Right+10f;
-        float right=Width-48f;
+        DeskStyle.DrawGlowDot(g,24f,24f,5f,source!=null?Crew.Get(source,colorKey).Color:DeskStyle.Gold);
+        float tx=42f;
+        float right=w-48f;
         using(var nameFont=DeskStyle.UiFont(12.5f,FontStyle.Bold))
         using(var subFont=DeskStyle.UiFont(11.5f))
         using(var stateFont=DeskStyle.UiFont(11f,FontStyle.Bold)){
-            string stateText=stopped?"Paused":pointer?"Acting":"Reading";
+            string stateText=stopped?"Paused":pointer?"Mouse":activity=="Waiting"?"Waiting":surface=="Windows"?"Desktop":surface;
             float stateW=Math.Max(46f,DeskStyle.TextWidth(g,stateText,stateFont));
-            DeskStyle.Write(g,stateText,stateFont,DeskStyle.StateInk(stateText),new RectangleF(right-stateW,0,stateW,Height));
+            DeskStyle.Write(g,stateText,stateFont,DeskStyle.StateInk(stateText),new RectangleF(right-stateW,0,stateW,48));
             right-=stateW+8f;
             if(!String.IsNullOrEmpty(surface)){
                 right-=14f;
-                DeskStyle.DrawSurfaceGlyph(g,surface,right,(Height-12f)/2f,12f,Color.FromArgb(145,152,161));
+                DeskStyle.DrawSurfaceGlyph(g,surface,right,18f,12f,Color.FromArgb(145,152,161));
                 right-=8f;
             }
             float room=Math.Max(28f,right-tx);
-            Color accent=source!=null?source.accent:label=="MeshCentral"?DeskStyle.Coral:DeskStyle.Gold;
-            Color nameInk=stopped?Color.FromArgb(148,150,158):Crew.Mix(accent,Color.White,0.22f);
+            Color nameInk=stopped?DeskStyle.Muted:DeskStyle.Text;
             DeskStyle.Write(g,label,nameFont,nameInk,new RectangleF(tx,6f,room,18f));
             DeskStyle.Write(g,activity,subFont,stopped?DeskStyle.Faint:DeskStyle.Muted,new RectangleF(tx,24f,room,17f));
         }
@@ -917,12 +839,12 @@ internal sealed class SessionRowView : Control {
 }
 internal sealed class BarHit {
     internal RectangleF area;
-    internal string action,tip;
+    internal string action,tip,request;
 }
-// What the Direction A pill shows. below: the pill sits at the top, so the drop list opens downward.
+// What the pill shows. below: the pill sits at the top, so the drop list opens downward.
 internal sealed class BarView {
     internal bool expanded,below,allHeld,cooling;
-    internal string hover="",toast="",askSubject="",askRisk="",askAction="";
+    internal string request="",hover="",toast="",askSubject="",askRisk="",askAction="";
     internal AgentRow askAgent;
     internal RectangleF pillRect;
     internal List<BarHit> hits=new List<BarHit>();

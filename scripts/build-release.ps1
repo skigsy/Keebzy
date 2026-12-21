@@ -4,14 +4,24 @@ param([string]$Output = 'dist')
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 Push-Location (Split-Path $PSScriptRoot -Parent)
-$previous=$env:RUSTFLAGS
+$previous=$env:CARGO_ENCODED_RUSTFLAGS
 try {
     if ((Test-Path -LiteralPath $Output) -and (Get-ChildItem -Force -LiteralPath $Output)) { throw 'Choose a fresh output directory.' }
-    $env:RUSTFLAGS=("$previous -C target-feature=+crt-static").Trim()
+    # Preserve flags and paths containing spaces. Rust embeds panic locations from dependencies.
+    $flags = if ($previous) { $previous.Split([char]31) } elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS -split '\s+' }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $roots = @((Get-Location).ProviderPath, [IO.Path]::GetFullPath($cargoHome))
+    $flags = @($flags | Where-Object { $_ }) + @('-C','target-feature=+crt-static',
+        "--remap-path-prefix=$($roots[0])=/source","--remap-path-prefix=$($roots[1])=/cargo")
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     $artifacts = cargo build --release --locked --offline --message-format=json-render-diagnostics |
         ForEach-Object { $_ | ConvertFrom-Json } |
         Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'keebzy' -and $_.executable }
     if ($LASTEXITCODE -or @($artifacts).Count -ne 1 -or $artifacts.features -contains 'test-harness') { throw 'Cannot verify release artifact.' }
+    $payload = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($artifacts.executable))
+    foreach ($path in $roots) {
+        if ($payload.Contains($path,[StringComparison]::OrdinalIgnoreCase)) { throw 'Local build path in release executable' }
+    }
     $manifest = Get-Content extension/manifest.json -Raw | ConvertFrom-Json
     $pkg = (cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'keebzy'
     if ($pkg.version -ne $manifest.version) { throw 'Extension version drift' }
@@ -40,6 +50,6 @@ try {
     & "$PSScriptRoot/test-release.ps1" -Distribution $dest
     Write-Host "Staged release files in $dest"
 } finally {
-    $env:RUSTFLAGS=$previous
+    $env:CARGO_ENCODED_RUSTFLAGS=$previous
     Pop-Location
 }

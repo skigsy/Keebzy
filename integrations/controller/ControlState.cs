@@ -15,6 +15,9 @@ using System.Text.RegularExpressions;
 internal sealed class ControlRequest {
     public string op, client, route, action, site, risk, id, thread;
     internal int caller;
+    public string[] sites {get;set;}
+    public string colorKey {get;set;}
+    internal string inventory;
     public string transfer {get;set;}
     public string scope {get;set;}
     public string turn {get;set;}
@@ -29,6 +32,7 @@ internal sealed class ControlRequest {
     public bool physicalPointer {get;set;}
 }
 internal sealed class Work {
+    internal string colorKey;
     public string client, route, action, id, subject, risk, thread;
     public long hwnd, until, seq;
     public int pid;
@@ -90,6 +94,7 @@ internal sealed class ControlState {
     readonly Dictionary<Guid,Probe> probes=new Dictionary<Guid,Probe>();
     internal SessionHolds scoped=new SessionHolds();
     internal Preferences settings;
+    internal Source pendingSource;
     internal string hold="", note="Ready", pending="", show="", deciding="", pendingAction="", pendingRisk="";
     // Key of the one request allowed to move the real pointer or send keys.
     internal string seat;
@@ -136,6 +141,14 @@ internal sealed class ControlState {
         string path=FileName(name),tmp=path+".new";
         File.WriteAllText(tmp,text,new UTF8Encoding(false));
         if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
+    }
+    // An explicit permission edit invalidates outstanding observations and
+    // handoffs without releasing the input seat while dispatch is draining.
+    internal void PolicyChanged(){
+        generation=Guid.NewGuid().ToString("N");
+        released.Clear();observeFirst.Add("*");
+        foreach(var job in jobs.Values)job.siteChecked=false;
+        Change();
     }
     internal void Save(){Write("settings.json",new JavaScriptSerializer().Serialize(settings));valid=true;Change();}
     internal void Change(bool invalidateApproval=true){if(invalidateApproval)revision++;if(changed!=null)changed();}
@@ -490,7 +503,7 @@ internal sealed class ControlState {
             if(settings.permissions.TryGetValue(subject,out decision)&&decision=="block")return "blocked_target";
             if(!sensitive&&decision=="allow")return "ok";
         }
-        pending=subject;deciding=job.client+"."+job.id;pendingAction=job.action;pendingRisk=sensitive?risk:"Access";long before=revision;
+        pendingSource=job.source;pending=subject;deciding=job.client+"."+job.id;pendingAction=job.action;pendingRisk=sensitive?risk:"Access";long before=revision;
         try{
             string answer=askOwner(subject,sensitive?risk:"Access",job.action);
             if(ReconcileStop()||hold!=""||revision!=before)return "interrupted";
@@ -499,10 +512,10 @@ internal sealed class ControlState {
             if(answer=="timeout")return "approval_timeout";
             if(answer=="dismissed")return "approval_dismissed";
             if(answer=="block"||(!sensitive&&answer=="allow")){
-                settings.permissions[subject]=answer;Save();
+                settings.permissions[subject]=answer;if(answer=="block")PolicyChanged();Save();
             }
             return answer=="once"||(!sensitive&&answer=="allow")?"ok":"owner_declined";
-        } finally {pending="";deciding="";pendingAction="";pendingRisk="";}
+        } finally {pendingSource=null;pending="";deciding="";pendingAction="";pendingRisk="";}
     }
     internal bool HasDesktopLease(ControlRequest r){
         Work item;
@@ -649,7 +662,7 @@ internal sealed class ControlState {
         string scope=Scoped(r.client,source,unit);
         if(scope!=""&&r.op!="leave"&&r.op!="failed"&&r.op!="finish"){if(r.op=="enter"||r.op=="target")Arrive(r,source);return scope;}
         if(source==Sources.Unknown&&(r.op=="enter"||r.op=="target"))return "unattributed_source";
-        if(pending!=""&&!((r.op=="poll"||(r.op=="witness"&&String.IsNullOrEmpty(r.site)))&&deciding==key))return "approval_pending";
+        if(pending!=""&&!((r.op=="poll"||(r.op=="witness"&&r.sites==null&&String.IsNullOrEmpty(r.site)))&&deciding==key))return "approval_pending";
         // Typed command and file reads already have Workstation policy. They are not desktop input.
         if(r.route=="Desktop"&&r.op=="enter"&&!settings.ask&&
             (r.action=="run_command"||r.action=="list_dir"||r.action=="read_file"))return "ok";
@@ -702,6 +715,19 @@ internal sealed class ControlState {
             if(r.op=="witness"&&(source==Sources.Unknown||r.route!="Chrome"))return "unattributed_source";
             if(item.input&&Peer!=""){RevokeForPeer();return "peer_control";}
             if(item.active&&item.fullDisplay&&privateDesktop())return "sensitive_desktop";
+            if(r.sites!=null){
+                // Only the current observation lease can ask for an inventory. This never
+                // grants access, mutates item.siteChecked, or replaces dispatch checks.
+                if(r.op!="witness"||!r.observe||item.input||r.site!=null||r.sites.Length<1||r.sites.Length>128)return "invalid_request";
+                var bits=new StringBuilder();
+                foreach(string site in r.sites){
+                    var origin=Site(new ControlRequest{site=site});
+                    string decision;
+                    settings.permissions.TryGetValue(origin,out decision);
+                    bits.Append(origin!=""&&decision!="block"&&(!settings.ask||decision=="allow")?'1':'0');
+                }
+                r.inventory=bits.ToString();
+            }
             if(r.op=="witness"&&!String.IsNullOrEmpty(r.site)){
                 var origin=Site(r);
                 if(origin=="")return "target_changed";
@@ -744,6 +770,7 @@ internal sealed class ControlState {
         if(physical&&!SeatFree(key))return Contend(r,source,key);
         if(item==null)item=new Work{client=r.client,route=r.route,id=r.id,thread=r.thread};
         item.source=source;
+        if(r.route=="Chrome"&&r.colorKey!=null&&Regex.IsMatch(r.colorKey,@"\A[a-f0-9]{64}\z"))item.colorKey=r.colorKey;
         item.action=Friendly(r.action);item.subject=subject;item.risk=r.risk;
         item.transfer=r.transfer;
         item.physicalPointer=r.physicalPointer;

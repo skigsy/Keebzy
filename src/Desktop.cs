@@ -17,46 +17,21 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-// Inter ships inside the helper (SIL Open Font License 1.1, assets/fonts/OFL.txt)
-// so the owner surfaces match the extension. Falls back to Segoe UI.
-static class Fonts {
-    [DllImport("gdi32.dll")] static extern IntPtr AddFontMemResourceEx(IntPtr data,uint size,IntPtr reserved,out uint count);
-    static readonly System.Drawing.Text.PrivateFontCollection loaded=new System.Drawing.Text.PrivateFontCollection();
-    static FontFamily regular,semibold;
-    static Fonts(){
-        try{
-            foreach(var name in new[]{"Inter-Regular.ttf","Inter-SemiBold.ttf"}){
-                byte[] bytes;
-                using(var stream=typeof(Fonts).Assembly.GetManifestResourceStream(name)){
-                    if(stream==null)continue;
-                    bytes=new byte[stream.Length];
-                    for(int read=0;read<bytes.Length;){int n=stream.Read(bytes,read,bytes.Length-read);if(n<=0)break;read+=n;}
-                }
-                // GDI+ draws the overlay; GDI draws WinForms controls. Both read
-                // this memory for the life of the process, so it is never freed.
-                IntPtr memory=Marshal.AllocCoTaskMem(bytes.Length);
-                Marshal.Copy(bytes,0,memory,bytes.Length);
-                loaded.AddMemoryFont(memory,bytes.Length);
-                uint count;AddFontMemResourceEx(memory,(uint)bytes.Length,IntPtr.Zero,out count);
-            }
-            foreach(var family in loaded.Families){
-                if(family.Name=="Inter")regular=family;
-                else if(family.Name=="Inter SemiBold")semibold=family;
-            }
-        }catch{regular=semibold=null;}
-    }
-    static Font Make(float size,bool bold,GraphicsUnit unit){
-        var family=bold?semibold??regular:regular;
-        if(family==null)return new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular,unit);
-        return new Font(family,size,bold&&semibold==null?FontStyle.Bold:FontStyle.Regular,unit);
-    }
-    internal static Font Ui(float px,bool bold){return Make(px,bold,GraphicsUnit.Pixel);}
-    internal static Font Points(float pt,bool bold){return Make(pt,bold,GraphicsUnit.Point);}
-}
-
 // Approved Keebzy wordmark artwork embedded in the helper assembly. The warm
 // gold lettering stays identical to the extension's SVG wordmark.
 static class Brand {
+    static Bitmap orb;
+    internal static void DrawOrb(Graphics g,float x,float y,float size){
+        if(orb==null){
+            using(var stream=typeof(Brand).Assembly.GetManifestResourceStream("KeebzyOrb.png"))
+            using(var image=new Bitmap(stream))orb=new Bitmap(image);
+        }
+        var state=g.Save();
+        g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+        g.DrawImage(orb,x,y,size,size);
+        g.Restore(state);
+    }
     static Bitmap wordmark;
     internal static Bitmap Wordmark(){
         if(wordmark==null){
@@ -93,6 +68,39 @@ static class Brand {
     }
 }
 
+// WinForms normally rasterizes GDI text without antialiasing on off-screen
+// surfaces. Preserve native focus, accessibility, mnemonics and hit testing.
+sealed class UiLabel : Label {
+    public UiLabel(){UseCompatibleTextRendering=true;}
+    protected override void OnPaint(PaintEventArgs e){
+        e.Graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        base.OnPaint(e);
+    }
+}
+sealed class UiButton : Button {
+    public UiButton(){UseCompatibleTextRendering=true;}
+    // The square default border protrudes past rounded corners. Keep a
+    // continuous inset ring when the user navigates with the keyboard.
+    public override void NotifyDefault(bool value){base.NotifyDefault(false);}
+    protected override bool ShowFocusCues {get{return false;}}
+    protected override void OnPaint(PaintEventArgs e){
+        e.Graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        base.OnPaint(e);
+        if(Focused&&base.ShowFocusCues){
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var border=Overlay.Shape(new RectangleF(3,3,Width-6,Height-6),Height/2-3))
+            using(var pen=new Pen(ForeColor,1.5f))e.Graphics.DrawPath(pen,border);
+        }
+    }
+}
+sealed class UiChoice : RadioButton {
+    public UiChoice(){UseCompatibleTextRendering=true;}
+    protected override void OnPaint(PaintEventArgs e){
+        e.Graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        base.OnPaint(e);
+    }
+}
+
 class Owner : Form {
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern bool GetCurrentInputMessageSource(out InputSource source);
@@ -108,8 +116,8 @@ class Owner : Form {
     const int DecideNone=0, DecideOnce=1, DecideLease=2, DecideDeny=3;
     const long LeaseMs=5*60*1000, ReviewMs=45000;
     readonly Color gold=Color.FromArgb(243,211,145);
-    readonly Label title=new Label(), detail=new Label(), countdown=new Label();
-    readonly Button stop=new Button(), allow=new Button(), lease=new Button(), deny=new Button();
+    readonly Label title=new UiLabel(), detail=new UiLabel(), countdown=new UiLabel();
+    readonly Button stop=new UiButton(), allow=new UiButton(), lease=new UiButton(), deny=new UiButton();
     readonly System.Windows.Forms.Timer pulse=new System.Windows.Forms.Timer{Interval=35};
     readonly Stopwatch clock=Stopwatch.StartNew();
     readonly ManualResetEvent decision=new ManualResetEvent(false);
@@ -118,7 +126,7 @@ class Owner : Form {
     long hideAt,askAt,leaseUntil;
     int slot, answer;
     float uiScale=1f;
-    bool expandedBar;
+    bool expandedBar,motion;
     IntPtr lastTarget;
     string testDecision;
     // One frame for the Windows session, even when several bars are visible.
@@ -153,7 +161,7 @@ class Owner : Form {
         button.BackColor=fill;button.ForeColor=ink;button.TabStop=false;
         Controls.Add(button);return button;
     }
-    static void Round(Control c,int r){
+    internal static void Round(Control c,int r){
         using(var path=new GraphicsPath()){
             int d=Math.Max(2,r*2),w=c.Width,h=c.Height;
             path.AddArc(0,0,d,d,180,90);path.AddArc(w-d,0,d,d,270,90);
@@ -165,18 +173,18 @@ class Owner : Form {
         testDecision=testMode;
         Text="Keebzy · Desktop";ShowInTaskbar=false;TopMost=true;DoubleBuffered=true;
         FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;
-        BackColor=Color.FromArgb(20,20,25);ForeColor=Color.White;
+        BackColor=Color.FromArgb(14,21,35);ForeColor=Color.White;
         Font=Fonts.Points(10,true);AutoScaleMode=AutoScaleMode.None;
         KeyPreview=true;
         title.TextAlign=ContentAlignment.MiddleLeft;title.UseMnemonic=false;title.AutoEllipsis=true;
-        detail.UseMnemonic=false;detail.AutoEllipsis=true;
-        countdown.UseMnemonic=false;countdown.TextAlign=ContentAlignment.MiddleLeft;
+        detail.UseMnemonic=false;detail.AutoEllipsis=false;detail.ForeColor=Color.FromArgb(207,217,237);
+        countdown.ForeColor=gold;countdown.UseMnemonic=false;countdown.TextAlign=ContentAlignment.MiddleLeft;
         title.Font=Fonts.Points(10,true);
         detail.Font=Fonts.Points(9,false);
         countdown.Font=Fonts.Points(8.5f,false);
         Controls.Add(title);Controls.Add(detail);Controls.Add(countdown);
-        AddButton(stop,"Stop   Esc",Color.FromArgb(79,37,45),Color.MistyRose);
-        AddButton(deny,"Deny",Color.FromArgb(49,49,57),Color.White);
+        AddButton(stop,"Stop all",Color.FromArgb(79,37,45),Color.MistyRose);
+        AddButton(deny,"Deny",Color.FromArgb(42,52,73),Color.White);
         AddButton(allow,"Allow once",gold,BackColor);
         AddButton(lease,"Allow 5 min",Color.FromArgb(68,54,33),Color.FromArgb(250,232,194));
         stop.Click+=(s,e)=>StopAll();
@@ -199,13 +207,12 @@ class Owner : Form {
             }
             if(!active&&clock.ElapsedMilliseconds>hideAt){Hide();FreeSlot();pulse.Stop();return;}
             if(!localStop&&clock.ElapsedMilliseconds>=nextCheck){
-                nextCheck=clock.ElapsedMilliseconds+300;
+                nextCheck=clock.ElapsedMilliseconds+300;motion=Overlay.Motion;
                 try{Guard(shownEpoch);KeepFrame();}
                 catch{localStop=true;Answer(DecideDeny);title.Text="Control ended";hideAt=0;}
             }
             if(localStop&&frame!=null)DropFrame();
-            if(asking&&marker.Visible)marker.Invalidate();
-            Invalidate(new Rectangle(6,6,46,43));
+            if(motion)Invalidate(new Rectangle(0,0,(int)(54*uiScale),(int)(54*uiScale)));
         };
     }
     void ClickAnswer(Object sender,MouseEventArgs e,int kind){
@@ -218,34 +225,56 @@ class Owner : Form {
     protected override void OnKeyDown(KeyEventArgs e){
         base.OnKeyDown(e);
         if(!asking)return;
+        InputSource source;
+        if(!GetCurrentInputMessageSource(out source)||source.origin!=1||clock.ElapsedMilliseconds-askAt<450)return;
         if(e.KeyCode==Keys.Y){Answer(DecideOnce);e.Handled=true;}
         else if(e.KeyCode==Keys.L&&canLease){Answer(DecideLease);e.Handled=true;}
         else if(e.KeyCode==Keys.N){Answer(DecideDeny);e.Handled=true;}
     }
     protected override void OnPaint(PaintEventArgs e){
         var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
-        float p=SystemInformation.IsMenuAnimationEnabled? (float)Math.Sin(clock.ElapsedMilliseconds/450.0):0;
+        float p=motion? (float)Math.Sin(clock.ElapsedMilliseconds/450.0):0;
+        g.ScaleTransform(uiScale,uiScale);
         using(var halo=new SolidBrush(Color.FromArgb((int)(34+11*p),gold)))
-        using(var orb=new LinearGradientBrush(new Rectangle(18,15,23,25),Color.Ivory,Color.FromArgb(197,141,61),75)){
-            g.FillEllipse(halo,12-p,10-p,34+2*p,34+2*p);g.FillEllipse(orb,17,15,24,24);
-            g.FillEllipse(Brushes.Black,24,24,3,6);g.FillEllipse(Brushes.Black,31,24,3,6);
-        }
-        if(expandedBar){
-            float s=uiScale>=0.75f&&uiScale<=3.5f?uiScale:1f;
-            Brand.Draw(g,20f*s,120f*s,24f*s);
-        }
+            g.FillEllipse(halo,11-p,9-p,36+2*p,36+2*p);
+        Brand.DrawOrb(g,15,13,28);
+        if(expandedBar)Brand.Draw(g,20,ClientSize.Height/uiScale-46,24);
     }
     void FreeSlot(){if(frame!=null)DropFrame();if(place!=null){place.ReleaseMutex();place.Dispose();place=null;}}
     void LayoutBar(bool expanded){
         IntPtr target=lastTarget;
         var screen=target!=IntPtr.Zero?Screen.FromHandle(target):Screen.PrimaryScreen;
         var area=screen.WorkingArea;
+        // A closed HWND resolves to a 0 x 0 monitor. Never relocate a pending
+        // approval to a different target, or let cleanup mask window_changed.
+        if(area.Width<=0||area.Height<=0){
+            if(expanded)throw new InvalidOperationException(DesktopDriver.WindowChanged);
+            lastTarget=target=IntPtr.Zero;
+            area=Screen.PrimaryScreen.WorkingArea;
+        }
         float s=DpiScale(target!=IntPtr.Zero?target:Handle);
         if(s<0.75f||s>3.5f)s=1f;
+        LayoutAtScale(expanded,area,s,true);
+    }
+    internal void LayoutAtScale(bool expanded,Rectangle area,float s,bool display){
+        if(uiScale!=s||title.Font.Unit!=GraphicsUnit.Pixel){
+            title.Font=Fonts.Ui(14*s,true);detail.Font=Fonts.Ui(13*s,false);
+            countdown.Font=Fonts.Ui(12*s,false);
+            Font=Fonts.Ui(13*s,true);
+        }
         uiScale=s;
-        if(place==null){
-            int step=Math.Max(120,(int)(176*s));
-            for(slot=0;slot<Math.Max(1,area.Height/step);slot++){
+        int width=Math.Min(area.Width,(int)((expanded?560:434)*s));
+        int pad=(int)(20*s), detailH=(int)(52*s);
+        int step=(int)(278*s);
+        if(expanded){
+            // Never truncate an approval. Refuse requests that cannot be displayed in full.
+            int measured=detail.GetPreferredSize(new Size(width-2*pad,0)).Height;
+            detailH=Math.Max(detailH,measured+(int)(5*s));
+            if(detailH>151*s||width<535*s)throw new InvalidOperationException("approval_details_too_large");
+        }
+        int height=expanded?(int)(116*s)+detailH:(int)(54*s);
+        if(display&&place==null){
+            for(slot=0;slot<Math.Max(1,(area.Height-(int)(78*s))/step);slot++){
                 bool mine;
                 var candidate=new Mutex(true,@"Local\Keebzy.Owner."+slot,out mine);
                 if(mine){place=candidate;break;}
@@ -253,22 +282,21 @@ class Owner : Form {
             }
             if(place==null)throw new InvalidOperationException("owner_surface_busy");
         }
-        int width=(int)((expanded?560:434)*s), height=(int)((expanded?168:54)*s);
-        int slotStep=Math.Max(120,(int)(174*s));
+        int slotStep=step;
         int x=area.Left+(area.Width-width)/2;
         // Start below the agents overlay when it is showing on this screen.
         int top=area.Top+(int)(8*s);
-        IntPtr overlay=FindWindow(null,"Keebzy agents");RECT r;
+        IntPtr overlay=display?FindWindow(null,"Keebzy agents"):IntPtr.Zero;RECT r;
         if(overlay!=IntPtr.Zero&&IsWindowVisible(overlay)&&GetWindowRect(overlay,out r)&&area.Contains(r.Left+(r.Right-r.Left)/2,Math.Max(area.Top,r.Top)))
             top=Math.Max(top,r.Top+(int)(66*s));
         int y=top+slot*slotStep;
-        if(y+height>area.Bottom)y=area.Top+Math.Max(0,area.Bottom-area.Top-height-slot*slotStep);
+        if(y+height>area.Bottom)throw new InvalidOperationException("owner_surface_busy");
         SetBounds(x,y,width,height);
         expandedBar=expanded;
-        int orb=(int)(55*s), stopW=(int)(86*s), gap=(int)(8*s), pad=(int)(20*s);
+        int orb=(int)(55*s), stopW=(int)(86*s), gap=(int)(8*s);
         title.SetBounds(orb,(int)(7*s),Math.Max(20,width-orb-stopW-(int)(24*s)),(int)(39*s));
-        detail.SetBounds(pad,(int)(55*s),width-2*pad,(int)(52*s));
-        int rowY=(int)(116*s), btnH=(int)(32*s);
+        detail.SetBounds(pad,(int)(55*s),width-2*pad,detailH);
+        int rowY=height-(int)(52*s), btnH=(int)(32*s);
         int leaseW=(int)(112*s), onceW=(int)(112*s), denyW=(int)(92*s);
         int leaseX=width-pad-leaseW, onceX=leaseX-gap-onceW, denyX=onceX-gap-denyW;
         int markH=(int)(24*s), markW=(int)(markH*700f/252f), countX=pad+markW+gap;
@@ -281,7 +309,7 @@ class Owner : Form {
         Round(lease,Math.Max(1,(int)(15*s)));Round(deny,Math.Max(1,(int)(15*s)));
         detail.Visible=countdown.Visible=allow.Visible=lease.Visible=deny.Visible=expanded;
         Round(this,Math.Max(2,expanded?(int)(21*s):(int)(27*s)));
-        Show();Refresh();
+        if(display){Show();Refresh();}
     }
     void Answer(int kind){if(asking){marker.Hide();answer=kind;asking=false;allow.Enabled=false;lease.Enabled=false;deny.Enabled=false;decision.Set();}}
     void StopAll(){
@@ -331,6 +359,12 @@ class Owner : Form {
         else if(decided==DecideOnce){permitted=true;}
         return permitted&&!localStop;
     }
+    public void Flash(System.Windows.Rect bounds,IntPtr window){
+        // Input has already been dispatched. Presentation failure cannot change its outcome.
+        try{BeginInvoke((Action)(()=>{
+            try{if(!asking&&!localStop)marker.PointAt(bounds,window,true);}catch{marker.Hide();}
+        }));}catch{}
+    }
     public void Check(long epoch){
         Guard(epoch);
         if(localStop||!(bool)Invoke((Func<bool>)(()=>Visible&&active&&IsHandleCreated)))throw new Exception("stopped");
@@ -378,7 +412,12 @@ class Owner : Form {
                 IntPtr overlay=FindWindow(null,"Keebzy agents");
                 active=false;Answer(DecideDeny);hideAt=clock.ElapsedMilliseconds+(overlay!=IntPtr.Zero&&IsWindowVisible(overlay)?2500:12000);
                 if(!localStop)title.Text=agent+"  ·  Desktop";
-                if(Visible)LayoutBar(false);
+                if(Visible){
+                    // Display topology can change while a decision is pending.
+                    // Retire a displaced idle bar without discarding the result.
+                    try{LayoutBar(false);}
+                    catch(InvalidOperationException){Hide();FreeSlot();pulse.Stop();}
+                }
             }));
             Console.WriteLine(json.Serialize(result));Console.Out.Flush();
         }
@@ -386,6 +425,10 @@ class Owner : Form {
     [STAThread] static void Main(string[] args){
         try{SetProcessDpiAwarenessContext(new IntPtr(-4));}catch{try{SetProcessDPIAware();}catch{}}
         Application.EnableVisualStyles();
+        if(args.Length==3&&args[0]=="--setup"){
+            float scale;using(var g=Graphics.FromHwnd(IntPtr.Zero))scale=g.DpiX/96f;
+            SetupWizard.Run(args[1],args[2],scale);return;
+        }
         if(args.Length==2&&args[0]=="--overlay"){Overlay.Run(args[1]);return;}
         string testMode=null;
 #if KEEBZY_FIXTURE
@@ -407,50 +450,74 @@ class Owner : Form {
 }
 
 // Keep the marker out of hit testing. Never point through an overlapping window.
-sealed class Marker : Form {
+sealed class Marker : PresenceWindow {
     [DllImport("user32.dll")]static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")]static extern IntPtr GetAncestor(IntPtr h,int flags);
-    protected override bool ShowWithoutActivation {get{return true;}}
-    protected override CreateParams CreateParams {get{var cp=base.CreateParams;cp.ExStyle|=0x08000000|0x80|0x20|0x80000;return cp;}}
+    [DllImport("user32.dll")]static extern uint GetDpiForWindow(IntPtr window);
     readonly Stopwatch clock=Stopwatch.StartNew();
+    readonly System.Windows.Forms.Timer pulse=new System.Windows.Forms.Timer{Interval=32};
     IntPtr target;
     Point point;
+    float scale=1;
+    long start=-1;
     internal string Agent="Agent";
     internal Color Ink=Color.Gold;
     public Marker(){
-        Text="Keebzy";ShowInTaskbar=false;TopMost=true;DoubleBuffered=true;
-        FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;
-        BackColor=TransparencyKey=Color.Magenta;ClientSize=new Size(205,76);
+        Text="Keebzy";
+        pulse.Tick+=(s,e)=>RefreshMarker();
     }
-    public void PointAt(System.Windows.Rect r,IntPtr window){
+    public void PointAt(System.Windows.Rect r,IntPtr window,bool clicked=false){
+        pulse.Stop();Hide();
         if(r.IsEmpty||r.Width<2||r.Height<2)return;
         point=new Point((int)(r.Left+r.Width/2),(int)(r.Top+r.Height/2));
         target=window;
-        if(GetAncestor(WindowFromPoint(point),2)!=target)return;
-        Location=new Point(point.X-17,point.Y-17);
-        Show();
+        uint dpi=GetDpiForWindow(window);scale=dpi>=96&&dpi<=768?dpi/96f:1f;
+        start=clicked?clock.ElapsedMilliseconds:-1;
+        RefreshMarker();
+        if(Visible)pulse.Start();
     }
-    protected override void OnPaint(PaintEventArgs e){
-        if(GetAncestor(WindowFromPoint(point),2)!=target){Hide();return;}
-        var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
-        float p=SystemInformation.IsMenuAnimationEnabled?(float)Math.Sin(clock.ElapsedMilliseconds/410.0):0;
-        using(var background=new SolidBrush(Ink))
-        using(var font=Fonts.Points(9,true)){
-            int width=Math.Min(144,TextRenderer.MeasureText(Agent,font).Width+14);
-            g.FillRectangle(background,43,43,width,24);
-            TextRenderer.DrawText(g,Agent,font,new Rectangle(48,43,width-10,24),Color.FromArgb(21,20,27),
-                TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
-        }
-        g.TranslateTransform(16+p,16+p);g.ScaleTransform(1.28f,1.28f);
-        using(var arrow=ArrowShape())
-        using(var fill=new LinearGradientBrush(new Rectangle(0,0,19,21),Color.Ivory,Ink,65))
-        using(var outline=new Pen(Color.FromArgb(68,47,18),1.3f)){
-            for(int i=6;i>0;i--)using(var halo=new Pen(Color.FromArgb(22,Ink),i*2)){
-                halo.LineJoin=LineJoin.Round;g.DrawPath(halo,arrow);
+    void RefreshMarker(){
+        long age=clock.ElapsedMilliseconds-start;
+        if((start>=0&&age>320)||GetAncestor(WindowFromPoint(point),2)!=target){pulse.Stop();Hide();return;}
+        if(Visible&&start<0)return;
+        bool motion=Overlay.Motion;
+        using(var bmp=Draw(scale,start<0?-1:motion?age/320f:.5f))
+            PaintAt(bmp,new Point(point.X-(int)(23*scale),point.Y-(int)(23*scale)));
+    }
+    internal Bitmap Draw(float s,float click){
+        var bmp=new Bitmap((int)(255*s),(int)(88*s),PixelFormat.Format32bppPArgb);
+        using(var g=Graphics.FromImage(bmp))
+        using(var font=Fonts.Ui(12,true))
+        using(var fill=new SolidBrush(Ink)){
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(s,s);
+            if(click>=0){
+                float radius=6+15*click;
+                using(var ring=new Pen(Color.FromArgb((int)(236*(1-click)),Ink),2.5f))
+                    g.DrawEllipse(ring,23-radius,23-radius,2*radius,2*radius);
             }
-            g.FillPath(fill,arrow);g.DrawPath(outline,arrow);
+            float width=Math.Min(198,g.MeasureString(Agent,font).Width+18);
+            var badge=new RectangleF(47,49,width,25);
+            using(var path=Overlay.Shape(badge,12.5f)){
+                using(var shadow=new Pen(Color.FromArgb(38,Ink),5))g.DrawPath(shadow,path);
+                g.FillPath(fill,path);
+            }
+            using(var text=new SolidBrush(Color.FromArgb(9,14,26)))
+            using(var format=new StringFormat(StringFormatFlags.NoWrap){LineAlignment=StringAlignment.Center,Alignment=StringAlignment.Center,Trimming=StringTrimming.EllipsisCharacter})
+                g.DrawString(Agent,font,text,badge,format);
+            g.TranslateTransform(22,22);g.ScaleTransform(1.32f,1.32f);
+            using(var arrow=ArrowShape())
+            using(var outline=new Pen(Color.White,1.35f){LineJoin=LineJoin.Round}){
+                for(int i=6;i>0;i--)using(var halo=new Pen(Color.FromArgb(22,Ink),i*2)){
+                    halo.LineJoin=LineJoin.Round;g.DrawPath(halo,arrow);
+                }
+                g.FillPath(fill,arrow);g.DrawPath(outline,arrow);
+            }
         }
+        return bmp;
     }
+    protected override void OnVisibleChanged(EventArgs e){base.OnVisibleChanged(e);if(!Visible&&pulse!=null)pulse.Stop();}
     static GraphicsPath ArrowShape(){
         var p=new GraphicsPath();
         p.AddBezier(new PointF(0.82f,3.58f),new PointF(0.3f,1.28f),new PointF(1.53f,0.42f),new PointF(3.52f,1.69f));
@@ -541,7 +608,7 @@ sealed class DesktopDriver {
     static string Generation(){return File.Exists(barrier)?File.ReadAllText(barrier):"";}
     long version;
     static string Token(){return Guid.NewGuid().ToString("N");}
-    const string WindowChanged="window_changed: call list_windows and observe the intended window again. No input sent.";
+    internal const string WindowChanged="window_changed: call list_windows and observe the intended window again. No input sent.";
     static void CheckReviewWindow(Window window){
         int pid;
         if(!IsWindowVisible(window.handle)||GetWindowThreadProcessId(window.handle,out pid)==0||pid!=window.pid)
@@ -888,6 +955,7 @@ sealed class DesktopDriver {
                 catch(NotSupportedException){throw new Exception("unsupported_scroll: Observe a scrollable control and try again.");}
                 catch(InvalidOperationException){throw new Exception("unsupported_or_uncertain: observe again, never replay");}
                 catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
+                if(action=="click"||action=="invoke")owner.Flash(target.bounds,win.handle);
                 return Sent(key,epoch,null);
             }finally{gate.ReleaseMutex();}
         }
@@ -964,7 +1032,7 @@ sealed class DesktopDriver {
                         start=GetForegroundWindow();
                         Validate(key);CheckTarget(win,press);owner.Check(epoch);owner.CheckPeer();focus();
                         ((InvokePattern)press.el.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-                        pressed=true;
+                        pressed=true;owner.Flash(press.bounds,win.handle);
                     }catch(Exception ex){
                         throw new Exception("invoke_uncertain: all "+done+" fields were set, but activating "+press.label+" failed or is uncertain ("+ex.GetBaseException().Message+"). Observe again and never replay.");
                     }

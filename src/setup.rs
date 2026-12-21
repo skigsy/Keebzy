@@ -350,6 +350,20 @@ fn settings_guard(root: &Path) -> io::Result<fs::File> {
     opts.open(root.join("state/settings.lock"))
 }
 
+// Windows scanners can hold a freshly closed executable briefly. Only retry
+// failed filesystem renames, never a registration change or an agent action.
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    for ms in [20, 40, 80, 160, 320] {
+        match fs::rename(from, to) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms))
+            }
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
+}
+
 // Stage all payloads before the first replacement. Preserve originals in
 // private state until the complete transaction and registry write succeed.
 fn replace_set(
@@ -375,7 +389,7 @@ fn replace_set(
         }
         for (i, (rel, body)) in items.iter().enumerate() {
             let dest = root.join(rel);
-            fs::rename(stage.join(format!("{i}.new")), &dest)?;
+            replace_file(&stage.join(format!("{i}.new")), &dest)?;
             changed.push(i);
             if fs::read(dest)? != *body {
                 return Err(io::Error::other("payload verification failed"));
@@ -395,7 +409,7 @@ fn replace_set(
             let old = stage.join(format!("{i}.old"));
             let dest = root.join(&items[i].0);
             let restore = if old.exists() {
-                fs::rename(old, dest)
+                replace_file(&old, &dest)
             } else {
                 fs::remove_file(dest)
             };
@@ -1151,8 +1165,18 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
             ),
         );
     }
+    let controller = crate::authority::Desk::configured(&config).map_err(|err| err.to_string())?;
+    let status = if core.control().stopped {
+        "stopped"
+    } else if let Some(desk) = controller {
+        desk.control_status()
+    } else {
+        "running"
+    };
+    if config.get("controller").is_some() {
+        checks.push(json!({"name":"managed_controller","ok":status!="offline","detail":status}));
+    }
     let ok = checks.iter().all(|c| c["ok"] == true);
-    let control = core.control();
     Ok(json!({
         "ok": ok,
         "root": root,
@@ -1163,7 +1187,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
             "paired": matches!(core.paired(), Ok(Some(_))),
             "browser_connected": browser && browser_connected,
             "extension_version": loaded_extension,
-            "control": if control.stopped { "stopped" } else { "running" },
+            "control":status,
         },
         "mcp": {"command": exe, "args": mcp_args(&label)},
     }))

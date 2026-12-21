@@ -246,68 +246,63 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn interactive_setup() -> Result<(), String> {
-    use std::io::{self, Write};
-    println!("Keebzy {} · Windows setup", env!("CARGO_PKG_VERSION"));
-    let mode = plan::choose()?;
-    let selected = match mode.as_str() {
-        "browser" => "standard",
-        "both" => "advanced",
-        _ => "custom",
-    };
-    run(vec![
-        "plan".into(),
-        mode.clone(),
-        "--profile".into(),
-        selected.into(),
-    ])?;
-    if plan::plan(&mode)["installable"] != true {
-        return Err("Setup prerequisites missing.".into());
-    }
-    if mode != "desktop" {
-        println!("Chrome requires loading the extension and pairing the intended profile.");
-    }
-    print!("Install for this Windows user? Type install to continue or press Enter to cancel. ");
-    io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
-    if answer.trim() != "install" {
-        return Err("Cancelled. No changes made.".into());
-    }
-    let profile = match mode.as_str() {
-        "browser" => "standard",
-        "both" => "advanced",
-        _ => "custom",
-    };
-    run(vec![
-        "install".into(),
-        mode,
-        "--profile".into(),
-        profile.into(),
-    ])
+// Double-click setup uses the very same signed-off CLI paths as automation.
+// Extract only the embedded, verified helper in a new per-user directory.
+#[cfg(windows)]
+fn graphical_setup() -> std::io::Result<()> {
+    use std::{fs, process::Command};
+    let local = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| std::io::Error::other("Missing local app data"))?;
+    let dir = local.join(format!("KeebzySetup-{}", state::random_hex(16)));
+    fs::create_dir(&dir)?;
+    let exe = dir.join(desktop::HELPER);
+    let result = (|| {
+        desktop::build(&dir)?;
+        let status = Command::new(&exe)
+            .current_dir(&dir)
+            .arg("--setup")
+            .arg(env::current_exe()?)
+            .arg(env!("CARGO_PKG_VERSION"))
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other("Setup closed without verification."));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(exe);
+    let _ = fs::remove_dir(dir);
+    result
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty()
-        && env::current_exe()
-            .ok()
-            .as_deref()
-            .and_then(|p| p.file_stem())
-            .is_some_and(|f| f.eq_ignore_ascii_case("KeebzySetup"))
+    #[cfg(windows)]
+    if args == ["setup"]
+        || (args.is_empty()
+            && env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .is_some_and(|f| f.eq_ignore_ascii_case("KeebzySetup")))
     {
-        let result = interactive_setup();
-        if let Err(error) = &result {
-            eprintln!("{error}");
+        if args.is_empty() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FreeConsole() -> i32;
+            }
+            // Detach this process only, without hiding another app's terminal.
+            unsafe {
+                FreeConsole();
+            }
         }
-        println!("Press Enter to exit.");
-        let _ = std::io::stdin().read_line(&mut String::new());
-        return if result.is_ok() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(2)
+        return match graphical_setup() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
         };
     }
     // The browser starts the host with the extension origin and nothing we control.
