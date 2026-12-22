@@ -138,11 +138,26 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         staged(&root).is_empty(),
         "staged executable was not moved into place"
     );
-    let verified = json({
+    // Explicit Muse mode requires a readable log, even when no session is active.
+    // Exercise both states without consulting the developer's installed apps.
+    let local = dir.join("local-app-data");
+    let verify = || {
         let mut cmd = Command::new(root.join("keebzy.exe"));
-        cmd.args(["verify", "--root"]).arg(&root).arg("--json");
+        cmd.env("LOCALAPPDATA", &local)
+            .args(["verify", "--root"])
+            .arg(&root)
+            .arg("--json");
         cmd
-    });
+    };
+    let missing = verify().output().unwrap();
+    assert!(!missing.status.success());
+    let report: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(report["status"]["peer"], "peer_unavailable");
+
+    let logs = local.join("Packages/Facebook.Muse_8xx8rvfyw5nnt/LocalState/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("debug.jsonl"), b"").unwrap();
+    let verified = json(verify());
     assert_eq!(verified["status"]["browser_connected"], false);
     assert_eq!(
         verified["checks"]
