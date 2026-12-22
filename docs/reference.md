@@ -8,7 +8,18 @@ This preview supports **browser**, **desktop** and **both** on Windows. Desktop 
 
 ## Start with an agent
 
-Paste the [one-prompt install](../README.md#install-in-one-prompt) into your agent's chat. The agent handles the build, setup, client configuration and verification. You answer its scope and privacy questions and do the Chrome **Load unpacked** step it prints.
+Paste this into an agent that can run commands on your PC. For manual setup, follow the [build and install guide](#setup-profiles).
+
+```text
+Install Keebzy on this Windows PC from https://github.com/skigsy/Keebzy.
+Read AGENTS.md and docs/reference.md first. Check the build requirements
+and tell me what's missing. Ask whether I want browser control, desktop
+control or both. Build it, show me the plan and install only what I choose.
+For browser control, guide me through loading the extension in the Chrome
+profile I choose and granting site access. With my permission, connect
+this app, run verify and
+show me Stop, Esc, Resume, approvals and removal.
+```
 
 ## Setup profiles
 
