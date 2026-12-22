@@ -84,6 +84,60 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+/// Titles are display-only. Drop suspicious metadata before truncation,
+/// including URLs, likely access keys, credentials and bidi overrides.
+pub fn task_title(raw: &str) -> Option<String> {
+    if raw.len() > 2048
+        || raw.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = title.to_ascii_lowercase();
+    let folded = lower.replace(['_', '-', ' '], "");
+    if title.is_empty()
+        || lower.contains("://")
+        || lower.contains("bearer ")
+        || ["password", "passcode", "token", "secret", "apikey"]
+            .iter()
+            .any(|key| folded.contains(&format!("{key}:")) || folded.contains(&format!("{key}=")))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .any(|word| {
+                word.len() >= 36
+                    || (word.len() >= 15
+                        && ["sk-", "ghp_", "github_pat_"]
+                            .iter()
+                            .any(|p| word.starts_with(p)))
+            })
+    {
+        return None;
+    }
+    Some(title.chars().take(120).collect())
+}
+
+#[test]
+fn titles_are_bounded_and_never_show_sensitive_metadata() {
+    assert_eq!(
+        task_title("  Review   invoices  ").as_deref(),
+        Some("Review invoices")
+    );
+    assert_eq!(task_title(&"✓".repeat(150)).unwrap().chars().count(), 120);
+    for text in [
+        "",
+        "abc\u{202e}def",
+        "login\nCode",
+        "see https://example.org",
+        "API-Key = sample",
+        "Bearer sample",
+        "Secret: sample",
+    ] {
+        assert!(task_title(text).is_none());
+    }
+}
+
 /// A display label: printable, trimmed, at most 40 characters.
 pub fn label(raw: &str) -> Option<String> {
     let text: String = raw.chars().filter(|c| !c.is_control()).collect();

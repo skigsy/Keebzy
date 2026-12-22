@@ -1,28 +1,12 @@
 const film = document.querySelector('video')
-const sound = document.querySelector('#sound')
 const copy = document.querySelector('#copy')
 const send = document.querySelector('#send')
 const stopAll = document.querySelector('#stop')
 const message = document.querySelector('#status')
 
-function updateSound() {
-  sound.textContent = film.paused || film.muted || !film.volume ? 'Play with sound' : 'Mute'
-}
-for (const event of ['play', 'pause', 'volumechange']) film.addEventListener(event, updateSound)
-sound.hidden = false
-sound.onclick = () => {
-  if (!film.paused && !film.muted && film.volume) {
-    film.muted = true
-    return
-  }
-  if (film.muted || !film.volume) film.currentTime = 0
-  if (!film.volume) film.volume = 0.5
-  film.muted = false
-  film.play().catch(updateSound)
-}
 if (!matchMedia('(prefers-reduced-motion: reduce)').matches && !/^#(try|install)$/.test(location.hash)) {
   film.muted = true
-  film.play().catch(updateSound)
+  film.play().catch(() => {})
 }
 new IntersectionObserver(([entry]) => {
   if (!entry.isIntersecting) film.pause()

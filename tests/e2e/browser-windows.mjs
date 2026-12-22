@@ -1,3 +1,4 @@
+import { guardFixture } from './fixture-lifetime.mjs';
 import {copyFileSync} from 'node:fs';
 // End-to-end check of browser and combined setup on Windows in throwaway browser profiles.
 // Usage: node tests/e2e/browser-windows.mjs <keebzy.exe> <empty work folder> [both]
@@ -23,6 +24,7 @@ const [exeArg, workArg, mode = 'browser'] = process.argv.slice(2);
 assert.ok(exeArg && workArg, 'usage: browser-windows.mjs <keebzy.exe> <work folder>');
 const exe = resolve(exeArg), work = resolve(workArg);
 mkdirSync(work, { recursive: true });
+await guardFixture(work);
 assert.equal(readdirSync(work).length, 0, 'The work folder must be empty.');
 
 const ID = 'igjgglpigbclamfdcgbncbjiifojkbho';
@@ -89,28 +91,40 @@ await new Promise(ready=>denied.listen(0,'127.0.0.1',ready));
 const deniedSite='http://127.0.0.1:'+denied.address().port;
 
 class Agent {
-  constructor(name = label) {
+  constructor(name = label, taskTitle = '') {
     this.name = name;
     // Hermetic labels: a host app's environment (T3 Code, KEEBZY_CLIENT) would rename the agent.
     const env = { ...process.env };
     if(controller)env.T3CODE_THREAD_ID=crypto.randomUUID();else delete env.T3CODE_THREAD_ID;
     delete env.KEEBZY_CLIENT;
+    if (taskTitle) env.KEEBZY_TASK_TITLE = taskTitle;
+    else delete env.KEEBZY_TASK_TITLE;
     this.proc = spawn(join(root, 'keebzy.exe'), ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env });
     agents.add(this);
-    this.proc.once('exit', () => agents.delete(this));
+    const disconnected = error => {
+      this.failure = error;
+      for (const request of this.waiting.values()) request.reject(error);
+      this.waiting.clear();
+    };
+    this.proc.stdin.on('error', disconnected);
+    this.proc.once('close', () => {
+      agents.delete(this);
+      disconnected(new Error('Fixture adapter closed'));
+    });
     this.next = 0;
     this.waiting = new Map();
     createInterface({ input: this.proc.stdout }).on('line', (line) => {
       const msg = JSON.parse(line);
-      this.waiting.get(msg.id)?.(msg);
+      this.waiting.get(msg.id)?.done(msg);
       this.waiting.delete(msg.id);
     });
   }
   request(method, params = {}) {
     const id = ++this.next;
     this.lastId = id;
-    return new Promise((done) => {
-      this.waiting.set(id, done);
+    return new Promise((done, reject) => {
+      if (this.failure) return reject(this.failure);
+      this.waiting.set(id, { done, reject });
       this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   }
@@ -478,7 +492,7 @@ try {
     assert.equal(ink,tagColor);
     assert.equal(stroke,'rgb(255, 255, 255)');
     assert.equal(badgeInk,'rgb(9, 14, 26)');
-    assert.equal(await tab.locator('keebzy-cursor .agent-tag').textContent(), 'Keebzy e2e');
+    assert.equal(await tab.locator('keebzy-cursor .agent-tag').textContent(), 'Reading · Keebzy e2e');
     const first=await tab.locator('keebzy-cursor').elementHandle();
     await agent.ok('take_snapshot', {pageId});
     assert.equal(await first.evaluate(el=>el.isConnected && el.matches(':popover-open')),true);
@@ -795,7 +809,7 @@ try {
     const args = { pageId: opened.pageId };
     const card = (await client.ok('take_snapshot', args)).controls.find(c => c.sensitive);
     const prompt = showReview();
-    const pending = client.call('fill', { ...args, uid: card.uid, value: '999' });
+    const pending = client.call('fill', { ...args, uid: card.uid, value: '999' }).catch(error => error);
     const approval = await prompt;
     await approval.locator('.request [data-choice=once]').first().waitFor();
     client.cancel(client.lastId);
@@ -807,6 +821,11 @@ try {
     assert.equal(recovered.openedHere, false);
     assert.equal((await agent.ok('close_page', args)).closed, args.pageId);
     client.stop();
+    // MCP may suppress the cancelled reply. In that case closing stdio
+    // settles the pending promise. Neither outcome can report a write.
+    const cancelled = await pending;
+    if (cancelled instanceof Error) assert.match(cancelled.message, /Fixture adapter closed|EPIPE/);
+    else assert.equal(cancelled.error, true);
   });
 
   await step('unmarked private fields stay hidden and custom payment controls require review', async () => {
@@ -918,14 +937,15 @@ try {
   });
 
   await step('ten clients work in parallel while an approval waits, then its client disconnects', async () => {
-    const clients = Array.from({ length: 9 }, (_, i) => new Agent('Browser client ' + i));
+    const taskTitle = 'Prepare the project brief';
+    const clients = Array.from({ length: 9 }, (_, i) => new Agent('Browser client ' + i, i === 1 ? taskTitle : ''));
     await Promise.all(clients.map(c => c.start()));
     const [waiting, ...others] = clients;
     const held = await waiting.ok('new_page', { url: site + '/pay?pending' });
     const args = { pageId: held.pageId };
     const card = (await waiting.ok('take_snapshot', args)).controls.find(c => c.sensitive);
     const prompt = showReview();
-    void waiting.call('fill', { ...args, uid: card.uid, value: '123' });
+    const pending = waiting.call('fill', { ...args, uid: card.uid, value: '123' }).catch(error => error);
     const approval = await prompt;
     await approval.locator('.request [data-choice=once]').first().waitFor();
     await agent.refused('take_snapshot', args, /tab_busy/);
@@ -945,11 +965,20 @@ try {
     await until('all ten clients visible', async () => await a.badge() === '10');
     const roster = await a.popup();
     await until('all clients listed', async () => (await roster.locator('#last b').count()) === 10);
-    assert.match(await roster.locator('#last').textContent(), /Browser client 0copilot · defaultFilling · Pay/);
+    const waitingRow = roster.locator('#last .agent[data-client="Browser client 0"]');
+    assert.equal(await waitingRow.locator('b').textContent(),'Filling');
+    assert.equal(await waitingRow.locator('em').textContent(),'copilot · default');
+    assert.equal(await waitingRow.locator('small').textContent(),'Browser client 0 · Chrome · Waiting for review');
+    const namedRow = roster.locator('#last .agent[data-client="Browser client 1"]');
+    assert.equal(await namedRow.locator('b').textContent(),taskTitle);
+    assert.equal(await namedRow.locator('small').textContent(),'Browser client 1 · Chrome · Recent');
     assert.ok(await roster.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.KEEBZY_VISUAL) await roster.locator('main').screenshot({path:join(work,'popup.png')});
     await roster.close();
     waiting.stop();
+    const result = await pending;
+    if (result instanceof Error) assert.match(result.message, /Fixture adapter closed|EPIPE/);
+    else assert.ok(result.error, 'disconnected request must not succeed');
     await dismissReview(approval);
     const tab = await a.tab('/pay?pending');
     assert.equal(await tab.locator('input').inputValue(), '');
@@ -968,11 +997,14 @@ try {
     const args = { pageId: (await client.ok('list_pages', { query: '?shared' })).pages[0].pageId };
     const card = (await client.ok('take_snapshot', args)).controls.find(c => c.sensitive);
     const prompt = showReview();
-    void client.call('fill', { ...args, uid: card.uid, value: '123' });
+    const pending = client.call('fill', { ...args, uid: card.uid, value: '123' }).catch(error => error);
     const approval = await prompt;
     await approval.locator('.request [data-choice=once]').first().waitFor();
     await agent.refused('navigate_page', { ...args, url: site + '/form' }, /tab_busy/);
     client.proc.stdin.end();
+    const result = await pending;
+    if (result instanceof Error) assert.match(result.message, /Fixture adapter closed|EPIPE/);
+    else assert.ok(result.error, 'disconnected request must not succeed');
     await dismissReview(approval);
     await agent.ok('take_snapshot', args);
     assert.equal(await tab.locator('input').inputValue(), '');

@@ -284,7 +284,7 @@ async function request(msg,owner){
   const run=c.target?.operation?await currentTurn():undefined;
   const task=taskScope(run,c.target);
   if(c.cancelled||!outstanding.has(msg.id))return;
-  const lease=await begin(name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task);
+  const lease=await begin(name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task,msg.params?._meta?.['keebzy.dev/taskTitle']);
   if(c.cancelled||!outstanding.has(msg.id)){await lease.end(false);return}
   c.lease=lease;
   if(owner){
@@ -406,7 +406,7 @@ async function response(msg){
   toAgent(msg);
   if(!outstanding.size){
    if(!ok)activity.clear();
-   else if(c.name==='end_session')void activity.finish()
+   else if(c.name==='end_session')await activity.finish();
    else activity.wait(c.lease.id);
   }
  }catch(e){await cancel(msg.id,e.message)}
@@ -456,11 +456,12 @@ downstream.on('line',async line=>{
  }
  void response(msg);
 });
-upstream.on('close',()=>{plan?.abort.abort();visual.stop();for(const id of outstanding.keys())void cancel(id,'Client closed. Never replay.');child.stdin.end();const t=setTimeout(()=>child.kill(),2500);t.unref()});
+upstream.on('close',()=>{plan?.abort.abort();activity.clear();for(const id of outstanding.keys())void cancel(id,'Client closed. Never replay.');child.stdin.end();const t=setTimeout(()=>child.kill(),2500);t.unref()});
 child.on('exit',async code=>{
  for(const c of outstanding.values())c.drain?.();
  await Promise.allSettled([...outstanding.keys()].map(id=>cancel(id,'Driver exited. Never replay.')));
  upstream.close();
+ await activity.disconnect();
  process.exitCode=code||0;
  process.stdin.unref?.();
 });

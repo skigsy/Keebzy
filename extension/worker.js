@@ -185,7 +185,8 @@ function revoke(peer, disconnected) {
   clearTimeout(session.timer);
   session.snapshots.clear();
   session.at = 0;
-  session.target = '';
+  session.taskTitle = '';
+  session.finished = true;
   session.pageId = null;
   for (const [id, entry] of approvals) {
     if (entry.session === session) settleApproval(id, 'stopped');
@@ -212,7 +213,7 @@ function sessionFor(peer, name) {
     for (let i = 2; used.has(client); i++) client = name + ' #' + i;
     // Number same-name sessions for tab ownership only. Preferences use
     // the same stable label the host, desktop and controller hash.
-    peers.set(peer, { peer, catalog:new Map(), client, preference:name, snapshots: new Map(), groups: new Map(), at: 0, target: '', pageId: null, colorResolved: false });
+    peers.set(peer, { peer, catalog:new Map(), client, preference:name, snapshots: new Map(), groups: new Map(), at: 0, taskTitle: '', pageId: null, colorResolved: false });
   }
   return peers.get(peer);
 }
@@ -409,17 +410,39 @@ async function stop(via) {
   badge();
 }
 
+// These labels are our own strings. A page can inspect injected markup, so
+// never copy a private task title, URL or site-supplied text into a cursor.
+const activityNames = {
+  pages:'Listing tabs', open:'Opening a tab', navigate:'Navigating', snapshot:'Reading', wait:'Waiting',
+  click:'Clicking', fill:'Filling', fill_form:'Filling', append:'Typing', close:'Closing a tab', hover:'Hovering',
+  scroll:'Scrolling', back:'Going back', reload:'Reloading', screenshot:'Capturing', key:'Typing',
+  handoff:'Switching to desktop', verified:'Checking progress', finish:'Finishing',
+};
+function taskTitle(value) {
+  // Only the authenticated host command envelope supplies display metadata.
+  // Reject suspicious material wholesale instead of showing a partial secret.
+  if (typeof value!=='string' || value.length>512 ||
+      /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value) ||
+      /(?:\b(?:password|passcode|token|secret|api[_ -]?key)\s*[:=]|\bbearer\s+\S+|https?:\/\/\S+|(?:sk-|ghp_|github_pat_)[\w-]{12,})/i.test(value)) return '';
+  return value.replace(/\s+/g,' ').trim();
+}
+function hasUnresolved(session) {
+  return [...uncertain.values()].some(g=>g.session===session && g.pending?.uncertain);
+}
 function activity(includeIdle=false) {
   const open=new Map();
   if (includeIdle) for (const [id,owner] of owners)
     if (owner.session) open.set(owner.session,id);
-  return [...peers.values()].filter(s=>s.call || Date.now()-s.at<WORKING_MS ||
-    includeIdle && (open.has(s) || s.snapshots.size))
+  const waiting=new Set([...approvals.values()].map(entry=>entry.session));
+  return [...peers.values()].filter(s=>!s.finished && (s.call || Date.now()-s.at<WORKING_MS ||
+    includeIdle && (open.has(s) || s.snapshots.size || hasUnresolved(s))))
     .map(session=>{
-      const {client,preference,method,at,call,target,pageId,peer,mode,modeKey,modeSource,modeIntegration}=session;
+      const {client,preference,method,at,call,pageId,peer,mode,modeKey,modeSource,modeIntegration,taskTitle}=session;
+      const state=waiting.has(session)?'Waiting for review':hasUnresolved(session)?'Check result':
+        call?'In progress':session.outcome||'';
       return {client,peer,mode,modeKey,modeSource,modeIntegration,colorHex:ink(session),
         color:agentColor(preference),custom:agentCustom(preference),method,at,pending:!!call,
-        target:target||'',pageId:pageId||open.get(session)||null};
+        taskTitle,activity:activityNames[method]||'',state,pageId:pageId||open.get(session)||null};
     });
 }
 
@@ -428,7 +451,7 @@ function badge() {
   let text = '!', color = '#5f6368', title = 'Keebzy · ' + (link.error || 'connecting');
   if (link.connected && link.paired !== 'this') title = 'Keebzy · another browser profile is paired';
   else if (link.connected && link.control === 'stopped') [text, color, title] = ['STOP', '#c5221f', 'Keebzy · stopped'];
-  else if (link.connected && active.length) [text, color, title] = [active.length === 1 ? '' : String(active.length), '#1a73e8', 'Keebzy · ' + active.map(a => a.client).join(', ')];
+  else if (link.connected && active.length) [text, color, title] = [active.length === 1 ? '' : String(active.length), '#1a73e8', 'Keebzy · ' + active.map(a => (a.taskTitle || a.activity) ? (a.taskTitle || a.activity)+' · '+a.client : a.client).join(', ')];
   else if (link.connected) [text, title] = ['', 'Keebzy · ready'];
   const icon = !link.connected || link.paired !== 'this' ? 'review' :
     link.control === 'stopped' ? 'paused' : active.length ? 'solid' : 'idle';
@@ -480,6 +503,9 @@ async function handle(peer, data) {
   const call = { session, peer, id:data.id, port: channel, client: session.client, progress: p=>reply({progress:p}) };
   if (tab) busy.set(id, call);
   session.call = call;
+  session.finished = false;
+  session.taskTitle = taskTitle(data.taskTitle);
+  session.outcome = '';
   session.method = data.method;
   session.pageId = tab ? id : null;
   session.at = Date.now();
@@ -496,11 +522,14 @@ async function handle(peer, data) {
         result.next='Verify the latest state. Do not repeat the action.';
       }
     }
+    if (result.ok===false) session.outcome=result.uncertain?'Check result':'Not completed';
     if(data.method==='verified' && result.ok===false) return reply({result});
     if(link.managed && call.site)await recheck(call);
     current(call);
-    const seen = result && (result.title || result.url ? result : result.after);
-    if (seen && (seen.title || seen.url)) session.target = seen.title || seen.url;
+    if (data.method==='finish' && result.ok!==false && !hasUnresolved(session)) {
+      session.finished=true;
+      session.taskTitle='';
+    }
     // An action that returns the page afterwards has also observed it.
     if (read || (result && typeof result.after === 'object' && result.after)) {
       if (!link.peerBlock && revision === link.peerRevision) session.refresh = false;
@@ -508,14 +537,15 @@ async function handle(peer, data) {
     }
     reply({ result });
   } catch (error) {
+    session.outcome=error.code==='uncertain_input'?'Check result':'Interrupted';
     reply({ error: { code: error.code || 'failed', message: String(error.message || error) } });
   } finally {
     if (tab && busy.get(id) === call) busy.delete(id);
     if (call.created && busy.get(call.created)===call) busy.delete(call.created);
     session.call = null;
-    if (!call.cancelled) {
+    clearTimeout(session.timer);
+    if (!call.cancelled && !session.finished) {
       session.at = Date.now();
-      clearTimeout(session.timer);
       session.timer = setTimeout(badge, WORKING_MS + 100);
     }
     badge();
@@ -640,7 +670,9 @@ async function notice(tabId, call, method = call.session.method) {
   }
   const token = crypto.randomUUID();
   call.session.notice = {tabId, token};
-  await page(tabId, { kind: 'notice', label: call.client, color:ink(call.session), state:link.control, token });
+  const activity=activityNames[method];
+  const label=activity?activity+' · '+call.client:call.client;
+  await page(tabId, { kind: 'notice', label, actor:call.client, color:ink(call.session), state:link.control, token });
   current(call);
 }
 
@@ -1550,7 +1582,8 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
         return true;
       }
       (async () => {
-        const agent = [...peers.values()].find(s=>s.client===client)?.preference;
+        const session=peers.get(msg.peer);
+        const agent=session?.client===client ? session.preference : null;
         if (!agent) return respond({ok:false,code:'unavailable'});
         const payload = { action, agent };
         if (action === 'set') payload.color = msg.color;
@@ -1820,8 +1853,8 @@ function pageAction(a) {
     return {ok:true};
   }
   if (a.kind === 'notice') {
-    if (S.agent !== a.label) clearMark();
-    S.agent=a.label;
+    if (S.agent !== (a.actor||a.label)) clearMark();
+    S.agent=a.actor||a.label;
     S.token=a.token;
     if (!S.host) {
       // A zero-area manual popover joins the tab's top layer without closing
@@ -1902,8 +1935,11 @@ function pageAction(a) {
     S.stopped=a.state==='stopped';
     if (S.stopped) clearMark();
     S.host.style.setProperty('--ink',a.color||'#ffd25c','important');
-    S.host.shadowRoot.querySelector('.agent-tag').textContent=a.label;
+    const tag=S.host.shadowRoot.querySelector('.agent-tag');
+    const renamed=tag.textContent!==a.label;
+    if (renamed) tag.textContent=a.label;
     if (!S.host.matches(':popover-open')) S.lift();
+    else if (renamed && S.target && document.visibilityState!=='hidden') pointAt(S.target);
     return {ok:true};
   }
 

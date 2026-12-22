@@ -79,7 +79,15 @@ internal static class Delivery {
             return p.ExitCode==0;
         }
     }
-    sealed class Show {public bool ok;public int pending;public string link="",environment="";}
+    sealed class Show {public bool ok;public int pending;public string link="",environment="",title="",turn;}
+    internal static ThreadMeta ReadTask(string thread){
+        Channel channel;
+        if(!Uuid(thread)||Sources.T3==null||Sources.T3==Sources.Unknown||!Sources.Channels.TryGetValue(Sources.T3.channel,out channel))return null;
+        string cli=Cli(channel);
+        if(cli=="")return null;
+        var info=Status(channel,cli,thread);
+        return info.ok?new ThreadMeta{title=info.title,environment=info.environment,question=info.pending>0,turn=info.turn}:null;
+    }
     static Show Status(Channel channel,string cli,string thread){
         string output;var s=new Show();
         if(!Run(cli,"thread show "+thread+" --messages 0 --json",null,6000,out output))return s;
@@ -89,6 +97,9 @@ internal static class Delivery {
             if(t==null||!(t["threadId"] as string??"").Equals(thread,StringComparison.OrdinalIgnoreCase))return s;
             object pending;s.pending=t.TryGetValue("pendingRequestCount",out pending)&&pending is int?(int)pending:0;
             object link;s.link=t.TryGetValue("link",out link)?link as string??"":"";
+            object title,turn;
+            if(t.TryGetValue("title",out title))s.title=ControlState.TaskTitle(title as string);
+            if(t.TryGetValue("activeRunId",out turn)&&turn is string&&((string)turn).Length>0&&((string)turn).Length<=512)s.turn=(string)turn;
             s.environment=EnvironmentOf(channel,s.link,thread);
             s.ok=true;
         }catch{}

@@ -733,6 +733,8 @@ impl Host {
             let data = json!({"op": "command", "id": call, "method": method,
                 "mode":subject["mode"],"modeSource":subject["modeSource"],"modeKey":key,
                 "modeRevision":subject["modeRevision"],"modeIntegration":integration,"colorHex":color,
+                "taskTitle":auth["taskTitle"].as_str().and_then(state::task_title)
+                    .or_else(||msg["taskTitle"].as_str().and_then(state::task_title)),
                 "params": msg["params"], "client": client,
                 "reset_observations": changed || msg["reset_observations"] == true});
             self.subjects.insert(id.to_owned(), subject);

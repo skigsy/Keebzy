@@ -17,8 +17,7 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-// Approved Keebzy wordmark artwork embedded in the helper assembly. The warm
-// gold lettering stays identical to the extension's SVG wordmark.
+// Raster of the same Prism artwork used by the extension.
 static class Brand {
     static Bitmap orb;
     internal static void DrawOrb(Graphics g,float x,float y,float size){
@@ -282,7 +281,10 @@ class Owner : Form {
                 Begin(q,op,epoch);
                 Invoke((Action)(()=>{
                     active=true;shownEpoch=epoch;pulse.Start();KeepFrame();
-                    marker.Agent=client;marker.Ink=Overlay.AgentInk(Field(q,"color"));
+                    // Keep policy and colors bound to the original client.
+                    string title=Field(q,"title");
+                    marker.Agent=String.IsNullOrWhiteSpace(title)?client:title;
+                    marker.Ink=Overlay.AgentInk(Field(q,"color"));
                 }));
                 Check(epoch);
                 result=driver.Run(op,(Map)q["args"],epoch);

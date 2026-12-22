@@ -12,7 +12,7 @@ internal sealed partial class ControlDesk {
     internal static void RenderSettings(string directory,float scale,List<AgentRow> agents,string subject){
         using(var desk=new ControlDesk("",true)){
             desk.summary.Text="3 agents · 3 working";
-            desk.work.Display(agents.Take(2).Select(a=>new SessionRow{label=a.label,source=a.source,surface=a.routes[0].surface,activity=a.detail}).ToList(),new string[0],true);
+            desk.work.Display(agents.Take(2).Select(a=>new SessionRow{label=a.label,title=a.title,source=a.source,surface=a.routes[0].surface,activity=a.detail}).ToList(),new string[0],true);
             desk.permissions.Items.Add("Allow     ·     https://projects.example");
             desk.permissions.Items.Add("Block     ·     https://other.example");
             var menu=desk.icon.ContextMenuStrip;
@@ -22,6 +22,19 @@ internal sealed partial class ControlDesk {
             DeskMenuRenderer.Fit(menu);
             ManagedRenders.Menu(menu,directory,scale);
             ManagedRenders.Capture(desk.panel,directory,"settings",scale);
+            // Exercise real close and restore handlers against a disposable desk.
+            var test=new ControlRequest{op="enter",client="demo",id="test",action="list_windows",observe=true,route="Cua"};
+            if(desk.state.Handle(test,Sources.LocalTest)!="ok")throw new Exception("fixture setup failed");
+            desk.contextOpen=true;desk.flow.Restore();
+            using(var image=DeskStyle.Context(scale,false,1,true,"",desk.context.hits)){
+                desk.menuFocus="stop";desk.MenuKey(40);
+                if(desk.menuFocus!="dismiss")throw new Exception("menu keyboard focus");
+                desk.MenuKey(13);
+                if(!desk.state.ConfirmedStop()||!desk.flow.hidden||!desk.flow.closedHold)throw new Exception("unverified stop and close");
+                desk.Restore();
+                if(desk.flow.hidden||!desk.state.ConfirmedStop())throw new Exception("tray restore released stop");
+            }
+            desk.state.Resume();
         }
     }
 }
@@ -92,7 +105,7 @@ static class ManagedRenders {
             for(int i=0;i<3;i++){
                 var source=new Source(labels[i].ToLowerInvariant(),labels[i],labels[i],Color.White){
                     browserImage=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"keebzy.exe"),open=new OpenTarget{kind="thread"}};
-                var a=new AgentRow{source=source,label=source.name,detail=new[]{"Filling · New project","Editing · Solstice budget.xlsx","Reading · Schedule"}[i],state=i==2?"Reading":"Acting"};
+                var a=new AgentRow{source=source,label=source.name,title=new[]{"Reconcile December invoices","Polish the launch brief","Compare shipping estimates"}[i],detail=new[]{"Filling · New project","Editing · Solstice budget.xlsx","Reading · Schedule"}[i],state=i==2?"Reading":"Acting"};
                 a.was=a.detail;
                 a.routes.Add(new RouteRow{client="sample"+i,active=true,activity=a.detail,route=i==1?"Cua":"Chrome",surface=i==1?"Windows":"Chrome"});
                 agents.Add(a);
@@ -104,6 +117,36 @@ static class ManagedRenders {
             string destination="https://"+String.Join(".",Enumerable.Repeat("long-subdomain-for-approval-visibility",5))+".example.org:8443";
             foreach(float s in new[]{1f,1.25f,1.5f,2f}){
                 foreach(var a in agents)a.routes[0].stopped=false;
+                var single=agents.Take(1).ToList();
+                using(var sample=Bar(single,s,new BarView{reduced=true},"stop")){
+                    foreach(var area in new[]{new Rectangle(-1680,-220,1680,1000),new Rectangle(0,0,1280,720),new Rectangle(1920,120,960,820)})
+                    foreach(bool below in new[]{true,false})foreach(int lift in new[]{0,6}){
+                        var box=new Rectangle(ControlDesk.CapsuleAt(area,sample.Size,s,below,lift),sample.Size);
+                        Require(area.Contains(box)&&Math.Abs((area.Left+area.Right)-(box.Left+box.Right))<=1,"work area edge");
+                    }
+                    Save((Bitmap)sample.Clone(),root,"single",s);
+                }
+                var menuHits=new List<RosterHit>();
+                Save(DeskStyle.Context(s,false,3,true,"",menuHits),root,"menu",s);
+                Require(menuHits.Count==5&&menuHits.Last().choice=="Stop all & close","live context");
+                Save(DeskStyle.Context(s,true,3,false,"dismiss",menuHits),root,"menu-held",s);
+                Require(menuHits.Count==4&&menuHits.Last().choice=="Close overlay","held context");
+                foreach(var caption in new[]{"All done","Check result","Interrupted","Failed","Session idle"}){
+                    var done=new BarView{terminal=caption};
+                    Save(DeskStyle.Bar(new List<AgentRow>(),s,done),root,caption.Replace(" ","-").ToLowerInvariant(),s);
+                    Require(done.hits.Count==0,"terminal hit area");
+                }
+                var original=single[0].title;
+                single[0].title="Reconcile the December vendor invoices and review outstanding purchase orders with the finance department";
+                Save(Bar(single,s,new BarView{reduced=true},"stop"),root,"long-title",s);
+                Save(Roster.Draw(new RosterView{agents=single,expandedKey=single[0].Key},s,menuHits),root,"long-detail",s);
+                Presence.cursorTask=single[0].title;
+                Save(Presence.Companion(s,0.26f,single[0].source,true,false),root,"cursor-task",s);
+                Save(Presence.Companion(s,-1,agents[0].source,false,true,0,true),root,"cursor-edge",s);
+                Presence.cursorTask="";
+                single[0].title="";
+                Save(Bar(single,s,new BarView{reduced=true},"stop"),root,"fallback",s);
+                single[0].title=original;
                 Save(Bar(agents,s,new BarView{expanded=true,below=true},"stop"),root,"working",s);
                 Save(Bar(new List<AgentRow>(),s,new BarView{allHeld=true,below=true},"resume"),root,"empty",s);
                 var many=new List<AgentRow>();
@@ -128,7 +171,7 @@ static class ManagedRenders {
                 foreach(int number in new[]{0,1,4,7,10,50,100}){
                     var set=many.Take(number).ToList();
                     var summary=new BarView{pending=Math.Min(10,number),reduced=true};
-                    Save(Bar(DeskProjection.BarOrder(set),s,summary,"stop"),root,"drift-"+number,s);
+                    Save(Bar(DeskProjection.BarOrder(set),s,summary,number==0?"dismiss":"stop"),root,"drift-"+number,s);
                     Require(summary.hits.Count(h=>h.action.StartsWith("agent:"))==Math.Min(number,7),"visible cap");
                     Require(number<2||summary.hits.Any(h=>h.action=="reviews"),"bulk review");
                 }

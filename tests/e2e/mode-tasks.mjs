@@ -1,5 +1,6 @@
 // End-to-end task and recovery checks. The only sites are loopback fixtures.
 // Native messaging uses a throwaway HKCU entry and a new Chromium profile.
+import { guardFixture } from './fixture-lifetime.mjs';
 import {createServer} from 'node:http';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
@@ -18,6 +19,7 @@ const host='keebzy_trials_'+randomUUID().replaceAll('-',''),agents=new Set(),con
 const digest=data=>createHash('sha256').update(data).digest('hex');
 const report={build:digest(readFileSync(binary)),rows:[]};
 mkdirSync(work); console.log(work);
+await guardFixture(work);
 const save=()=>writeFileSync(join(work,'report.json'),JSON.stringify(report,null,2));
 const cli=(...args)=>{
  const r=spawnSync(binary,[...args,'--root',root,'--json'],{encoding:'utf8',windowsHide:true});

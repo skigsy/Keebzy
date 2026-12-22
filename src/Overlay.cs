@@ -17,7 +17,8 @@ using Map=System.Collections.Generic.Dictionary<string,object>;
 
 sealed class Overlay : PresenceWindow {
     sealed class Agent {
-        public string label,color,route,action,target,key,session,integration;
+        public string label,color,route,action,title,key,session,integration,outcome;
+        public int pid;
         public bool busy,custom,paused,pointer;
         public long changed;
         public Color ink;
@@ -50,7 +51,7 @@ sealed class Overlay : PresenceWindow {
     }
     [StructLayout(LayoutKind.Sequential)] struct InputSource {public int device,origin;}
     static bool Hardware(){InputSource src;return GetCurrentInputMessageSource(out src)&&src.origin==1;}
-    const float W=376, RowH=57, PillH=62, Pad=10;
+    const float W=376, RowH=58, PillH=56, Pad=10;
     static readonly string state=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state");
     static readonly string activity=Path.Combine(state,"activity"), colorsDir=Path.Combine(state,"colors"),
         control=Path.Combine(state,"control.json"), status=Path.Combine(state,"overlay.json"), modes=Path.Combine(state,"modes.json");
@@ -73,15 +74,17 @@ sealed class Overlay : PresenceWindow {
     bool stopped,expanded,settings,reviewing,details,over,minimal,hideCursors,shuffle=true,priorDown,oldLeft,oldRight,integrationScope,trustedDown;
     long nextPoll,nextReport,rotateAt,opened=-500,flashAt=-500,closing=-1;
     readonly bool live;
-    bool lastIdle,lastStopped;
-    float lastScale;
-    Rectangle lastArea;
+    bool hidden=true,closedHold,context,bottom,reduced,stopFailed;
+    string confirmation="";
+    long confirmAt=-1;
+    int focusIndex=-1;
+    bool oldMenuKey,oldUp,oldDown,oldEnter;
     readonly string installation="Settings unavailable";
     readonly Dictionary<string,Slide> slides=new Dictionary<string,Slide>();
     sealed class Slide { internal float initial,goal; internal long at; }
     // Keep interpolation relative to the monitor centre, not the changing bitmap edge.
     float Position(string key,float goal){
-        if(!live||!Motion)return goal;
+        if(!live||!Animate)return goal;
         long ms=clock.ElapsedMilliseconds;
         Slide slide;
         if(!slides.TryGetValue(key,out slide)){
@@ -100,6 +103,7 @@ sealed class Overlay : PresenceWindow {
     RectangleF panel,aside;
     Point grab;
     internal static bool Motion {get{return SystemInformation.IsMenuAnimationEnabled;}}
+    bool Animate {get{return !reduced&&Motion;}}
     protected override bool PassThrough {get{return false;}}
     protected override CreateParams CreateParams {get{var cp=base.CreateParams;cp.Parent=IntPtr.Zero;cp.ExStyle|=8;return cp;}}
     internal static Color AgentInk(string name){int i=Array.IndexOf(Palette,name);return Drift.Swatch(i<0?0:i);}
@@ -110,9 +114,19 @@ sealed class Overlay : PresenceWindow {
             try{return (Icon)Icon.FromHandle(icon).Clone();}finally{DestroyIcon(icon);}
         }
     }
-    void StopAll(){
-        Write(control,json.Serialize(new{state="stopped",by="overlay",changed_ms=Now()}));
-        stopped=true;Collapse();Poll();Render();
+    bool StopAll(){
+        try{
+            long epoch=Now();
+            Write(control,json.Serialize(new{state="stopped",by="overlay",changed_ms=epoch}));
+            var result=json.Deserialize<Map>(Read(control));
+            if(Str(result,"state")!="stopped"||Convert.ToInt64(result["changed_ms"])!=epoch)throw new IOException();
+            stopped=true;stopFailed=false;alert="";Collapse();Poll();Render();nextReport=0;
+            return true;
+        }catch{
+            stopFailed=true;alert="Stop failed. Close agent connections.";
+            try{File.Delete(status);}catch{}
+            Restore();OpenMenu();return false;
+        }
     }
     public static void Run(string seatName){
         bool mine;
@@ -120,6 +134,7 @@ sealed class Overlay : PresenceWindow {
             if(!mine)return;
             try{
                 using(var overlay=new Overlay())
+                using(var wake=new EventWaitHandle(false,EventResetMode.AutoReset,seatName+".Wake"))
                 using(var icon=TrayFace())
                 using(var menu=new ContextMenuStrip())
                 using(var tray=new NotifyIcon{Text="Keebzy",Icon=icon,ContextMenuStrip=menu}){
@@ -129,7 +144,7 @@ sealed class Overlay : PresenceWindow {
                     var approvals=menu.Items.Add("Review",null,(s,e)=>overlay.OpenReviews(""));
                     menu.Items.Add("Settings",null,(s,e)=>overlay.ShowSettings());
                     var stop=menu.Items.Add("Stop all",null,(s,e)=>{
-                        try{if(overlay.stopped)overlay.Render();else overlay.StopAll();}
+                        try{if(overlay.stopped)overlay.ShowRoster();else overlay.StopAll();}
                         catch{tray.ShowBalloonTip(5000,"Keebzy","Unable to save Stop. Close agent connections.",ToolTipIcon.Error);}
                     });
                     menu.Opening+=(s,e)=>{
@@ -141,7 +156,11 @@ sealed class Overlay : PresenceWindow {
                     };
                     tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)overlay.ShowRoster();};
                     tray.Visible=true;
-                    try{Application.Run();}finally{tray.Visible=false;}
+                    var wakeListener=ThreadPool.RegisterWaitForSingleObject(wake,(s,e)=>{
+                        try{overlay.BeginInvoke((Action)(()=>{overlay.nextPoll=0;overlay.UpdateDesk();}));}
+                        catch(InvalidOperationException){}
+                    },null,Timeout.Infinite,false);
+                    try{Application.Run();}finally{wakeListener.Unregister(null);tray.Visible=false;}
                 }
             }finally{try{File.Delete(status);}catch{}seat.ReleaseMutex();}
         }
@@ -168,6 +187,8 @@ sealed class Overlay : PresenceWindow {
         minimal=File.Exists(Path.Combine(state,"minimal-badges"));
         hideCursors=File.Exists(Path.Combine(state,"hide-cursors"));
         shuffle=!File.Exists(Path.Combine(state,"ordered-colors"));
+        bottom=File.Exists(Path.Combine(state,"bottom"));
+        reduced=File.Exists(Path.Combine(state,"reduce-motion"));
         queue.Eligible=r=>shown.Any(a=>a.session==r.modeKey)&&
             (r.helperPid==0||Running(r.helperPid,"KeebzyDesktop"));
         tick.Tick+=(s,e)=>UpdateDesk();
@@ -183,7 +204,8 @@ sealed class Overlay : PresenceWindow {
         if(!Directory.Exists(state)||File.Exists(Path.Combine(state,"overlay.shutdown"))){Application.ExitThread();return;}
         try{
             if(closing>=0&&ms-closing>=140)Collapse();
-            if(GetAsyncKeyState(27)<0&&!stopped&&shown.Any(a=>a.busy))StopAll();
+            if(GetAsyncKeyState(27)<0&&!stopped&&shown.Count>0)StopAll();
+            if(!hidden)MenuKeys();
             bool mouse=GetAsyncKeyState(1)<0||GetAsyncKeyState(2)<0;
             if(expanded&&mouse&&!priorDown){
                 var p=PointToClient(Cursor.Position);
@@ -191,20 +213,21 @@ sealed class Overlay : PresenceWindow {
             }
             priorDown=mouse;
             bool left=GetAsyncKeyState(37)<0,right=GetAsyncKeyState(39)<0;
-            if(over&&((left&&!oldLeft)||(right&&!oldRight)))Browse(left?-1:1);
+            if(over&&!context&&((left&&!oldLeft)||(right&&!oldRight)))Browse(left?-1:1);
             oldLeft=left;oldRight=right;
             if(ms>=nextPoll){
                 Poll();nextPoll=ms+(shown.Count==0&&!expanded?350:200);
                 if(ms>=rotateAt){rotateAt=ms+7000;if(!expanded&&!over&&shown.Count>slots)turn++;}
                 Render();
-            }else if(Motion&&(shown.Count>0||ms-opened<180||closing>=0||slides.Values.Any(x=>ms-x.at<190)))Render();
+            }else if(confirmAt>=0||Animate&&(shown.Count>0||ms-opened<180||closing>=0||slides.Values.Any(x=>ms-x.at<190)))Render();
             if(ms>=nextReport){
                 nextReport=ms+1000;
-                Write(status,json.Serialize(new{pid=Process.GetCurrentProcess().Id,visible=Visible&&DefaultDesktop(),
+                Write(status,json.Serialize(new{pid=Process.GetCurrentProcess().Id,visible=Visible&&!hidden&&!stopFailed&&DefaultDesktop(),
+                    hidden=hidden,phase=hidden?"hidden":confirmAt>=0?confirmation:stopped?"stopped":shown.Count>0?"active":"idle",
                     hwnd=Handle.ToInt64(),agents=shown.Count,stopped=stopped,heartbeat_ms=Now(),colors=colors,
                     hexColors=colors.ToDictionary(kv=>kv.Key,kv=>"#"+(Drift.Swatch(kv.Value).ToArgb()&0xffffff).ToString("x6"))}));
             }
-            tick.Interval=Motion&&(ms-opened<190||closing>=0||slides.Values.Any(x=>ms-x.at<190))?28:shown.Count>0&&Motion?65:expanded?60:125;
+            tick.Interval=Animate&&(ms-opened<190||closing>=0||confirmAt>=0||slides.Values.Any(x=>ms-x.at<190))?24:context?32:shown.Count>0&&Animate?65:expanded?60:125;
         }catch{
             // Do not erase a still-valid heartbeat merely because an activity file
             // changed during enumeration. A hidden or unresponsive HWND still fails closed.
@@ -265,18 +288,28 @@ sealed class Overlay : PresenceWindow {
     }
     void Poll(){
         string anchor=shown.Count>start?shown[start].session:null;
+        var previous=shown;
+        var ended=new Dictionary<string,string>();
         var active=new List<Agent>();
         if(Directory.Exists(activity))foreach(var file in Directory.EnumerateFiles(activity,"*.json")){
             int pid;
             if(!int.TryParse(Path.GetFileNameWithoutExtension(file),out pid)||!Running(pid,"keebzy"))continue;
             try{
                 var doc=json.Deserialize<Map>(Read(file));
+                if(Convert.ToInt32(doc["pid"])!=pid)continue;
+                // A stale file left after a crash does not belong to a reused PID.
+                using(var process=Process.GetProcessById(pid))
+                    if(new DateTimeOffset(process.StartTime).ToUnixTimeMilliseconds()>Convert.ToInt64(doc["started_ms"])+100)continue;
+                object values;
+                if(doc.TryGetValue("retired",out values)&&values is Map)
+                    foreach(var pair in (Map)values)ended[pair.Key]=pair.Value as string;
                 foreach(Map m in (System.Collections.ArrayList)doc["agents"]){
                     string session=Str(m,"modeKey");
                     Guid id;
-                    if(!Guid.TryParseExact(session,"D",out id)||File.Exists(Path.Combine(state,"ended",session)))continue;
+                    if(!Guid.TryParseExact(session,"D",out id))continue;
+                    if(File.Exists(Path.Combine(state,"ended",session))){ended[session]="ended";continue;}
                     var a=new Agent{label=Str(m,"label"),color=Str(m,"color"),route=Str(m,"route"),action=Str(m,"action"),
-                        target=Str(m,"target"),key=Str(m,"agentKey"),busy=Equals(m["busy"],true),changed=Convert.ToInt64(m["changed_ms"]),
+                        pid=pid,title=Str(m,"title"),outcome=Str(m,"outcome"),key=Str(m,"agentKey"),busy=Equals(m["busy"],true),changed=Convert.ToInt64(m["changed_ms"]),
                         session=session,integration=Str(m,"modeIntegration"),paused=File.Exists(Path.Combine(state,"paused",session))};
                     try{
                         if(ValidKey(a.key)){
@@ -287,8 +320,12 @@ sealed class Overlay : PresenceWindow {
                     }catch{}
                     active.Add(a);
                 }
-            }catch{}
+            }catch{
+                // A concurrent atomic replacement is not a task boundary.
+                active.AddRange(previous.Where(a=>a.pid==pid&&active.All(b=>b.session!=a.session)));
+            }
         }
+        bool wasStopped=stopped;
         try{stopped=File.Exists(control)&&Str(json.Deserialize<Map>(Read(control)),"state")!="running";}catch{stopped=true;}
         shown=active;
         // A killed UI Automation helper cannot run its review cleanup. Retire only its
@@ -312,12 +349,39 @@ sealed class Overlay : PresenceWindow {
             a.review=queue.items.Where(r=>r.modeKey==a.session).OrderBy(r=>r.granted).FirstOrDefault();
             a.pointer=!stopped&&!a.paused&&a.session==pointer;
         }
-        shown=shown.Where(a=>a.busy||a.paused||a.review!=null||Now()-a.changed<60000)
-            .OrderBy(a=>a.Priority).ThenByDescending(a=>a.changed).ThenBy(a=>a.session,StringComparer.Ordinal).ToList();
+        shown=shown.OrderBy(a=>a.Priority).ThenByDescending(a=>a.changed).ThenBy(a=>a.session,StringComparer.Ordinal).ToList();
+        if(!stopped)closedHold=false;
+        if(stopFailed||stopped&&!closedHold||shown.Count>0&&!stopped){
+            Restore();
+        }else if(!stopped&&!hidden&&(previous.Count>0||wasStopped)){
+            var reasons=previous.Select(a=>ended.ContainsKey(a.session)?ended[a.session]:"disconnected").ToList();
+            string status=reasons.Contains("uncertain")?"Check result":reasons.Contains("cancelled")?"Cancelled":
+                reasons.Contains("failed")?"Task failed":reasons.Contains("disconnected")?"Disconnected":
+                reasons.Count>0&&reasons.All(r=>r=="complete")?"All done":"Task ended";
+            Finish(status);
+        }
         if(!shown.Any(a=>a.session==selected))selected="";
         if(expanded&&anchor!=null&&shown.Any(x=>x.session==anchor))start=shown.FindIndex(a=>a.session==anchor);
         start=Math.Max(0,Math.Min(start,shown.Count-1));
         Assign();
+    }
+    void Restore(){
+        if(hidden||confirmAt>=0){nextReport=0;slides.Clear();closing=-1;}
+        hidden=closedHold=false;confirmAt=-1;confirmation="";
+    }
+    void Finish(string result){
+        if(confirmAt>=0)return;
+        confirmation=result;
+        long now=clock.ElapsedMilliseconds;
+        if(expanded&&Animate){closing=now;confirmAt=now+140;}
+        else{Collapse();confirmAt=now;}
+        nextReport=0;
+    }
+    void HideDesk(){
+        Collapse();hidden=true;closedHold=stopped;confirmAt=-1;confirmation="";
+        hits.Clear();slides.Clear();down=hot="";over=trustedDown=false;if(live)tip.Hide(this);
+        if(Visible)Hide();
+        nextReport=0;
     }
     List<Agent> Faces(){
         if(shown.Count<=slots)return shown.ToList();
@@ -333,21 +397,38 @@ sealed class Overlay : PresenceWindow {
         }
         return faces;
     }
+    void Fit(Rectangle area,uint dpi){
+        // Use the monitor's DPI unless the work area cannot fit the native controls.
+        // Give the bitmap and every hit target the same scale.
+        float requested=dpi>=96&&dpi<=768?dpi/96f:1;
+        float minimumHeight=expanded?(context?342:560):78;
+        float next=Math.Min(requested,Math.Min(area.Width/398f,area.Height/minimumHeight));
+        if(scale!=next||availableWidth!=area.Width/next)slides.Clear();
+        scale=next;availableWidth=area.Width/scale;availableHeight=area.Height/scale;
+    }
+    Point Anchor(Rectangle area,Size size,double fade){
+        int top=bottom?area.Bottom-size.Height:area.Top;
+        return new Point(area.Left+(area.Width-size.Width)/2,top-(int)Math.Round(6*scale*fade));
+    }
     void Render(){
-        var area=Screen.PrimaryScreen.WorkingArea;
-        uint dpi=GetDpiForWindow(Handle);
-        scale=dpi>=96&&dpi<=768?dpi/96f:1;
-        availableWidth=area.Width/scale;availableHeight=area.Height/scale;
-        bool idle=!expanded&&shown.Count==0&&queue.items.Count==0&&!slides.Values.Any(x=>clock.ElapsedMilliseconds-x.at<200);
-        if(idle&&lastIdle&&lastStopped==stopped&&lastArea==area&&lastScale==scale&&Visible){
-            // Retain the last layered bitmap. Idle heartbeats do not need new
-            // GDI surfaces or a new z-order on every poll.
-            if(clock.ElapsedMilliseconds>=nextReport)SetWindowPos(Handle,new IntPtr(-1),0,0,0,0,0x13);
-            return;
+        if(hidden)return;
+        long now=clock.ElapsedMilliseconds;
+        double fade=0;
+        if(confirmAt>=0){
+            long elapsed=now-confirmAt;
+            if(elapsed>=940+(Animate?140:0)){
+                // Check the latest publication before hiding. A task arriving
+                // at the end of the fade must cancel it on this same HWND.
+                if(live)Poll();
+                if(confirmAt>=0){HideDesk();return;}
+            }else if(elapsed>=940)fade=(elapsed-940)/140d;
         }
-        using(var bmp=Draw())PaintAt(bmp,new Point(area.Left+(area.Width-bmp.Width)/2,area.Top));
-        lastIdle=idle&&!slides.Values.Any(x=>clock.ElapsedMilliseconds-x.at<200);
-        lastStopped=stopped;lastScale=scale;lastArea=area;
+        if(!live)return;
+        var area=(Visible?Screen.FromHandle(Handle):Screen.FromPoint(Cursor.Position)).WorkingArea;
+        Fit(area,GetDpiForWindow(Handle));
+        using(var bmp=Draw()){
+            PaintAt(bmp,Anchor(area,bmp.Size,fade),(byte)Math.Round(255*(1-fade)));
+        }
     }
     internal static GraphicsPath Shape(RectangleF r,float radius){
         var p=new GraphicsPath();float d=Math.Min(radius*2,Math.Min(r.Width,r.Height));
@@ -376,102 +457,151 @@ sealed class Overlay : PresenceWindow {
         Box(g,r,10,on?Gold:hot==id?Color.FromArgb(54,70,103):Slate);
         Label(g,name,Button,on?Navy:Ink,r,true);HitBox(r,id);
     }
-    static string Name(string mode){return mode=="autopilot"?"Autopilot":mode=="passenger"?"Passenger":"Copilot";}
+    static string ModeName(string mode){return mode=="autopilot"?"Autopilot":mode=="passenger"?"Passenger":"Copilot";}
+    static string TitleOf(Agent a){
+        return !String.IsNullOrWhiteSpace(a.title)?a.title:!String.IsNullOrWhiteSpace(a.action)?a.action:a.label;
+    }
     string Expression(Agent a){
         if(stopped)return "stopped";
         if(a.paused)return "paused";
         if(a.Waiting)return "approval";
-        if(!a.busy)return Now()-a.changed<2500?"done":"thinking";
-        string x=a.action.ToLowerInvariant();
+        if(!a.busy)return a.outcome=="uncertain"?"reconnecting":"thinking";
+        string x=(a.action??"").ToLowerInvariant();
         if(x.Contains("reconnect"))return "reconnecting";
         if(x.Contains("wait"))return "waiting";
         if(x.Contains("read")||x.Contains("finding"))return "reading";
         if(x.Contains("typ")||x.Contains("fill"))return "typing";
         return "working";
     }
+    string Badge(Agent a){
+        return a.Waiting?"approval":!stopped&&!a.paused&&a.pointer?"pointer":a.outcome=="uncertain"?"recovery":
+            minimal?"":a.route=="desktop"?"desktop":"browser";
+    }
     void Face(Graphics g,Agent a,float x,float y,float size,bool hit){
-        string expression=Expression(a);
-        string badge=a.Waiting?"approval":a.paused||stopped?"paused":a.pointer?"pointer":
-            expression=="reconnecting"?"recovery":expression=="done"?"done":minimal?"":a.route=="desktop"?"desktop":"browser";
-        Drift.Face(g,x,y,size,a.ink,expression,badge,a.session.GetHashCode(),clock.ElapsedMilliseconds,!Motion);
+        Drift.Face(g,x,y,size,a.ink,Expression(a),hit?"":Badge(a),a.session.GetHashCode(),clock.ElapsedMilliseconds,!Animate);
         if(hit){
-            if(a.Waiting)HitBox(new RectangleF(x+3,y+3,23,23),"review:"+a.review.id);
+            if(a.Waiting)HitBox(new RectangleF(x+1,y+1,22,22),"review:"+a.review.id);
             HitBox(new RectangleF(x-size/2,y-size/2,size,size),"face:"+a.session);
         }
     }
+    static void Play(Graphics g,float x,float y,float n,Color c){
+        using(var b=new SolidBrush(c))g.FillPolygon(b,new[]{new PointF(x-n*.65f,y-n),new PointF(x+n*1.1f,y),new PointF(x-n*.65f,y+n)});
+    }
     void Circle(Graphics g,float x,float y,Color top,Color bottom,string type){
-        var r=new RectangleF(x,y,40,40);
+        var r=new RectangleF(x+3,y+3,34,34);
         using(var b=new LinearGradientBrush(r,top,bottom,85))g.FillEllipse(b,r);
         using(var edge=new Pen(Color.FromArgb(105,Color.White)))g.DrawEllipse(edge,r);
         using(var p=new Pen(Navy,2.4f){StartCap=LineCap.Round,EndCap=LineCap.Round}){
-            if(type=="stop")Box(g,new RectangleF(x+14,y+14,12,12),3,Color.FromArgb(94,13,26));
-            else if(type=="resume"){
-                using(var brush=new SolidBrush(Navy))g.FillPolygon(brush,new[]{new PointF(x+15,y+12),new PointF(x+28,y+20),new PointF(x+15,y+28)});
-            }else if(type=="reviews"){
+            if(type=="stop")Box(g,new RectangleF(x+14,y+14,12,12),3,Color.FromArgb(101,16,30));
+            else if(type=="resume")Play(g,x+20,y+20,7,Navy);
+            else if(type=="reviews"){
                 for(int i=0;i<=6;i+=6)g.DrawLines(p,new[]{new PointF(x+9+i,y+20),new PointF(x+14+i,y+25),new PointF(x+24+i,y+15)});
                 int pending=queue.items.Count(q=>!q.granted);
                 if(pending>0){
-                    var count=new RectangleF(x+22,y+23,23,19);
+                    var count=new RectangleF(x+21,y+21,23,19);
                     Box(g,count,10,Gold);count.Inflate(-1,-1);Box(g,count,10,Navy);
                     Label(g,pending.ToString(),Small,Gold,count,true);
                 }
-            }else Label(g,"+"+(shown.Count-slots),AgentName,Ink,r,true);
+            }else Label(g,"+"+(shown.Count-slots),Small,Ink,r,true);
         }
-        HitBox(r,type);
+        HitBox(new RectangleF(x,y,40,40),type);
+    }
+    void Copy(Graphics g,Agent a,float x,float y,float w){
+        Label(g,TitleOf(a),AgentName,Ink,new RectangleF(x,y,w,21));
+        string stateText=stopped?"Stopped":a.paused?"Paused":a.Waiting?"Review":a.busy?"Working":
+            a.outcome=="uncertain"?"Check result":a.outcome=="failed"?"Failed":a.outcome=="cancelled"?"Cancelled":"Thinking";
+        string origin=a.label+"  ·  "+(a.route=="desktop"?"Windows":"Chrome");
+        float stateW=g.MeasureString(stateText,Small).Width+2;
+        float originW=Math.Min(g.MeasureString(origin,Small).Width+2,w-stateW-10);
+        if(originW>0)Label(g,origin,Small,Muted,new RectangleF(x,y+20,originW,18));
+        Color status=stopped||a.outcome=="failed"?Coral:a.paused||a.Waiting||a.outcome=="uncertain"?Gold:
+            a.busy?Color.FromArgb(109,231,191):Muted;
+        Label(g,stateText,Small,status,new RectangleF(x+Math.Max(0,originW)+8,y+20,stateW,18));
     }
     Bitmap Draw(){
         hits.Clear();
+        bool done=confirmAt>=0&&clock.ElapsedMilliseconds>=confirmAt;
         bool bulk=queue.items.Count(x=>!x.granted)>1;
-        float reserved=92+(stopped?84:0)+(bulk?48:0)+48;
-        slots=Math.Max(1,Math.Min(7,(int)((availableWidth-reserved)/46)));
+        float reserved=88+(stopped?79:0)+(bulk?45:0)+44;
+        slots=Math.Max(1,Math.Min(7,(int)((availableWidth-reserved)/42)));
         var faces=Faces();
         bool overflow=shown.Count>slots;
-        float gap=over?46:39,facesW=faces.Count==0?0:40+(faces.Count-1)*gap;
-        float pillW=22+facesW+(stopped?84:faces.Count==0?54:0)+(overflow?48:0)+(bulk?48:0)+50;
-        float finalW=pillW;
-        pillW=Position("width",pillW);
-        // Keep Stop and Resume fully visible while the faces move into position.
+        float gap=over?42:32,facesW=faces.Count==0?0:36+(faces.Count-1)*gap;
+        float copyW=!stopped&&shown.Count==1?Math.Max(0,Math.Min(226,availableWidth-151)):0;
+        float finalW=19+facesW+(copyW>0?copyW+11:0)+(stopped?79:faces.Count==0?54:0)+(overflow?44:0)+(bulk?45:0)+49;
+        float pillW=done?(confirmation=="All done"?136:184):Position("width",finalW);
         bool wide=reviewing&&availableWidth>2*W+52;
-        float width=Math.Max(pillW,expanded?wide?2*W+12:W:0)+2*Pad;
-        float panelHeight=expanded?Math.Min(availableHeight-110,settings?398:reviewing?(review==""?438:380):
-            Math.Max(128,74+shown.Count*RowH+(selected==""?0:152))):0;
-        float offset=Motion&&expanded?(float)(6*Math.Pow(Math.Max(0,1-(clock.ElapsedMilliseconds-opened)/140d),2)):0;
+        float width=Math.Max(pillW,expanded?context?256:wide?2*W+12:W:0)+2*Pad;
+        var detail=shown.FirstOrDefault(a=>a.session==selected);
+        float detailHeight=0;
+        if(detail!=null){
+            using(var measure=new Bitmap(1,1))using(var g=Graphics.FromImage(measure))
+                detailHeight=175+(float)Math.Ceiling(g.MeasureString(TitleOf(detail),Body,333).Height);
+        }
+        float panelHeight=expanded?Math.Min(availableHeight-106,context?MenuHeight():settings?436:reviewing?(review==""?438:392):
+            Math.Max(116,71+shown.Count*RowH+detailHeight)):0;
+        float offset=live&&Animate&&expanded?(float)(6*Math.Pow(Math.Max(0,1-(clock.ElapsedMilliseconds-opened)/140d),2)):0;
         bool stacked=reviewing&&!wide&&availableHeight>=570;
         float cardHeight=stacked?Math.Min(395,availableHeight-274):panelHeight;
         if(stacked)panelHeight=Math.Min(availableHeight-122-cardHeight,Math.Max(120,74+shown.Count*RowH));
-        panel=new RectangleF((width-(wide?2*W+12:W))/2,82+offset+(stacked?cardHeight+12:0),W,panelHeight);
-        aside=new RectangleF(wide?panel.Right+12:panel.X,82+offset,W,cardHeight);
-        var bmp=new Bitmap((int)Math.Ceiling(width*scale),(int)Math.Ceiling((expanded?panel.Bottom+Pad:PillH+Pad*2)*scale),PixelFormat.Format32bppPArgb);
+        float panelWidth=context?256:W;
+        float panelTop=bottom?Pad+offset:Pad+PillH+9+offset;
+        panel=new RectangleF((width-(wide?2*W+12:panelWidth))/2,panelTop+(stacked?cardHeight+12:0),panelWidth,panelHeight);
+        aside=new RectangleF(wide?panel.Right+12:panel.X,panelTop,W,cardHeight);
+        float height=expanded?panel.Bottom+Pad+(bottom?PillH+9:0):PillH+Pad*2;
+        var bmp=new Bitmap((int)Math.Ceiling(width*scale),(int)Math.Ceiling(height*scale),PixelFormat.Format32bppPArgb);
         using(var g=Graphics.FromImage(bmp)){
             g.ScaleTransform(scale,scale);g.SmoothingMode=SmoothingMode.AntiAlias;
             g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-            var pill=new RectangleF((width-pillW)/2,Pad,pillW,PillH);
-            Panel(g,pill,31);
-            float x=pill.X+11,y=pill.Y+11;
+            var pill=new RectangleF((width-pillW)/2,bottom?height-Pad-PillH:Pad,pillW,PillH);
+            Panel(g,pill,28);
+            float x=pill.X+11,y=pill.Y+8;
+            if(done){
+                if(confirmation=="All done"){
+                    using(var pen=new Pen(Color.FromArgb(109,231,191),2.5f){StartCap=LineCap.Round,EndCap=LineCap.Round})
+                        g.DrawLines(pen,new[]{new PointF(x+10,y+20),new PointF(x+16,y+26),new PointF(x+27,y+14)});
+                    Label(g,confirmation,AgentName,Ink,new RectangleF(x+38,y,80,40));
+                }else Label(g,confirmation,AgentName,Muted,pill,true);
+                return bmp;
+            }
+            var displayed=new List<KeyValuePair<Agent,float>>();
+            foreach(var a in faces){
+                float goal=x+18-pill.Left-finalW/2;
+                float centre=width/2+Position(a.session,goal);
+                if(centre+18<=pill.Right-48&&centre-18>=pill.Left){
+                    Face(g,a,centre,y+20,36,true);
+                    displayed.Add(new KeyValuePair<Agent,float>(a,centre));
+                }
+                x+=gap;
+            }
+            foreach(var pair in displayed)Drift.Badge(g,pair.Value,y+20,36,Badge(pair.Key));
+            if(faces.Count>0)x+=36-gap;
+            if(copyW>0){
+                x+=11;
+                float space=Math.Min(copyW,pill.Right-x-52);
+                if(space>105)Copy(g,faces[0],x,y+1,space);
+                x+=copyW;
+            }
             if(stopped||faces.Count==0){
-                float w=stopped?84:54;
+                float w=stopped?79:54;
                 Label(g,stopped?"Stopped":"Idle",AgentName,stopped?Coral:Muted,new RectangleF(x,y,w,40),true);
                 x+=w;
             }
-            foreach(var a in faces){
-                float goal=x+20-pill.Left-finalW/2;
-                float centre=width/2+Position(a.session,goal);
-                if(centre+20<=pill.Right-50&&centre-20>=pill.Left)Face(g,a,centre,y+20,40,true);
-                x+=gap;
-            }
-            if(faces.Count>0)x+=40-gap;
-            x+=9+pillW-finalW;
-            if(overflow){Circle(g,x,y,Color.FromArgb(66,81,115),Navy,"more");x+=48;}
-            if(bulk){Circle(g,x,y,Color.FromArgb(255,240,193),Color.FromArgb(250,191,87),"reviews");x+=48;}
+            x+=8+pillW-finalW;
+            if(overflow){Circle(g,x,y,Color.FromArgb(66,81,115),Navy,"more");x+=44;}
+            if(bulk){Circle(g,x,y,Color.FromArgb(255,240,193),Color.FromArgb(250,191,87),"reviews");x+=45;}
             if(stopped)Circle(g,x,y,Color.FromArgb(255,238,186),Color.FromArgb(245,184,77),"resume");
-            else Circle(g,x,y,Color.FromArgb(255,168,158),Color.FromArgb(255,101,103),"stop");
+            else if(faces.Count==0){
+                CloseIcon(g,x+20,y+20,Muted);HitBox(new RectangleF(x,y,40,40),"dismiss");
+            }else Circle(g,x,y,Color.FromArgb(255,168,158),Color.FromArgb(255,101,103),"stop");
             HitBox(pill,"pill");
             if(expanded){
                 if(closing>=0){
                     float h=(panel.Bottom-aside.Y)*Math.Max(0,1-(clock.ElapsedMilliseconds-closing)/140f);
-                    g.SetClip(new RectangleF(0,aside.Y,width,h));
+                    g.SetClip(new RectangleF(0,bottom?panel.Bottom-h:aside.Y,width,h));
                 }
-                if(settings)DrawSettings(g);
+                if(context)DrawMenu(g);
+                else if(settings)DrawSettings(g);
                 else if(wide||stacked||!reviewing)DrawRoster(g);
                 if(reviewing){
                     var save=g.Save();g.TranslateTransform(aside.X,aside.Y);
@@ -483,7 +613,86 @@ sealed class Overlay : PresenceWindow {
         }
         return bmp;
     }
-
+    bool CanStop {get{return stopFailed||!stopped&&shown.Count>0;}}
+    int MenuCount {get{return CanStop?5:4;}}
+    float MenuHeight(){return 23+MenuCount*38+(stopFailed?36:0);}
+    static void CloseIcon(Graphics g,float x,float y,Color c){
+        using(var pen=new Pen(c,1.8f)){g.DrawLine(pen,x-5,y-5,x+5,y+5);g.DrawLine(pen,x-5,y+5,x+5,y-5);}
+    }
+    void DrawMenu(Graphics g){
+        Panel(g,panel,16);
+        string[] ids={"activity","move","settings",CanStop?"stop":"dismiss","dismiss"};
+        string[] titles={"Activity",bottom?"Move to top":"Move to bottom","Overlay settings",CanStop?"Stop all":"Close overlay","Stop all & close"};
+        float y=panel.Top+6;
+        for(int i=0;i<MenuCount;i++){
+            if(i==3){
+                using(var edge=new Pen(Color.FromArgb(51,Color.White)))g.DrawLine(edge,panel.X+16,y+5,panel.Right-16,y+5);
+                y+=11;
+            }
+            var rect=new RectangleF(panel.X+6,y,244,38);
+            Color c=i>=3&&CanStop?Coral:Ink;
+            if(hot==ids[i]||focusIndex==i)Box(g,rect,10,Color.FromArgb(26,c));
+            if(focusIndex==i)using(var path=Shape(rect,10))using(var pen=new Pen(Gold))g.DrawPath(pen,path);
+            float x=rect.Left+20,cy=rect.Top+19;
+            using(var p=new Pen(c,1.5f){StartCap=LineCap.Round,EndCap=LineCap.Round}){
+                if(i==0){g.DrawRectangle(p,x-7,cy-6,14,12);g.DrawLine(p,x-7,cy-2,x+7,cy-2);}
+                else if(i==1){
+                    float d=bottom?-1:1;
+                    g.DrawLine(p,x,cy-6*d,x,cy+5*d);
+                    g.DrawLines(p,new[]{new PointF(x-5,cy),new PointF(x,cy+5*d),new PointF(x+5,cy)});
+                    g.DrawLine(p,x-6,cy+8*d,x+6,cy+8*d);
+                }else if(i==2){
+                    for(int k=-1;k<=1;k++){
+                        float stop=x+(k==0?-3:3);
+                        g.DrawLine(p,x-7,cy+k*5,x+7,cy+k*5);
+                        g.DrawLine(p,stop,cy+k*5-2,stop,cy+k*5+2);
+                    }
+                }else if(ids[i]=="stop")Box(g,new RectangleF(x-5,cy-5,10,10),2,c);
+                else CloseIcon(g,x,cy,c);
+            }
+            Label(g,titles[i],Body,c,new RectangleF(x+19,y,165,38));
+            string aux=i==0&&shown.Count>0?shown.Count.ToString():ids[i]=="stop"?"Esc":"";
+            Label(g,aux,Small,Muted,new RectangleF(rect.Right-44,y,40,38),true);
+            HitBox(rect,ids[i]);y+=38;
+        }
+        if(stopFailed)Label(g,alert,Small,Coral,new RectangleF(panel.X+12,y,235,32));
+    }
+    void OpenMenu(){
+        Restore();Collapse();expanded=context=true;opened=clock.ElapsedMilliseconds;
+        focusIndex=-1;Render();
+    }
+    void MenuKeys(){
+        bool menu=GetAsyncKeyState(93)<0||GetAsyncKeyState(16)<0&&GetAsyncKeyState(121)<0;
+        bool up=GetAsyncKeyState(38)<0,downKey=GetAsyncKeyState(40)<0,enter=GetAsyncKeyState(13)<0;
+        if(menu&&!oldMenuKey&&over&&confirmAt<0){OpenMenu();focusIndex=0;Render();}
+        else if(context&&closing<0&&over){
+            if(up&&!oldUp||downKey&&!oldDown){
+                focusIndex=(focusIndex+(up?-1:1)+MenuCount)%MenuCount;Render();
+            }
+            if(enter&&!oldEnter&&focusIndex>=0&&focusIndex<MenuCount){
+                string id=new[]{"activity","move","settings",CanStop?"stop":"dismiss","dismiss"}[focusIndex];
+                MenuAction(id);
+            }
+        }
+        oldMenuKey=menu;oldUp=up;oldDown=downKey;oldEnter=enter;
+    }
+    void MenuAction(string id){
+        if(id=="activity")ShowRoster();
+        else if(id=="settings")ShowSettings();
+        else if(id=="move"){Toggle("bottom",!bottom);bottom=!bottom;Collapse();Render();}
+        else if(id=="stop")StopAll();
+        else if(id=="dismiss"){
+            if(CanStop&&!StopAll())return;
+            if(stopped){
+                try{
+                    if(Str(json.Deserialize<Map>(Read(control)),"state")!="stopped")throw new IOException();
+                }catch{
+                    stopFailed=true;alert="Stop failed. Close agent connections.";OpenMenu();return;
+                }
+            }
+            HideDesk();
+        }
+    }
     void DrawSettings(Graphics g){
         Panel(g,panel,20);
         float x=panel.X+16,y=panel.Y+12;
@@ -491,7 +700,7 @@ sealed class Overlay : PresenceWindow {
         Chip(g,"Close","close",new RectangleF(x+284,y,60,31));
         var d=ModePolicy.Read(modes,"","");
         Label(g,"Default mode",Button,Muted,new RectangleF(x,y+42,345,23));
-        for(int i=0;i<3;i++)Chip(g,Name(Modes[i]),"default:"+Modes[i],new RectangleF(x+i*116,y+69,110,45),Modes[i]==d.mode);
+        for(int i=0;i<3;i++)Chip(g,ModeName(Modes[i]),"default:"+Modes[i],new RectangleF(x+i*116,y+69,110,45),Modes[i]==d.mode);
         Label(g,!d.valid?"Invalid owner policy. Read-only until repaired.":d.mode=="copilot"?"Review consequential actions.":d.mode=="passenger"?"Inspect existing tabs and windows only.":"Run authorized tasks without Keebzy prompts.",Body,Muted,new RectangleF(x,y+120,344,24));
         Label(g,"Session and integration choices take priority.",Small,Muted,new RectangleF(x,y+143,344,20));
         string[] names={"Randomize colors","Agent cursors","Persistent badges"};
@@ -503,41 +712,55 @@ sealed class Overlay : PresenceWindow {
             if(i==0&&shuffle)Chip(g,"Shuffle","randomize",new RectangleF(x+196,t,74,30));
             Chip(g,values[i]?"On":"Off",ids[i],new RectangleF(x+283,t,60,30),values[i]);
         }
-        Label(g,installation,Small,Muted,new RectangleF(x,y+316,344,22));
-        Label(g,alert!=""?alert:"Manage website access in the Chrome popup.",Small,alert!=""?Coral:Muted,new RectangleF(x,y+340,344,22));
+        Chip(g,bottom?"Move to top":"Move to bottom","move",new RectangleF(x,y+317,152,31));
+        Chip(g,Animate?"Motion · System":"Motion · Reduced","motion",new RectangleF(x+165,y+317,178,31),reduced);
+        Label(g,installation,Small,Muted,new RectangleF(x,y+358,344,22));
+        Label(g,alert!=""?alert:"Manage website access in the Chrome popup.",Small,alert!=""?Coral:Muted,new RectangleF(x,y+380,344,22));
     }
     void DrawRoster(Graphics g){
         Panel(g,panel,20);
         float x=panel.X+14,y=panel.Y+12;
-        Label(g,"Agents",Title,Ink,new RectangleF(x,y,108,30));
+        Label(g,"Activity",Title,Ink,new RectangleF(x,y,88,30));
+        Box(g,new RectangleF(x+86,y+5,36,20),8,Slate);
+        Label(g,shown.Count.ToString(),Small,Muted,new RectangleF(x+86,y+5,36,20),true);
         Chip(g,"Settings","settings",new RectangleF(x+201,y,83,30));
         Chip(g,"Close","close",new RectangleF(x+290,y,57,30));
         y+=45;
-        if(live&&Motion&&selected!="")y+=(float)(18*Math.Pow(Math.Max(0,1-(clock.ElapsedMilliseconds-flashAt)/180d),2));
-        if(shown.Count==0)Label(g,"Idle",Body,Muted,new RectangleF(x,y,320,30));
+        if(live&&Animate&&selected!="")y+=(float)(12*Math.Pow(Math.Max(0,1-(clock.ElapsedMilliseconds-flashAt)/180d),2));
+        if(shown.Count==0)Label(g,"No active tasks",Body,Muted,new RectangleF(x,y,320,30));
         for(int i=start;i<shown.Count&&y+RowH<=panel.Bottom-4;i++){
             var a=shown[i];
             bool open=selected==a.session;
             if(open){
-                var tint=Color.FromArgb(Motion?30+(int)(65*Math.Max(0,1-(clock.ElapsedMilliseconds-flashAt)/530d)):30,a.ink);
+                var tint=Color.FromArgb(Animate?30+(int)(65*Math.Max(0,1-(clock.ElapsedMilliseconds-flashAt)/530d)):30,a.ink);
                 Box(g,new RectangleF(x-3,y,348,RowH-2),11,tint);
             }
-            Face(g,a,x+20,y+26,29,false);
-            Label(g,a.label,AgentName,Ink,new RectangleF(x+46,y+5,164,22));
-            Label(g,a.route=="desktop"?"Windows":"Chrome",Small,Muted,new RectangleF(x+212,y+5,68,22));
-            string detail=stopped?"Stopped":a.paused?"Paused":a.Waiting?"Waiting for approval":a.busy?a.action:"Thinking";
-            if(a.target!="")detail+="  ·  "+a.target;
-            Label(g,detail,Small,Muted,new RectangleF(x+46,y+27,216,20));
+            if(i>start)using(var edge=new Pen(Color.FromArgb(25,Color.White)))g.DrawLine(edge,x+49,y,x+344,y);
+            Face(g,a,x+20,y+28,32,false);
+            Copy(g,a,x+49,y+9,a.review==null?246:215);
             if(a.review!=null)Chip(g,a.review.granted?"Progress":"Review","review:"+a.review.id,new RectangleF(x+270,y+10,72,32),a.Waiting);
-            else if(!open)Chip(g,a.paused?"Resume":"Pause","pause:"+a.session,new RectangleF(x+270,y+10,72,32));
-            HitBox(new RectangleF(x,y,265,RowH),"row:"+a.session);
+            else if(!stopped){
+                float cx=x+325,cy=y+28;
+                using(var b=new SolidBrush(Slate))g.FillEllipse(b,cx-13,cy-13,26,26);
+                using(var p=new Pen(Color.FromArgb(74,91,115)))g.DrawEllipse(p,cx-13,cy-13,26,26);
+                if(a.paused)Play(g,cx,cy,5,Gold);
+                else for(int j=-1;j<=1;j+=2)Box(g,new RectangleF(cx+j*3-1.5f,cy-5,3,10),1,Gold);
+                HitBox(new RectangleF(cx-20,cy-20,40,40),"pause:"+a.session);
+            }
+            HitBox(new RectangleF(x,y,a.review==null?302:265,RowH),"row:"+a.session);
             y+=RowH;
             if(open&&y+146<=panel.Bottom){
+                string full=TitleOf(a);
+                float height=(float)Math.Ceiling(g.MeasureString(full,Body,333).Height)+4;
+                using(var b=new SolidBrush(Ink))g.DrawString(full,Body,b,new RectangleF(x+5,y,336,height));
+                y+=height;
+                Label(g,a.label+"  ·  "+(a.route=="desktop"?"Windows":"Chrome")+"  ·  "+a.action,Small,Muted,new RectangleF(x+5,y,336,21));
+                y+=25;
                 var policy=ModePolicy.Read(modes,integrationScope?"":a.session,a.integration);
-                Label(g,Name(policy.mode)+"  ·  "+policy.source+"  ·  "+a.integration,Small,Gold,new RectangleF(x+5,y,227,23));
+                Label(g,ModeName(policy.mode)+"  ·  "+policy.source+"  ·  "+a.integration,Small,Gold,new RectangleF(x+5,y,227,23));
                 if(a.integration!="")Chip(g,integrationScope?"Integration":"Session","switch",new RectangleF(x+236,y-1,104,24),integrationScope);
                 string[] opts={"inherit","autopilot","copilot","passenger"};
-                for(int j=0;j<4;j++)Chip(g,j==0?"Default":Name(opts[j]),"mode:"+opts[j],new RectangleF(x+5+j*85,y+27,80,30),j==0?policy.source!=(integrationScope?"integration":"session"):policy.source==(integrationScope?"integration":"session")&&policy.mode==opts[j]);
+                for(int j=0;j<4;j++)Chip(g,j==0?"Default":ModeName(opts[j]),"mode:"+opts[j],new RectangleF(x+5+j*85,y+27,80,30),j==0?policy.source!=(integrationScope?"integration":"session"):policy.source==(integrationScope?"integration":"session")&&policy.mode==opts[j]);
                 for(int j=0;j<8;j++){
                     float sx=x+16+j*33,cy=y+80;
                     using(var brush=new SolidBrush(Drift.Swatch(j)))g.FillEllipse(brush,sx-9,cy-9,18,18);
@@ -546,7 +769,7 @@ sealed class Overlay : PresenceWindow {
                 }
                 Chip(g,"Auto","color:auto",new RectangleF(x+272,y+66,68,28),!a.custom);
                 Chip(g,a.paused?"Resume":"Pause","pause:"+a.session,new RectangleF(x+5,y+103,85,29));
-                Chip(g,"End session","end:"+a.session,new RectangleF(x+232,y+103,108,29));
+                Chip(g,"End task","end:"+a.session,new RectangleF(x+232,y+103,108,29));
                 y+=146;
             }
         }
@@ -574,9 +797,13 @@ sealed class Overlay : PresenceWindow {
         if(h!=hot){
             hot=h;Cursor=h!=""?Cursors.Hand:Cursors.Default;
             string name=h=="stop"?"Stop all · Esc":h=="resume"?"Resume":h=="more"?"All agents":h=="reviews"?"Review pending requests":"";
-            if(h.StartsWith("face:")){var a=shown.FirstOrDefault(x=>x.session==h.Substring(5));if(a!=null)name=a.label;}
+            if(h.StartsWith("face:")||h.StartsWith("pause:")){
+                var a=shown.FirstOrDefault(x=>x.session==h.Substring(h.IndexOf(':')+1));
+                if(a!=null)name=(h.StartsWith("pause:")?(a.paused?"Resume ":"Pause "):"")+TitleOf(a);
+            }
             AccessibleName=name==""?"Keebzy agents":name;
             tip.SetToolTip(this,name);
+            if(context)Render();
         }
         if(changed&&!expanded)Render();
     }
@@ -584,16 +811,17 @@ sealed class Overlay : PresenceWindow {
         base.OnMouseLeave(e);over=false;hot="";if(!expanded)Render();
     }
     void Dismiss(){
-        if(Motion){closing=clock.ElapsedMilliseconds;tick.Interval=28;}
+        if(Animate){closing=clock.ElapsedMilliseconds;tick.Interval=28;}
         else Collapse();
     }
-    void Collapse(){closing=-1;expanded=reviewing=settings=details=false;review="";selected="";reviewScroll=listScroll=0;}
+    void Collapse(){closing=-1;context=expanded=reviewing=settings=details=false;review="";selected="";reviewScroll=listScroll=0;focusIndex=-1;}
     void ShowRoster(){
-        closing=-1;if(!expanded)opened=clock.ElapsedMilliseconds;
+        Restore();context=false;closing=-1;if(!expanded)opened=clock.ElapsedMilliseconds;
         settings=false;expanded=true;if(availableWidth<=2*W+52)reviewing=false;Render();
     }
-    void ShowSettings(){expanded=settings=true;reviewing=false;alert="";Render();}
+    void ShowSettings(){Restore();Collapse();expanded=settings=true;if(!stopFailed)alert="";Render();}
     void OpenReviews(string id){
+        Restore();context=false;closing=-1;
         if(!reviewing||id=="")queue.Open();else queue.Include(id);
         reviewing=expanded=true;settings=false;details=false;reviewScroll=listScroll=0;
         review=id==""&&queue.items.Count==1?queue.items[0].id:id;Render();
@@ -618,17 +846,22 @@ sealed class Overlay : PresenceWindow {
     }
     protected override void OnMouseUp(MouseEventArgs e){
         base.OnMouseUp(e);
+        if(e.Button==MouseButtons.Right&&trustedDown&&Hardware()&&confirmAt<0){
+            trustedDown=false;OpenMenu();return;
+        }
         if(e.Button!=MouseButtons.Left)return;
         string h=Hit(e.Location);
         if(h=="stop"&&down=="stop"){
-            try{StopAll();}catch{try{File.Delete(status);}catch{}Application.ExitThread();}
+            StopAll();
             return;
         }
         if(Math.Abs(grab.X-e.X)>30*scale){Browse(grab.X>e.X?1:-1);return;}
         if(closing>=0||h!=down||!trustedDown||!Hardware())return;
         trustedDown=false;
         try{
-            if(h=="resume"&&stopped)Write(control,json.Serialize(new{state="running",by="overlay",changed_ms=Now()}));
+            if(h=="activity"||h=="move"||h=="dismiss"){MenuAction(h);return;}
+            if(h=="motion"){reduced=!reduced;Toggle("reduce-motion",reduced);}
+            if(h=="resume"&&stopped&&!stopFailed)Write(control,json.Serialize(new{state="running",by="overlay",changed_ms=Now()}));
             else if(h=="pill"||h=="close"){if(expanded)Dismiss();else ShowRoster();}
             else if(h=="more"){start=0;ShowRoster();}
             else if(h=="settings")ShowSettings();

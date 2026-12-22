@@ -27,9 +27,10 @@ internal sealed class RosterView {
 internal static class Roster {
     internal const int CardWidth=DeskStyle.PillWidth,Pad=6,Header=44,PaletteHeight=42,RowHeight=56,DetailTitleH=22,DetailRouteH=26,DetailPad=6,MaxHeight=384;
     internal static int Width {get{return CardWidth+DeskStyle.ShadowX*2;}}
+    static int TitleHeight(AgentRow a){return String.IsNullOrEmpty(a.title)?0:DeskStyle.TargetHeight(a.title,CardWidth-53,1f);}
     static int DetailHeight(AgentRow a){
         if(a==null)return 0;
-        return 54+(a.source.open!=null||a.AllStopped?32:0)+(String.IsNullOrEmpty(a.title)?0:DetailTitleH)+a.routes.Count*DetailRouteH+DetailPad;
+        return 54+(a.source.open!=null||a.AllStopped?32:0)+TitleHeight(a)+a.routes.Count*DetailRouteH+DetailPad;
     }
     static int RowTotalHeight(AgentRow a,RosterView v){
         return RowHeight+(a.Key==v.expandedKey?DetailHeight(a):a.Key==v.picker?PaletteHeight:0);
@@ -119,9 +120,9 @@ internal static class Roster {
             DeskStyle.DrawShadow(g,card,18f,7,4f);
             DeskStyle.DrawCard(g,card,18f);
             using(var cardPath=DeskStyle.Shape(card,18f)){
-                DeskStyle.Write(g,"Activity",nameFont,DeskStyle.Text,new RectangleF(left+17,top,176,Header));
-                var close=new RectangleF(card.Right-68,top+6,54,31);
-                DeskStyle.Write(g,"Close",detBold,DeskStyle.Muted,close,true);
+                DeskStyle.Write(g,"Activity   "+v.agents.Count,nameFont,DeskStyle.Text,new RectangleF(left+17,top,176,Header));
+                var close=new RectangleF(card.Right-82,top+6,70,31);
+                DeskStyle.Write(g,"Collapse",detBold,DeskStyle.Muted,close,true);
                 using(var line=new Pen(DeskStyle.Line))g.DrawLine(line,left+12,top+Header-1,card.Right-12,top+Header-1);
                 float y=top+Header-v.scroll;
                 float viewTop=top+Header,viewBot=top+innerH-4;
@@ -147,7 +148,7 @@ internal static class Roster {
                         }
 
                         var dot=new RectangleF(mainRect.X+6,y+9,38,38);
-                        Drift.Face(g,dot.X+19,y+28,34,a.Ink,a.Expression,a.Badge(v.minimal),a.Key.GetHashCode(),0,true);
+                        Drift.Face(g,dot.X+19,y+28,32,a.Ink,a.Expression,a.Badge(v.minimal),a.Key.GetHashCode(),0,true);
                         if(a.reviewId!=null)hits.Add(new RosterHit{area=dot,action="review",choice=a.reviewId,key=a.Key,tip="Review request",name="Review "+a.label});
                         var tint=new RectangleF(mainRect.Right-66,y+14,27,27);
                         DeskStyle.DrawGlowDot(g,tint.X+14,tint.Y+14,6f,a.Ink);
@@ -160,19 +161,12 @@ internal static class Roster {
                         if(paused)DeskStyle.DrawPlayCircle(g,button,hot&&!v.cooling,v.cooling);
                         else DeskStyle.DrawPauseCircle(g,button,false,hot);
                         if(!paused||!v.cooling)
-                            hits.Add(new RosterHit{area=button,action=action,key=a.Key,tip=paused?ResumeTip(a):"Pause "+a.label,name=(paused?"Resume ":"Pause ")+a.label});
+                            hits.Add(new RosterHit{area=RectangleF.Inflate(button,3,4),action=action,key=a.Key,tip=paused?ResumeTip(a):"Pause "+a.label,name=(paused?"Resume ":"Pause ")+a.label});
                         right=tint.Left-5;
-                        string surface=DeskStyle.Surfaces(a).Replace("Windows","Desktop");
-                        float sw=DeskStyle.TextWidth(g,surface,detBold);
-                        DeskStyle.Write(g,surface,detBold,DeskStyle.Muted,new RectangleF(right-sw,y+5,sw,19));
-                        float tx=dot.Right+7,room=right-tx;
-                        DeskStyle.Write(g,a.label,nameFont,DeskStyle.Text,new RectangleF(tx,y+4,Math.Max(20,room-sw-5),20));
-                        string sub=paused?"Paused · "+a.was:a.detail;
-                        if(!paused&&a.routes.Any(r=>r.stopped))sub+=" · Route paused";
-                        Color subInk=paused?DeskStyle.Coral:a.review||a.question?DeskStyle.Gold:DeskStyle.Muted;
-                        DeskStyle.Write(g,sub,subFont,subInk,new RectangleF(tx,y+24,room,20));
-                        if(!DeskStyle.Fits(g,sub,subFont,room)||!String.IsNullOrEmpty(a.title))
-                            tips.Add(new TextTip{area=new RectangleF(tx,y+4,room,RowHeight-8),x=tx,text=String.IsNullOrEmpty(a.title)?sub:a.title+" · "+sub});
+                        float tx=dot.Right+9,room=right-tx;
+                        var copy=new RectangleF(tx,y+9,room,38);
+                        DeskStyle.TaskCopy(g,a,copy,nameFont,subFont);
+                        tips.Add(new TextTip{area=copy,x=tx,text=a.Accessible+" · "+a.detail});
                         if(picker)Palette(g,a,mainRect.X+10,y+RowHeight+5,detBold,hits);
                         if(!exp&&!picker&&i<v.agents.Count-1)
                             using(var line=new Pen(DeskStyle.Line))g.DrawLine(line,tx,y+rh,mainRect.Right-8,y+rh);
@@ -210,10 +204,9 @@ internal static class Roster {
                                 dy+=32;
                             }
                             if(!String.IsNullOrEmpty(a.title)){
-                                DeskStyle.Write(g,a.title,subFont,Color.FromArgb(212,212,216),new RectangleF(dx+6f,dy,dw-12f,DetailTitleH));
-                                if(!DeskStyle.Fits(g,a.title,subFont,dw-12f)&&dy+DetailTitleH>viewTop&&dy<viewBot)
-                                    tips.Add(new TextTip{area=new RectangleF(dx,dy,dw,DetailTitleH),x=dx+6f,text=a.title});
-                                dy+=DetailTitleH;
+                                int titleHeight=TitleHeight(a);
+                                DeskStyle.DrawTarget(g,a.title,subFont,new RectangleF(dx+6,dy,dw-12,titleHeight));
+                                dy+=titleHeight;
                             }
                             foreach(var r in a.routes){
                                 var rRect=new RectangleF(dx,dy,dw,DetailRouteH-2f);
@@ -258,6 +251,7 @@ internal static class Roster {
 internal sealed class RosterWindow : Form {
     const int Layered=0x80000,NoActivate=0x08000000,ToolWindow=0x80;
     internal event Action<RosterHit,bool> Chosen;
+    internal event Action ContextRequested;
     internal event Action<string> Hovered;
     internal event Action<bool> PointerInside;
     internal event Action<int> Wheel;
@@ -316,6 +310,7 @@ internal sealed class RosterWindow : Form {
         pressed=e.Button==MouseButtons.Left?At(e.Location):null;
     }
     protected override void OnMouseUp(MouseEventArgs e){
+        if(e.Button==MouseButtons.Right&&ContextRequested!=null&&OwnerInput.Owner()){ContextRequested();return;}
         if(e.Button!=MouseButtons.Left||Chosen==null)return;
         var hit=At(e.Location);
         var down=pressed;pressed=null;

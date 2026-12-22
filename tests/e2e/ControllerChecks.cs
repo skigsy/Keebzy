@@ -225,6 +225,55 @@ sealed class ControllerChecks {
         Assert(desk.AuthorizationEpoch(a.client,a.route)!=resumed&&desk.AuthorizationEpoch(other.client,other.route)!=otherEpoch,
             "global change resets scoped and unscoped epochs");
     }
+    static void Lifecycle(string root,Source fixture){
+        var desk=new ControlState(Path.Combine(root,"lifecycle"));
+        var a=Enter("one","list_windows",true);a.title="Reconcile invoices";
+        var b=Enter("two","list_windows",true);
+        Assert(desk.Handle(a,fixture)=="ok"&&desk.Title(a.client,fixture)==a.title,"trusted display title");
+        a.op="thinking";Assert(desk.Handle(a,fixture)=="expired","thinking never extends active input");
+        a.op="leave";Assert(desk.Handle(a,fixture)=="ok","complete first tool");
+        var retained=desk.jobs[a.client+"."+a.id];
+        retained.until=desk.Now+50;
+        a.op="thinking";Assert(desk.Handle(a,fixture)=="ok"&&!retained.active&&retained.until>desk.Now+18000,"verified thinking");
+        long expires=retained.until;a.op="status";
+        Assert(desk.Handle(a,fixture)=="ok"&&retained.until==expires,"open transport not evidence of activity");
+        Assert(desk.Handle(b,fixture)=="ok","overlap started");
+        a.op="finish";Assert(desk.Handle(a,fixture)=="ok"&&desk.jobs.Count==1&&desk.jobs.Values.First().client==b.client,"only finished task leaves");
+        b.op="leave";desk.Handle(b,fixture);b.op="finish";
+        Assert(desk.Handle(b,fixture)=="ok"&&desk.jobs.Count==0&&desk.outcome=="All done","confirmed success");
+        var c=Enter("three","click");
+        Assert(desk.Handle(c,fixture)=="ok","uncertain input starts");
+        c.op="disconnect";Assert(desk.Handle(c,fixture)=="ok"&&desk.seat!=null,"uncertain seat retained");
+        c.op="poll";Assert(desk.Handle(c,fixture)=="expired","no disconnected dispatch");
+        desk.Expire(desk.Now+30000);
+        Assert(desk.seat==null&&desk.outcome=="Check result","uncertain input never presented as success");
+        var d=Enter("four","list_windows",true);desk.Handle(d,fixture);
+        d.op="leave";desk.Handle(d,fixture);desk.Expire(desk.Now+30000);
+        Assert(desk.jobs.Count==0&&desk.outcome=="Session idle","sleeping adapter neutral expiry");
+        Assert(ControlState.TaskTitle("Secret: abc")==""&&ControlState.TaskTitle("https://example.invalid")==""&&
+            ControlState.TaskTitle("safe\u202etitle")=="safetitle","unsafe titles excluded");
+        var flow=new OverlayFlow();
+        flow.Step(1,false,false,false,false,null);Assert(flow.hidden,"idle hidden");
+        flow.Step(2,true,false,false,false,null);Assert(!flow.hidden,"wake");
+        flow.Step(10,false,false,true,false,"All done");
+        Assert(flow.fold&&flow.endAt==150,"140 ms fold");
+        flow.Step(150,false,false,true,false,"All done");Assert(!flow.fold&&flow.opacity==255,"confirmation");
+        flow.Step(1090,false,false,false,false,"All done");Assert(flow.opacity==255&&flow.lift==0,"940 ms hold");
+        flow.Step(1160,false,false,false,false,"All done");Assert(flow.opacity<140&&flow.opacity>120&&flow.lift==3,"140 ms fade");
+        flow.Step(1170,true,false,false,false,null);Assert(!flow.hidden&&flow.opacity==255&&flow.endAt<0&&flow.lift==0,"cancel fade");
+        flow.Step(1200,false,false,true,true,"Interrupted");flow.Step(2139,false,false,false,true,"Interrupted");
+        Assert(flow.opacity==255&&!flow.fold&&!flow.hidden&&flow.caption=="Interrupted","reduced motion");
+        flow.Step(2140,false,false,false,true,"Interrupted");Assert(flow.hidden,"clear");
+        Assert(desk.StopAndClose()&&new ControlState(desk.root).ConfirmedStop(),"hold persisted before close");
+        flow.Close(true);flow.Step(2500,true,true,false,false,null);Assert(flow.hidden,"blocked work cannot reopen held overlay");
+        flow.Restore();flow.Step(2600,true,true,false,false,null);Assert(!flow.hidden&&desk.ConfirmedStop(),"restore preserves hold");
+        var isolated=new ControlState(Path.Combine(root,"scoped-close"));
+        var own=Enter("paused","list_windows",true);isolated.Handle(own,fixture);isolated.StopSession(own.client,own.route);
+        Assert(isolated.StopAndClose()&&isolated.hold==""&&new ControlState(isolated.root).IsStopped("paused","Cua"),"close retains exact scoped hold");
+        var broken=new ControlState(Path.Combine(root,"broken-stop"));
+        Directory.CreateDirectory(Path.Combine(broken.root,"hold"));
+        Assert(!broken.StopAndClose()&&broken.Stopped,"failed stop keeps controls");
+    }
     static void FileQueue(string root){
         var queue=new ReviewQueue(root);
         var dir=Directory.CreateDirectory(Path.Combine(root,"reviews")).FullName;
@@ -257,7 +306,7 @@ sealed class ControllerChecks {
             var s=new ControlState(root);
             var fixture=Sources.LocalTest;
             Assert(fixture!=Sources.Unknown,"Invalid fallback");
-            ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
+            Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
             Assert(Sources.Channels.Count==0,"A public build cannot carry local channels");
             Assert(!OwnerInput.Hardware(),"No message must not confer approval");
             var sites=new ControlState(Path.Combine(root,"sites"));

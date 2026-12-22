@@ -5,7 +5,7 @@ using System.Linq;
 
 internal sealed class SessionRow {
     internal Source source;
-    internal string label,surface,activity,lastActivity,client,route,key,colorKey;
+    internal string label,surface,activity,lastActivity,client,route,key,colorKey,title;
     internal bool pointer,waiting,chrome,active,stopped,completed;
     internal long activitySeq;
     internal System.Drawing.Color ink;
@@ -32,7 +32,7 @@ internal sealed class AgentRow {
     internal string Badge(bool minimal){
         if(review||question)return "approval";
         if(reviewId!=null)return "done";
-        if(AllStopped)return "paused";
+        if(AllStopped)return minimal?"":routes.Any(r=>r.route!="Chrome")?"desktop":"browser";
         if(expression=="reconnecting")return "recovery";
         if(expression=="done")return "done";
         if(pointer)return "pointer";
@@ -53,8 +53,16 @@ internal sealed class AgentRow {
     internal bool AllStopped {get{return routes.Count>0&&routes.All(r=>r.stopped);}}
     internal string DisplayState {get{return state=="Stopped"?"Paused":state;}}
     internal string Key {get{return thread!=null?source.id+":"+thread:"client:"+routes[0].client;}}
+    internal string Heading {get{
+        if(!String.IsNullOrWhiteSpace(title))return title;
+        string activity=AllStopped?was:detail;
+        if(!String.IsNullOrWhiteSpace(activity)&&activity!="Waiting"&&activity!="Paused")return activity.Split('·')[0].Trim();
+        return label;
+    }}
+    internal string Status {get{return AllStopped?"Paused":review?"Review":expression=="reconnecting"?"Check result":
+        state=="Waiting"?"Thinking":routes.Any(r=>r.stopped)?"Partly paused":"Working";}}
     internal string Accessible {get{
-        return label+(title!=""?", "+title:"")+", "+DisplayState+", "+String.Join(" and ",routes.Select(r=>r.surface).Distinct())+(pointer?", has the mouse":"");
+        return Heading+", "+label+", "+DisplayState+", "+String.Join(" and ",routes.Select(r=>r.surface).Distinct())+(pointer?", has the mouse":"");
     }}
 }
 internal static class DeskProjection {
@@ -116,7 +124,7 @@ internal static class DeskProjection {
             }
             string lastAct=parkedItem!=null&&!String.IsNullOrEmpty(parkedItem.last)?Capital(parkedItem.last):liveAct;
             rows.Add(new SessionRow{
-                source=job.source??Sources.Unknown,client=group.Key,surface=Surface(job.route),route=job.route,key=key,colorKey=job.colorKey,activitySeq=job.activity,completed=job.completed,
+                source=job.source??Sources.Unknown,title=job.source==Sources.T3?s.Title(group.Key,job.source):job.title,client=group.Key,surface=Surface(job.route),route=job.route,key=key,colorKey=job.colorKey,activitySeq=job.activity,completed=job.completed,
                 activity=stopped?"Paused":waiting?"Waiting for mouse":liveAct,lastActivity=lastAct,
                 pointer=pointer,waiting=waiting,chrome=job.route=="Chrome",active=job.active&&!job.contender,stopped=stopped,seq=s.FirstSeen(group.Key)
             });
@@ -145,10 +153,11 @@ internal static class DeskProjection {
             string id=thread!=null?row.source.id+":"+thread:"client:"+row.client;
             var agent=agents.FirstOrDefault(a=>(a.thread!=null?a.source.id+":"+a.thread:"client:"+a.routes[0].client)==id);
             if(agent==null){
-                var meta=thread!=null?s.Meta(thread):null;
-                agent=new AgentRow{source=row.source,thread=thread,seq=row.seq,title=meta!=null?meta.title:"",environment=meta!=null?meta.environment:"",question=meta!=null&&meta.question};
+                var meta=thread!=null&&row.source==Sources.T3?s.Meta(thread):null;
+                agent=new AgentRow{source=row.source,thread=thread,seq=row.seq,title=meta!=null&&meta.title!=""?meta.title:row.title??"",environment=meta!=null?meta.environment:"",question=meta!=null&&meta.question};
                 agents.Add(agent);
             }
+            if(String.IsNullOrEmpty(agent.title)&&!String.IsNullOrEmpty(row.title))agent.title=row.title;
             if(!String.IsNullOrEmpty(row.colorKey))agent.colorKey=row.colorKey;
             if(row.completed)agent.expression="done";
             if(row.activitySeq<0)agent.expression="reconnecting";

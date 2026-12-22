@@ -49,7 +49,7 @@ button, .pill {
   font-weight: 630;
 }
 .pill span { font-size: 22px; line-height: 1 }
-.gold, #sound { background: linear-gradient(#ffedc2, #edb460); color: #231805; border: none }
+.gold { background: linear-gradient(#ffedc2, #edb460); color: #231805; border: none }
 button:hover, .pill:hover { filter: brightness(1.14); text-decoration: none }
 :focus-visible { outline: 3px solid white; outline-offset: 4px }
 #demo { width: min(1100px, 92%, max(420px, (100svh - 164px) * 16 / 9)) }

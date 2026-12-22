@@ -1,11 +1,8 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
-const LABELS = {
-  pages:'Listing tabs', open:'Opening a tab', navigate:'Navigating', snapshot:'Reading', wait:'Waiting',
-  click:'Clicking', fill:'Filling', fill_form:'Filling', append:'Typing', close:'Closing a tab', hover:'Hovering',
-  scroll:'Scrolling', back:'Going back', reload:'Reloading', screenshot:'Capturing', key:'Typing',
-  handoff:'Switching to desktop', verified:'Checking progress', finish:'Finishing',
-};
+// Never use a page title or URL as a task identity. Labels are display-only,
+// and every control remains bound to its original authenticated peer.
+const rowKey=agent=>agent.peer || agent.client;
 
 // Each swatch maps to an available Chrome group color.
 const COLORS = {
@@ -83,10 +80,10 @@ function render() {
   $('count').textContent=recent.length;
   const icon = !ready ? 'review' : s.control === 'stopped' ? 'paused' : recent.length ? 'solid' : 'idle';
   if ($('orb').getAttribute('src') !== icon + '.png') $('orb').src = icon + '.png';
-  if (openPicker && !recent.some((a) => a.client === openPicker)) openPicker = null;
+  if (openPicker && !recent.some((a) => rowKey(a) === openPicker)) openPicker = null;
   const prior = document.activeElement;
   const focus = prior && prior !== document.body && $('last').contains(prior)
-    ? { client: prior.dataset.client || '', kind: prior.dataset.kind || '', color: prior.dataset.color || '' }
+    ? { peer: prior.closest('.agent')?.dataset.peer, kind: prior.dataset.kind || '', color: prior.dataset.color || '' }
     : null;
   if (!recent.length) {
     $('last').replaceChildren();
@@ -96,8 +93,9 @@ function render() {
       const row = document.createElement('div');
       row.className = 'agent';
       row.dataset.client = a.client;
+      row.dataset.peer = rowKey(a);
       row.dataset.pending = String(a.pending);
-      row.dataset.open = String(openPicker === a.client);
+      row.dataset.open = String(openPicker === rowKey(a));
       if (DOTS[a.color]) row.style.setProperty('--dot', a.colorHex || DOTS[a.color]);
 
       const line = document.createElement('div');
@@ -111,10 +109,10 @@ function render() {
       const source = a.custom === true ? 'custom' : 'automatic';
       dot.title = `Change color for ${a.client} (${name}, ${source})`;
       dot.setAttribute('aria-label', `Change color for ${a.client}. Current color: ${name}, ${source}.`);
-      dot.setAttribute('aria-expanded', String(openPicker === a.client));
-      if (openPicker === a.client) dot.setAttribute('aria-controls', 'color-' + index);
+      dot.setAttribute('aria-expanded', String(openPicker === rowKey(a)));
+      if (openPicker === rowKey(a)) dot.setAttribute('aria-controls', 'color-' + index);
       dot.addEventListener('click', () => {
-        openPicker = openPicker === a.client ? null : a.client;
+        openPicker = openPicker === rowKey(a) ? null : rowKey(a);
         render();
       });
 
@@ -128,17 +126,22 @@ function render() {
         info.addEventListener('click', () => chrome.runtime.sendMessage({ type: 'focusTab', pageId: a.pageId }));
       }
       const label = document.createElement('b');
-      label.textContent = a.client;
+      const title=a.taskTitle || a.activity || a.client;
+      const chars=Array.from(title);
+      label.textContent=chars.length>68 && openPicker!==rowKey(a) ? chars.slice(0,67).join('')+'…' : title;
+      label.title=title;
       const meta = document.createElement('em');
       meta.textContent = a.mode ? a.mode+' · '+a.modeSource : a.pending ? 'In progress' : ago(a.at);
       const detail = document.createElement('small');
-      detail.textContent = (LABELS[a.method] || 'Chrome') + (a.target ? ' · ' + a.target : '');
+      const state=a.state && a.state!=='In progress' ? a.state :
+        a.pending ? (a.taskTitle && a.activity || 'In progress') : 'Recent';
+      detail.textContent = [a.client,'Chrome',state].filter(Boolean).join(' · ');
       detail.title = detail.textContent;
       info.append(label, meta, detail);
       line.append(dot, info);
       row.append(line);
 
-      if (openPicker === a.client) {
+      if (openPicker === rowKey(a)) {
         const palette = document.createElement('div');
         palette.className = 'palette';
         palette.id = 'color-' + index;
@@ -155,7 +158,7 @@ function render() {
           swatch.title = COLORS[color].name;
           swatch.setAttribute('aria-label', COLORS[color].name);
           swatch.setAttribute('aria-pressed', String(a.custom === true && a.color === color));
-          swatch.addEventListener('click', () => chooseColor(a.client, color));
+          swatch.addEventListener('click', () => chooseColor(a, color));
           palette.append(swatch);
         }
         const auto = document.createElement('button');
@@ -167,7 +170,7 @@ function render() {
         auto.title = 'Use this agent\'s automatic random color';
         auto.setAttribute('aria-label', 'Automatic color');
         auto.setAttribute('aria-pressed', String(a.custom !== true));
-        auto.addEventListener('click', () => chooseColor(a.client, null));
+        auto.addEventListener('click', () => chooseColor(a, null));
         palette.append(auto);
         row.append(palette);
         if (a.mode && a.peer) {
@@ -175,6 +178,7 @@ function render() {
             if (scope==='integration' && !a.modeIntegration) continue;
             const field=node('label',scope==='session'?'This session':a.modeIntegration,'mode-row');
             const select=node('select');
+            select.dataset.kind=scope;
             selectMode(select,scope,a,a.modeSource===scope?a.mode:'inherit');
             field.append(select);
             row.append(field);
@@ -184,8 +188,8 @@ function render() {
       return row;
     }));
     if (focus) {
-      const target = [...$('last').querySelectorAll('button')].find((button) =>
-        button.dataset.client === focus.client && button.dataset.kind === focus.kind &&
+      const target = [...$('last').querySelectorAll('button,select')].find((button) =>
+        button.closest('.agent')?.dataset.peer === focus.peer && button.dataset.kind === focus.kind &&
         (button.dataset.color || '') === focus.color);
       if (target) target.focus({ preventScroll: true });
     }
@@ -210,19 +214,20 @@ async function refresh() {
   render();
 }
 
-async function chooseColor(client, color) {
+async function chooseColor(agent, color) {
+  const {client,peer}=agent;
   if (colorBusy) return;
   colorBusy = true;
   note('');
   try {
     const reply = await chrome.runtime.sendMessage(color
-      ? { type: 'setColor', client, color }
-      : { type: 'resetColor', client });
+      ? { type: 'setColor', peer, client, color }
+      : { type: 'resetColor', peer, client });
     if (reply?.ok) {
       openPicker = null;
       lastStatus = null;
       await refresh();
-      const dot = [...$('last').querySelectorAll('.dot')].find(b => b.dataset.client === client);
+      const dot = [...$('last').querySelectorAll('.dot')].find(b => b.closest('.agent')?.dataset.peer === rowKey(agent));
       dot?.focus({preventScroll:true});
     } else {
       note('Could not save that color. Try again.');

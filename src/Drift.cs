@@ -45,12 +45,12 @@ internal static class Drift {
                 using(var spark=new SolidBrush(Color.FromArgb(215,Color.White)))g.FillEllipse(spark,-5,-16,5,2.4f);
             }
             long t=(reduced?0:ms)+Math.Abs((long)seed%997)*37;
-            float gaze=held||reduced?0:(float)Math.Sin(t/913d)*1.4f;
+            float gaze=0;
             float y=0,eye=6,thick=5;
             switch(expression){
-                case "reading":gaze=reduced?0:(float)Math.Sin(t/270d)*2.4f;y=2;break;
-                case "thinking":y=-3;gaze=2.5f;break;
-                case "typing":y=2;eye=4;break;
+                case "reading":gaze=reduced?0:(float)Math.Sin(t/270d)*1.2f;break;
+                case "thinking":eye=5;break;
+                case "typing":eye=4;break;
                 case "waiting":eye=3;break;
                 case "approval":eye=8;y=-1;break;
                 case "reconnecting":eye=1;thick=6;break;
@@ -68,8 +68,18 @@ internal static class Drift {
                     }
                 }
             }
-            if(String.IsNullOrEmpty(badge))return;
-            g.TranslateTransform(14,14);
+        }finally{g.Restore(save);}
+        Badge(g,cx,cy,diameter,badge);
+    }
+    // Draw after adjacent faces so they cannot cover the status glyph.
+    internal static void Badge(Graphics g,float cx,float cy,float diameter,string badge){
+        if(String.IsNullOrEmpty(badge))return;
+        var save=g.Save();
+        try{
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            float offset=diameter/2-7;
+            g.TranslateTransform(cx+offset,cy+offset);
+            g.ScaleTransform(.8f,.8f);
             bool warm=badge=="pointer"||badge=="approval"||badge=="recovery";
             var navy=Color.FromArgb(15,22,40);
             var fill=warm?Color.FromArgb(255,199,104):badge=="done"?Color.Aquamarine:Color.FromArgb(44,58,83);
@@ -79,7 +89,7 @@ internal static class Drift {
                 switch(badge){
                     case "approval":p.Width=2;g.DrawLine(p,0,-4,0,1);g.DrawLine(p,0,4,0,4.1f);break;
                     case "pointer":g.FillPolygon(p.Brush,new[]{new Point(-4,-5),new Point(6,1),new Point(1,2),new Point(-1,6)});break;
-                    case "desktop":g.DrawRectangle(p,-5,-4,10,7);g.DrawLine(p,-2,5,2,5);break;
+                    case "desktop":g.DrawRectangle(p,-5,-4.5f,10,7);g.DrawLine(p,0,2.5f,0,4.5f);g.DrawLine(p,-2,4.5f,2,4.5f);break;
                     case "paused":p.Width=2;g.DrawLine(p,-2,-3,-2,3);g.DrawLine(p,2,-3,2,3);break;
                     case "done":g.DrawLines(p,new[]{new Point(-4,0),new Point(-1,3),new Point(4,-3)});break;
                     case "recovery":g.DrawArc(p,-4,-4,8,8,35,275);g.DrawLine(p,3,-5,3,-2);break;

@@ -77,7 +77,9 @@ internal static class CuaPointer {
     static DesktopFrame frame;
     static Source source=Sources.Get("agent");
     static PresenceWindow halo,ringWin;
-    static int radius;
+    static int radius,verticalRadius;
+    static bool physicalFlip,physicalAbove;
+    static float physicalScale;
     static bool background,pinned,quietShown;
     static PresenceWindow quiet;
     static IntPtr pinWindow;
@@ -191,17 +193,22 @@ internal static class CuaPointer {
     static long lastIdleAt;
     static void DrawPin(Point at,float phase,float idlePhase=0f){
         float scale=Presence.Dpi(at);
-        using(var b=Presence.Companion(scale,phase,source,true,at.X+36*scale>Screen.FromPoint(at).Bounds.Right,idlePhase))
+        var area=Screen.FromPoint(at).WorkingArea;
+        using(var b=Presence.Companion(scale,phase,source,true,at.X+(Presence.cursorTask==""?112:211)*scale>area.Right,idlePhase,at.Y+42*scale>area.Bottom))
             halo.PaintAt(b,new Point(at.X-b.Width/2,at.Y-b.Height/2),255,phase>=0);
         shown=at;
     }
     static bool clickRequested;
     static void Paint(Point p,float phase){
-        if(phase<0&&halo.Visible&&radius>0){
-            if(!SetWindowPos(halo.Handle,PresenceWindow.PointerOrder(),p.X-radius,p.Y-radius,0,0,0x415))halo.Hide();
+        float scale=Presence.Dpi(p);
+        var area=Screen.FromPoint(p).WorkingArea;
+        bool flip=p.X+(Presence.cursorTask==""?112:211)*scale>area.Right,above=p.Y+42*scale>area.Bottom;
+        if(phase<0&&halo.Visible&&radius>0&&flip==physicalFlip&&above==physicalAbove&&scale==physicalScale){
+            if(!SetWindowPos(halo.Handle,PresenceWindow.PointerOrder(),p.X-radius,p.Y-verticalRadius,0,0,0x415))halo.Hide();
             shown=p;return;
         }
-        using(var image=Presence.AgentRing(Presence.Dpi(p),phase,source)){
+        using(var image=Presence.Companion(scale,phase,source,false,flip,0,above)){
+            physicalFlip=flip;physicalAbove=above;physicalScale=scale;verticalRadius=image.Height/2;
             if(phase<0)p=Cursor.Position;
             else if(Cursor.Position!=p)return;
             radius=image.Width/2;halo.PaintAt(image,new Point(p.X-image.Width/2,p.Y-image.Height/2),255,phase>=0);
@@ -399,6 +406,10 @@ internal static class CuaPointer {
         // Legacy plans carry only the color. Agent identity is display-only.
         var style=args[7].Split(':');
         source=Sources.Get(style.Length>=2?style[1]:"agent");
+        radius=0;Presence.cursorTask="";
+        if(style.Length==4&&style[3].Length<=672)try{
+            Presence.cursorTask=ControlState.TaskTitle(new System.Text.UTF8Encoding(false,true).GetString(Convert.FromBase64String(style[3])));
+        }catch(FormatException){}catch(System.Text.DecoderFallbackException){}
         int rgb;
         Presence.cursorColor=style.Length>2&&style[2].Length==7&&style[2][0]=='#'&&
             Int32.TryParse(style[2].Substring(1),System.Globalization.NumberStyles.HexNumber,System.Globalization.CultureInfo.InvariantCulture,out rgb)?

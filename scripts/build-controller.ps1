@@ -43,6 +43,8 @@ try{
         & "$checks/ui/renders.exe" $render
         if($LASTEXITCODE){throw 'Controller rendering checks failed'}
     }
+    node --test "$base/tests/e2e/task-lifecycle.mjs"
+    if($LASTEXITCODE){throw 'Task lifecycle tests failed'}
     node "$base/tests/e2e/adapter.mjs" $checks $js "$native/defaults.json"
     if($LASTEXITCODE){throw 'Adapter tests failed'}
 } finally {

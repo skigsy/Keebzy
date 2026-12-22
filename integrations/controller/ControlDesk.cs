@@ -75,7 +75,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
     int reviewScroll,cycle;
     long nextRotate;
     Rectangle surface;
-    bool Reduced {get{return !SystemInformation.IsMenuAnimationEnabled||SystemInformation.HighContrast;}}
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(int action,int param,out int enabled,int flags);
+    bool Reduced {get{int enabled;return state.settings.reducedMotion||(SystemParametersInfo(0x1042,0,out enabled,0)&&enabled==0)||!SystemInformation.IsMenuAnimationEnabled||SystemInformation.HighContrast;}}
     string[] feedParts=new string[0];
     long feedAt=-10000;
     readonly object feedLock=new object();
@@ -190,7 +191,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         icon=new NotifyIcon{Text="Keebzy",Icon=idleRobot,Visible=!fixture};
         var menu=DeskMenuRenderer.Create();
         DeskMenuRenderer.Item(menu,"Settings","\uE713",Open);
-        DeskMenuRenderer.Item(menu,"Show Work","\uE7B3",Follow);
+        DeskMenuRenderer.Item(menu,"Show activity","\uE7B3",Restore);
         menu.Items.Add(new ToolStripSeparator());
         DeskMenuRenderer.Item(menu,"Stop all","\uE769",()=>Hold("stopped"));
         DeskMenuRenderer.Item(menu,"Resume all","\uE768",()=>OwnerResumeAll(OwnerInput.Owner()));
@@ -199,14 +200,14 @@ internal sealed partial class ControlDesk : ApplicationContext {
         DeskMenuRenderer.Item(menu,"Review requests","\uE8BD",()=>ShowReviews(null));
         menu.Opening+=(sender,args)=>{
             var agents=DeskProjection.Agents(state);
-            menu.Items[1].Text="Show activity · "+DeskProjection.Header(agents);
+            menu.Items[1].Text=flow.hidden?(state.Stopped?"Restore stopped overlay":"Show overlay"):"Show activity · "+DeskProjection.Header(agents);
             queue.Refresh();
             menu.Items[menu.Items.Count-1].Text="Review requests  ·  "+queue.items.Count;
             DeskMenuRenderer.Fit(menu);
         };
         DeskMenuRenderer.Fit(menu);
         icon.ContextMenuStrip=menu;
-        icon.MouseClick+=(o,e)=>{if(e.Button==MouseButtons.Left)Open();};
+        icon.MouseClick+=(o,e)=>{if(e.Button==MouseButtons.Left){if(flow.hidden)Restore();else Open();}};
         if(test)return; // Off-screen checks never install hooks, watch peers or listen on pipes.
         state.changed=Refresh;state.notify=ShowStatus;
         PresenceWindow.MarkOwner(barActions.Handle);
@@ -214,6 +215,10 @@ internal sealed partial class ControlDesk : ApplicationContext {
         reviews.Chosen+=(hit,owner)=>ReviewAction(hit.action,owner);
         reviews.Wheel+=step=>{reviewScroll=Math.Max(0,Math.Min(queue.MaxScroll,reviewScroll+step));PaintRoster();};
         barActions.Browse+=Browse;
+        barActions.ContextRequested+=()=>OpenContext(false);
+        roster.ContextRequested+=()=>OpenContext(false);
+        context.Chosen+=(hit,owner)=>{if(owner)ContextAction(hit);};
+        context.Hovered+=key=>{if(contextOpen){menuFocus=key.Split('|')[0];PaintContext();}};
         if(!test){muse.Start();state.peer=()=>ExternalControl.Active()?"Another controller":muse.Status;}
         OwnerInput.Automated=()=>state.seat!=null||state.Peer!="";
         compactStatus.Text="Keebzy status";barActions.Text="Keebzy";barActions.Chosen+=BarAction;
@@ -224,7 +229,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         roster.Wheel+=step=>{scrollGoal=-1;rosterView.pulse=0;rosterView.scroll+=step;PaintRoster();};
         anim.Tick+=(o,e)=>Animate();
         hover.Tick+=(o,e)=>Hover(Cursor.Position);
-        Refresh();timer.Tick+=(o,e)=>{Interlocked.Exchange(ref pulse,state.Now);phase="expire";state.Expire(state.Now);CheckPolicy();if(queue.Refresh()){drawn="";Refresh();}phase="feed";ApplyFeed();UpdateFeed();phase="peer";UpdatePeer();phase="status";StatusWindow();phase="idle";};timer.Start();
+        Refresh();timer.Tick+=(o,e)=>{Interlocked.Exchange(ref pulse,state.Now);phase="expire";state.Expire(state.Now);Lookup();CheckPolicy();if(queue.Refresh()){drawn="";Refresh();}phase="feed";ApplyFeed();UpdateFeed();phase="peer";UpdatePeer();phase="status";StatusWindow();phase="idle";};timer.Start();
         Interlocked.Exchange(ref pulse,state.Now);
         new Thread(delegate(){
             long stalled=-1,worst=0;int gc=0;bool armed=false;string where="",front="";
@@ -377,6 +382,16 @@ internal sealed partial class ControlDesk : ApplicationContext {
             if(next&&!down)dispatcher.BeginInvoke(new Action(()=>Hold("stopped")));
             down=next;
         }
+        if(code>=0&&p!=IntPtr.Zero&&msg.ToInt32()==256&&(Marshal.ReadInt32(p,8)&18)==0&&barActions.Visible){
+            int key=Marshal.ReadInt32(p);
+            Point cursor=Cursor.Position;
+            bool over=barActions.Bounds.Contains(cursor)||roster.Visible&&roster.Bounds.Contains(cursor)||context.Visible&&context.Bounds.Contains(cursor);
+            bool gesture=key==93||key==121&&GetAsyncKeyState(16)<0;
+            if(gesture&&over||contextOpen&&menuTarget==GetForegroundWindow()&&(over||keyboardMenu)&&(key==38||key==40||key==13||key==32||key==9)){
+                dispatcher.BeginInvoke(new Action(()=>{if(gesture)OpenContext(true);else if(contextOpen)MenuKey(key);}));
+                return new IntPtr(1);
+            }
+        }
         // Only an explicitly selected card under the hardware pointer accepts Y.
         // Never accept a background typing event or broaden Y into a batch.
         if(code>=0&&p!=IntPtr.Zero&&Marshal.ReadInt32(p)==89&&(Marshal.ReadInt32(p,8)&18)==0){
@@ -395,9 +410,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         return CallNextHookEx(hook,code,msg,p);
     }
     void Hold(string why){
-        state.Hold(why);
-
-
+        contextOpen=false;state.Hold(why);
     }
     bool Cooling {get{return state.stoppedAt>0&&state.Now-state.stoppedAt<900;}}
     // Resume is the owner's alone: real input, and never inside 0.9 s of a pause.
@@ -453,7 +466,9 @@ internal sealed partial class ControlDesk : ApplicationContext {
         if(!state.Stopped||!OwnerGate(hardware))return;
         var parked=state.scoped.parked.Select(p=>new{source=Sources.Get(p.source),p.thread,p.route}).ToList();
         foreach(var j in state.jobs.Values)if(!parked.Any(p=>p.source==j.source&&p.route==j.route&&p.thread==state.ThreadOf(j.client)))parked.Add(new{source=j.source??Sources.Unknown,thread=state.ThreadOf(j.client),route=j.route});
-        state.Resume("Resumed by owner");
+        try{state.Resume("Resumed by owner");}
+        catch{state.valid=false;state.Hold("stopped");}
+        if(!state.valid||state.Stopped){Toast("Resume failed. Control is still stopped.");return;}
         // One delivery per thread: the general text when more than one route resumed.
         var sends=parked.Where(p=>p.source.resume=="message"&&p.thread!=null).GroupBy(p=>p.thread)
             .Select(g=>new{g.First().source,thread=g.Key,route=g.Select(x=>ControlState.Family(x.route)).Distinct().Count()>1?"all":g.First().route}).ToList();
@@ -497,6 +512,61 @@ internal sealed partial class ControlDesk : ApplicationContext {
         if(panel.Visible)summary.Text=toast;
         drawn="";StatusWindow();
     }
+    readonly OverlayFlow flow=new OverlayFlow();
+    readonly RosterWindow context=new RosterWindow{review=true,Text="Keebzy activity menu",AccessibleRole=AccessibleRole.MenuPopup};
+    bool contextOpen,keyboardMenu,stopError;
+    IntPtr menuTarget;
+    long menuAt;
+    string menuFocus="";
+    void Restore(){
+        flow.Restore();contextOpen=false;expanded=true;closeAt=0;drawn="";Refresh();
+    }
+    void OpenContext(bool keyboard){
+        if(!barActions.Visible||flow.endAt>=0)return;
+        menuTarget=GetForegroundWindow();keyboardMenu=keyboard;menuFocus=keyboard?"activity":"";
+        menuAt=Reduced?0:state.Now;contextOpen=true;expanded=reviewOpen=false;closeAt=0;
+        tip.Dismiss();drawn="";StatusWindow();
+    }
+    void MenuKey(int key){
+        var rows=context.hits;
+        if(rows.Count==0)return;
+        int i=rows.FindIndex(h=>h.action==menuFocus);
+        if(key==13||key==32){if(i>=0)ContextAction(rows[i]);return;}
+        int next=key==38||key==9&&GetAsyncKeyState(16)<0?-1:1;
+        menuFocus=rows[(i+next+rows.Count)%rows.Count].action;PaintContext();
+    }
+    void ContextAction(RosterHit hit){
+        if(!contextOpen||!context.hits.Any(h=>h.action==hit.action&&h.choice==hit.choice))return;
+        contextOpen=false;context.Hide();menuAt=0;drawn="";
+        if(hit.action=="activity")expanded=true;
+        else if(hit.action=="move"){
+            bool old=state.settings.bottom;
+            try{state.settings.bottom=!old;state.Save();}catch{state.settings.bottom=old;Toast("Could not save position");}
+        }else if(hit.action=="settings")Open();
+        else if(hit.action=="stop")Hold("stopped");
+        else if(hit.action=="dismiss"){Dismiss();return;}
+        StatusWindow();
+    }
+    void Dismiss(){
+        bool held=state.Stopped||state.jobs.Count>0||state.waiting.Count>0||state.contenders.Count>0||queue.items.Count>0;
+        if(held&&!state.StopAndClose()){
+            stopError=true;drawn="";StatusWindow();return;
+        }
+        stopError=false;flow.Close(held);HideBar();Refresh();
+    }
+    void PaintContext(){
+        if(!contextOpen||barBase==null||!barActions.Visible){if(context.Visible)context.Hide();return;}
+        bool running=state.Running;
+        using(var image=DeskStyle.Context(barScale,!barBelow,barAgents.Count,running,menuFocus,context.hits)){
+            int y=barBelow?barAt.Y+barBase.Height-(int)(8*barScale):barAt.Y-image.Height+(int)(8*barScale);
+            context.ScaleFactor=barScale;
+            context.AccessibleName="Activity menu. "+String.Join(". ",context.hits.Select(h=>h.name));
+            if(state.Now-menuAt>=140||Reduced)menuAt=0;
+            byte alpha=menuAt==0?(byte)255:(byte)(115+state.Now-menuAt);
+            context.PaintAt(image,new Point(surface.Left+(surface.Width-image.Width)/2,Math.Max(surface.Top,Math.Min(surface.Bottom-image.Height,y))),alpha);
+            if(menuAt!=0)anim.Start();
+        }
+    }
     string barHover="";
     readonly PresenceWindow barActions=new PresenceWindow(false,recordable:true);
     readonly RosterWindow roster=new RosterWindow();
@@ -520,6 +590,9 @@ internal sealed partial class ControlDesk : ApplicationContext {
     string toast="";
     long toastUntil;
     void HideBar(){
+        contextOpen=false;expanded=false;reviewOpen=false;closeAt=menuAt=0;
+        if(context.Visible)context.Hide();
+        context.hits.Clear();roster.hits.Clear();reviews.hits.Clear();barActions.Hits.Clear();
         if(compactStatus.Visible)compactStatus.Hide();
         if(barActions.Visible)barActions.Hide();
         if(roster.Visible)roster.Hide();
@@ -534,11 +607,12 @@ internal sealed partial class ControlDesk : ApplicationContext {
         cycle+=step;nextRotate=state.Now+7000;drawn="";StatusWindow();
     }
     void ClosePanels(){
-        if(!Reduced&&roster.Visible&&closeAt==0){closeAt=state.Now;anim.Start();return;}
+        if(!Reduced&&roster.Visible&&closeAt==0){closeAt=state.Now;anim.Interval=16;anim.Start();return;}
         closeAt=0;expanded=false;reviewOpen=false;drawn="";frozenOrder=null;rosterView.expandedKey="";scrollGoal=-1;
         StatusWindow();
     }
     void ShowReviews(string id){
+        contextOpen=false;flow.Restore();
         queue.Refresh();
         if(!reviewOpen){queue.Open();offsets.Clear();reviewScroll=0;}else if(id!=null)queue.Include(id);
         expanded=reviewOpen=true;
@@ -567,7 +641,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
         drawn="";StatusWindow();
     }
     void BarAction(string action){
-        closeAt=0;
+        contextOpen=false;closeAt=0;
+        if(action=="dismiss"){if(barActions.LastOwner)Dismiss();return;}
         if(action=="expand"){
             if(expanded){ClosePanels();return;}
             expanded=true;drawn="";StatusWindow();
@@ -644,9 +719,44 @@ internal sealed partial class ControlDesk : ApplicationContext {
                 return;
         }
     }
+    readonly Dictionary<string,long> nextLookup=new Dictionary<string,long>();
+    readonly HashSet<string> querying=new HashSet<string>();
+    void Lookup(){
+        if(Sources.T3==Sources.Unknown||querying.Count>=3)return;
+        foreach(var job in state.jobs.Values.Concat(state.waiting.Values)){
+            if(job.source!=Sources.T3||job.lost||job.client==null||job.caller<=0||state.IsStopped(job.client,job.route))continue;
+            string id=state.ThreadOf(job.client);long after;
+            long now=state.Now;
+            if(id==null||querying.Contains(id)||nextLookup.TryGetValue(id,out after)&&now<after)continue;
+            var prior=state.Meta(id);
+            if(prior!=null&&now-prior.at<6500)continue;
+            nextLookup[id]=now+8000;querying.Add(id);
+            ThreadPool.QueueUserWorkItem(delegate{
+                ThreadMeta result=null;
+                try{result=Delivery.ReadTask(id);}catch{}
+                try{dispatcher.BeginInvoke(new Action(()=>{
+                    querying.Remove(id);
+                    if(result!=null)state.ReconcileThread(id,result,now);
+                }));}catch(InvalidOperationException){}
+            });
+            if(querying.Count>=3)break;
+        }
+    }
     void StatusWindow(){
         if(fixture)return;
         UpdateRunnerFrame();
+        if(!state.Stopped)stopError=false;
+        bool work=state.jobs.Count>0||state.waiting.Count>0||state.contenders.Count>0||queue.items.Any(q=>!q.granted)||state.pending!="";
+        flow.Step(state.Now,work,state.Stopped,expanded,Reduced,state.outcome);
+        if(flow.hidden){if(barActions.Visible||barBase!=null)HideBar();return;}
+        if(flow.endAt>=0){
+            contextOpen=false;if(context.Visible)context.Hide();
+            if(flow.fold&&barBase!=null){
+                if(closeAt==0)closeAt=flow.endAt-140;
+                roster.hits.Clear();reviews.hits.Clear();anim.Interval=16;anim.Start();PaintRoster();return;
+            }
+            closeAt=0;expanded=false;reviewOpen=false;
+        }
         if(!Presence.DefaultDesktop()){HideBar();return;}
         var screen=Screen.AllScreens.FirstOrDefault(s=>s.DeviceName==state.settings.monitor)??Screen.PrimaryScreen;
         surface=screen.WorkingArea;
@@ -668,15 +778,14 @@ internal sealed partial class ControlDesk : ApplicationContext {
     }
     int capacity=7,arrow,scrollGoal=-1;
     float fan;
-    long collapseAt,closeAt;
-    int collapseWidth;
+    long closeAt;
     BarView currentView;
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
     static void Top(Form f){if(f.Visible)SetWindowPos(f.Handle,new IntPtr(-1),0,0,0,0,0x13);}
     void UpdateBar(Rectangle rect,float dpi){
         if(state.waiting.Count>0||queue.items.Any(r=>r.snapshot==null))queue.Refresh();
         var agents=DeskProjection.Agents(state,queue.items);
-        float scale=Math.Min(dpi,rect.Width/(float)(Roster.Width+8));
+        float scale=Math.Min(dpi,Math.Min(rect.Width/(float)(Roster.Width+8),rect.Height/(float)(reviewOpen?456:330)));
         int pending=queue.items.Count(r=>!r.granted);
         if(state.Stopped&&agents.All(a=>a.AllStopped))pending=0;
         capacity=Math.Max(1,Math.Min(7,((int)(rect.Width/scale)-(pending>1?198:150)-(state.Stopped?68:0))/45));
@@ -688,37 +797,37 @@ internal sealed partial class ControlDesk : ApplicationContext {
         if(agents.Count>capacity&&state.Now>=nextRotate){cycle++;nextRotate=state.Now+7000;}
         if(reduced)fan=hovering?1:0;
         var ordered=OrderedForList(agents);
-        string stamp=String.Join(":",rect,scale,expanded,barHover,cycle,pending,held,state.Peer,reduced,state.settings.minimal,reviewOpen,reviewId,
+        string stamp=String.Join(":",rect,scale,state.settings.bottom,stopError,flow.caption,contextOpen,expanded,barHover,cycle,pending,held,state.Peer,reduced,state.settings.minimal,reviewOpen,reviewId,
             String.Join("|",ordered.Select(a=>a.Key+"/"+a.state+"/"+a.detail+"/"+a.pointer+"/"+a.reviewId+"/"+a.mode+"/"+a.modeSource+"/"+a.Ink.ToArgb()+"/"+a.title)));
         if(stamp==drawn&&barActions.Visible){
-            Top(barActions);Top(roster);Top(reviews);return;
+            Top(barActions);Top(roster);Top(reviews);Top(context);return;
         }
         bool privacy=ordered.Any(a=>a.source==Sources.Muse);
         Private(privacy);roster.Private(privacy);tip.Private(privacy);
-        if(!reduced&&ordered.Count==0&&!held&&barAgents.Count>0&&currentView!=null){
-            collapseWidth=(int)currentView.pillRect.Width;collapseAt=state.Now;
-        }else if(ordered.Count>0||reduced||held)collapseAt=0;
         Roster.Replace(rosterView,ordered);barAgents=ordered;
         rosterView.reduced=reduced;rosterView.minimal=state.settings.minimal;
-        barScale=scale;barBelow=true;
+        barScale=scale;barBelow=!state.settings.bottom;
         barActions.AccessibleName="Keebzy. "+String.Join(". ",ordered.Select(a=>a.Accessible))+". "+(held?"Resume all":"Stop all, Escape");
         currentView=new BarView{expanded=expanded,allHeld=held,cooling=Cooling,hover=barHover,pending=pending,capacity=capacity,
-            message=state.Peer!=""&&!held?"Waiting":null,offset=cycle,minimal=state.settings.minimal,reduced=reduced};
+            terminal=flow.endAt>=0?flow.caption:null,message=stopError?"Stop not verified":state.Peer!=""&&!held?"Waiting":null,offset=cycle,minimal=state.settings.minimal,reduced=reduced};
         PaintCapsule();
         drawn=stamp;
-        if(!reduced&&(ordered.Count>0||collapseAt!=0||closeAt!=0))anim.Start();else anim.Stop();
-        PaintRoster();
+        anim.Interval=flow.endAt>=0||menuAt!=0||closeAt!=0?16:50;
+        if(flow.endAt>=0||!reduced&&(ordered.Count>0||closeAt!=0||menuAt!=0))anim.Start();else anim.Stop();
+        PaintRoster();PaintContext();
+    }
+    internal static Point CapsuleAt(Rectangle area,Size size,float scale,bool below,int lift){
+        int inset=(int)Math.Round(6*scale);
+        int y=below?area.Top+inset:area.Bottom-inset-size.Height;
+        return new Point(area.Left+(area.Width-size.Width)/2,y-(int)Math.Round(lift*scale));
     }
     void PaintCapsule(){
         currentView.ms=state.Now;currentView.fan=fan;
-        double remaining=collapseAt==0?0:Math.Max(0,1-(state.Now-collapseAt)/180d);
-        currentView.collapse=(int)(Math.Max(0,collapseWidth-122)*remaining*remaining);
-        if(remaining==0)collapseAt=0;
         var image=DeskStyle.Bar(barAgents,barScale,currentView);
         if(barBase!=null)barBase.Dispose();
         barBase=image;barHits=currentView.hits;barTips=currentView.tips;
-        barAt=new Point(surface.Left+(surface.Width-image.Width)/2,surface.Top+(int)(6*barScale));
-        barActions.PaintBarA(compactStatus,image,barAt,barScale,barHits);
+        barAt=CapsuleAt(surface,image.Size,barScale,barBelow,flow.lift);
+        barActions.PaintBarA(compactStatus,image,barAt,barScale,barHits,flow.opacity);
         tip.Raise();
     }
     bool privateBar;
@@ -731,11 +840,20 @@ internal sealed partial class ControlDesk : ApplicationContext {
         privateBar=hide;
     }
     void Animate(){
-        if(barBase==null||!barActions.Visible||currentView==null||currentView.reduced){anim.Stop();return;}
+        if(barBase==null||!barActions.Visible||currentView==null){anim.Stop();return;}
+        if(flow.endAt>=0){
+            if(!flow.fold&&state.Now<flow.endAt+940)return;
+            byte before=flow.opacity;
+            StatusWindow();
+            if(!flow.hidden&&barBase!=null&&before!=flow.opacity)PaintCapsule();
+            return;
+        }
+        if(menuAt!=0)PaintContext();
+        if(currentView.reduced){anim.Stop();return;}
         if(!Presence.DefaultDesktop()){HideBar();return;}
         fan=Math.Max(0f,Math.Min(1f,fan+(barActions.Bounds.Contains(Cursor.Position)?.4f:-.4f)));
         PaintCapsule();
-        if(closeAt!=0&&state.Now-closeAt>=115){ClosePanels();return;}
+        if(closeAt!=0&&state.Now-closeAt>=140){ClosePanels();return;}
         if(closeAt!=0||rosterOpened!=0||rosterView.pulse>0||scrollGoal>=0){
             if(scrollGoal>=0){
                 int delta=scrollGoal-rosterView.scroll;
@@ -744,7 +862,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
             }
             rosterView.pulse=Math.Max(0,rosterView.pulse-.1f);PaintRoster();
         }
-        if(collapseAt==0&&rosterOpened==0&&closeAt==0&&barAgents.Count==0)anim.Stop();
+        if(menuAt==0&&rosterOpened==0&&closeAt==0&&barAgents.Count==0)anim.Stop();
     }
     long rosterOpened;
     void PaintRoster(){
@@ -754,7 +872,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
             rosterTips.Clear();ArmHover();return;
         }
         bool side=surface.Width>=(Roster.Width+388)*barScale;
-        int available=(int)((surface.Bottom-barAt.Y-barBase.Height)/barScale)-24;
+        int available=(int)((surface.Height-barBase.Height)/barScale)-28;
         var selected=queue.items.FirstOrDefault(r=>r.id==reviewId);
         int ideal=selected!=null&&!details&&(selected.destination??"").Length<72?360:444;
         int cardH=Math.Min(ideal,Math.Max(188,reviewOpen&&!side?available/2:available));
@@ -764,7 +882,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
             roster.ScaleFactor=barScale;
             int both=reviewOpen&&side?image.Width+(int)Math.Ceiling(386*barScale):image.Width;
             int rx=surface.Left+(surface.Width-both)/2;
-            int top=barAt.Y+barBase.Height-(int)(8*barScale);
+            int total=reviewOpen?(side?Math.Max(image.Height,(int)((cardH+8)*barScale)):image.Height+(int)((cardH+10)*barScale)):image.Height;
+            int top=barBelow?barAt.Y+barBase.Height-(int)(8*barScale):barAt.Y-total+(int)(8*barScale);
             var at=new Point(rx,top+(reviewOpen&&!side?(int)((cardH+10)*barScale):0));
             roster.AccessibleName="Activity. "+String.Join(". ",roster.hits.Where(h=>h.name!=null).Select(h=>h.name));
             if(!roster.Visible&&!rosterView.reduced)rosterOpened=state.Now;
@@ -772,7 +891,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
             byte alpha=rosterOpened==0?(byte)255:(byte)Math.Min(255,140+state.Now-rosterOpened);
             if(closeAt!=0){
                 roster.hits.Clear();reviews.hits.Clear();
-                alpha=(byte)Math.Max(10,255-(state.Now-closeAt)*2);
+                alpha=(byte)Math.Max(1,255-(state.Now-closeAt)*255/140);
             }
             roster.PaintAt(image,at,alpha);rosterAt=at;
             if(rosterOpened!=0)anim.Start();
@@ -811,6 +930,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
     void Hover(Point p){
         bool pressed=GetAsyncKeyState(1)<0||GetAsyncKeyState(2)<0;
         bool inside=barActions.Bounds.Contains(p)||roster.Visible&&roster.Bounds.Contains(p)||reviews.Visible&&reviews.Bounds.Contains(p);
+        inside|=context.Visible&&context.Bounds.Contains(p);
+        if(contextOpen&&(menuTarget!=GetForegroundWindow()||pressed&&!mouseHeld&&!inside)){contextOpen=false;drawn="";StatusWindow();}
         if(expanded&&pressed&&!mouseHeld&&!inside)ClosePanels();
         mouseHeld=pressed;
         int browseKey=inside?(GetAsyncKeyState(37)<0?-1:GetAsyncKeyState(39)<0?1:0):0;
@@ -868,11 +989,12 @@ internal sealed partial class ControlDesk : ApplicationContext {
         }catch{}
     }
     void Refresh(){
-        bool armed=!fixture&&state.hold==""&&(state.jobs.Count>0||state.contenders.Count>0||queue.items.Count>0||state.waiting.Count>0);
+        if(flow.closedHold&&state.Running)flow.Restore();
+        bool armed=!fixture&&!flow.closedHold&&(state.jobs.Count>0||state.contenders.Count>0||queue.items.Count>0||state.waiting.Count>0||state.Stopped||flow.manual);
         if(armed&&hook==IntPtr.Zero){
             down=GetAsyncKeyState(27)<0;
             hook=SetWindowsHookEx(13,callback,GetModuleHandle(null),0);
-            if(hook==IntPtr.Zero){state.Hold("stopped");return;}
+            if(hook==IntPtr.Zero&&state.hold==""){state.Hold("stopped");return;}
         }else if(!armed&&hook!=IntPtr.Zero){UnhookWindowsHookEx(hook);hook=IntPtr.Zero;}
         var rows=DeskProjection.Rows(state);
         string peer=state.Peer;
@@ -1030,7 +1152,13 @@ internal sealed partial class ControlDesk : ApplicationContext {
             int clientPid;string image;
             var source=Sources.Client(stream.SafePipeHandle.DangerousGetHandle(),out clientPid,out image)?
                 Sources.Identify(request,clientPid,image,fixture):Sources.Unknown;
-            if(request!=null)request.caller=clientPid;
+            if(request!=null){
+                request.caller=clientPid;
+                if((request.op=="enter"||request.op=="thinking")&&clientPid>0){
+                    string path;
+                    Sources.Describe((uint)clientPid,out path,out request.callerStarted);
+                }
+            }
             // A contender waits here, visibly, for the single physical seat. It never
             // receives a queued action: on release it gets permission to proceed now.
             var deadline=state.clock.ElapsedMilliseconds+8000;
@@ -1044,12 +1172,22 @@ internal sealed partial class ControlDesk : ApplicationContext {
                     if(request!=null&&request.review!=null&&request.decision==null&&state.waiting.ContainsKey(request)){
                         result="owner_pending";return null;
                     }
-                    if(request!=null&&(request.op=="enter"||request.op=="target"||request.op=="witness"||request.op=="poll")&&
-                        (!barActions.Visible||!Presence.DefaultDesktop()))result="control_offline";
+                    bool gated=request!=null&&(request.op=="enter"||request.op=="target"||request.op=="witness"||request.op=="poll");
+                    if(gated&&!Presence.DefaultDesktop())result="control_offline";
                     else result=state.Handle(request,source);
+                    // Handle grants on the UI thread and synchronously refreshes
+                    // the owner controls. Never release an input lease to the
+                    // caller until its interactive Stop and Esc hook are live.
+                    if(gated&&(result=="ok"||result=="show")&&
+                        (request.route!="Desktop"||request.op!="enter"||state.HasDesktopLease(request))&&
+                        (hook==IntPtr.Zero||!barActions.Healthy||!Presence.DefaultDesktop())){
+                        state.Hold("stopped");result="control_offline";
+                    }
                     if(result=="input_busy"||result=="owner_pending")return null;
                     var policy=request==null||request.policy==null?new ModePolicy():request.policy;
-                    return json.Serialize(new {result,generation=state.generation,
+                    return json.Serialize(new {result,generation=state.generation,overlayVisible=barActions.Visible,
+                        idleHidden=flow.hidden&&!state.Stopped,heldHidden=flow.closedHold&&state.Stopped,
+                        taskTitle=request==null||source==Sources.Unknown||request.op=="witness"?"":state.Title(request.client,source),
                         authorizationEpoch=request==null||request.modeKey==null?null:state.AuthorizationEpoch(request.client,request.route),
                         inventory=request==null?null:request.inventory,
                         scopedPause=state.Stopped,busy=state.jobs.Values.Any(v=>v.active)||state.waiting.Count>0||state.Peer!="",
@@ -1081,7 +1219,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
             connections.Release();
         }
     }    protected override void Dispose(bool disposing){
-        if(disposing){if(hook!=IntPtr.Zero)UnhookWindowsHookEx(hook);icon.Visible=false;icon.ContextMenuStrip.Dispose();icon.Dispose();robot.Dispose();idleRobot.Dispose();pausedIcon.Dispose();reviewIcon.Dispose();warning.Dispose();barActions.Dispose();compactStatus.Dispose();roster.Dispose();reviews.Dispose();anim.Dispose();tip.Dispose();hover.Dispose();if(barBase!=null)barBase.Dispose();if(runnerFrame!=null)runnerFrame.Dispose();panel.Dispose();dispatcher.Dispose();timer.Dispose();}
+        if(disposing){if(hook!=IntPtr.Zero)UnhookWindowsHookEx(hook);icon.Visible=false;icon.ContextMenuStrip.Dispose();icon.Dispose();robot.Dispose();idleRobot.Dispose();pausedIcon.Dispose();reviewIcon.Dispose();warning.Dispose();barActions.Dispose();compactStatus.Dispose();roster.Dispose();reviews.Dispose();context.Dispose();anim.Dispose();tip.Dispose();hover.Dispose();if(barBase!=null)barBase.Dispose();if(runnerFrame!=null)runnerFrame.Dispose();panel.Dispose();dispatcher.Dispose();timer.Dispose();}
         base.Dispose(disposing);
     }
 }

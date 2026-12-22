@@ -8,14 +8,14 @@
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.1
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.2
 
 [**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 
 <a href="https://skigsy.github.io/Keebzy/">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/keebzy-opening.png">
-    <img src="docs/media/keebzy.webp" width="100%" alt="Keebzy demo. Choose an agent color, watch three agents update a project, a budget and a calendar, then click Stop all.">
+    <img src="docs/media/keebzy.webp" width="100%" alt="Six simulated agents work in parallel. Autopilot updates a budget, Copilot waits for approval on an invitation, and Stop halts the team.">
   </picture>
 </a>
 
@@ -84,7 +84,7 @@ To change it, click the colored dot in the Chrome popup or the agent’s row in 
 
 <img src="docs/media/keebzy-swarm.png" width="100%" alt="Claude, Codex and T3 Code have separate tab groups. The color picker shows eight swatches and an Auto button for Codex.">
 
-<img src="docs/media/keebzy-icon-see.png" width="26" align="absmiddle" alt=""> **See the whole team.** Choose an agent in the Chrome popup to jump to its tab. One floating controller covers Chrome and Windows. It stays visible at idle. Choose a face to see what that agent is doing or open a waiting review.
+<img src="docs/media/keebzy-icon-see.png" width="26" align="absmiddle" alt=""> **See the whole team.** Choose an agent in the Chrome popup to jump to its tab. One floating controller covers Chrome and Windows. It shows the task name above the agent and fades out when work ends. Choose a face to see the details or open a waiting review. Right-click to move the controller, change settings or stop everyone and close it. Closing it leaves Stop in place.
 
 <img src="docs/media/keebzy-presence.png" width="100%" alt="One overlay shows Claude reading an invoice, Codex editing an expense report and Orca checking a calendar, with Stop all in reach.">
 

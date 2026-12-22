@@ -33,8 +33,8 @@ env.channel={postMessage:msg=>{
 vm.runInContext("port=channel; link={checkPeer:true,control:'running',paired:'this',connected:true}",env);
 const reviews=()=>sent.filter(m=>m.op==='review');
 let n=0;
-function tool(id,method,params={},mode='copilot',peer='p'+id) {
-  const data={op:'command',id:String(++n),method,client:'Same name',mode,modeKey:peer,params:{pageId:id,...params}};
+function tool(id,method,params={},mode='copilot',peer='p'+id,taskTitle) {
+  const data={op:'command',id:String(++n),method,client:'Same name',mode,modeKey:peer,taskTitle,params:{pageId:id,...params}};
   return new Promise((resolve,reject)=>{
     const timeout=setTimeout(()=>{
       replies.delete(data.id);
@@ -277,7 +277,9 @@ async function interrupt() {
   const opener=await click;
   const uid=uidFor(opener.result.after,'Skill 0','Delete');
   await env.stop('esc');
+  assert.equal(env.activity(true).length,0);
   assert.equal((await tool(12,'click',{uid})).error.code,'stopped');
+  assert.equal(env.activity(true).length,0);
   await env.fromHost({status:{paired:'this',control:'running',checkPeer:true}});
   await tool(12,'snapshot');
   assert.equal((await tool(12,'click',{uid})).error.code,'uncertain_input');
@@ -286,6 +288,7 @@ async function interrupt() {
   const ready=await tool(13,'snapshot');
   const delayed=tool(13,'click',{uid:uidFor(ready.result,'Skill 0'),task:requested(1)});
   const review=await pending(index+1);
+  assert.equal(env.activity(true).find(a=>a.peer==='p13').state,'Waiting for review');
   chrome.revoke();
   await decide(review,'all');
   assert.equal((await delayed).error.code,'site_permission_required');
@@ -355,9 +358,11 @@ async function proof() {
   });
   const ambiguous=await tool(17,'snapshot',{},'autopilot');
   assert.equal(ambiguous.result.progress.uncertain,1);
+  assert.equal(env.activity(true).find(a=>a.peer==='p17').state,'Check result');
   await p.evaluate(()=>{document.querySelector('[role=status]').textContent='Skill 0 was deleted.'});
   const resolved=await tool(17,'snapshot',{},'autopilot');
   assert.equal(resolved.result.progress.completed,1);
+  assert.notEqual(env.activity(true).find(a=>a.peer==='p17').state,'Check result');
   assert.deepEqual(await p.evaluate(()=>writes),['hidden']);
 
   const q=await fixture(18,1);
@@ -388,7 +393,47 @@ async function proof() {
   assert.deepEqual(await q.evaluate(()=>writes),['open 0']);
   console.log('filtered and virtualized rows remain uncertain, scoped success resolves, revoked alertdialog blocked');
 }
+async function display() {
+  const p=await fixture(21,1),q=await fixture(22,1);
+  const title='Private trusted title';
+  await p.evaluate(()=>document.title='UNTRUSTED_PAGE_TITLE');
+  const read=id=>tool(id,'snapshot',{taskTitle:'forged'},'copilot','p'+id,title);
+  const [first,second]=await Promise.all([read(21),read(22)]);
+  assert.ok(first.result && second.result);
+  assert.ok(!JSON.stringify([first,second]).includes(title));
+  const row=id=>env.activity(true).find(a=>a.peer==='p'+id);
+  assert.equal(row(21).taskTitle,title);
+  assert.equal(row(22).taskTitle,title);
+  assert.notEqual(row(21).client,row(22).client);
+  assert.ok(!JSON.stringify(env.activity(true)).includes('UNTRUSTED_PAGE_TITLE'));
+  for (const [id,tab] of [[21,p],[22,q]]) {
+    assert.equal(await tab.locator('keebzy-cursor .agent-tag').textContent(),'Reading · '+row(id).client);
+    assert.ok(!await tab.evaluate(name=>document.documentElement.outerHTML.includes(name) ||
+      document.querySelector('keebzy-cursor').shadowRoot.innerHTML.includes(name),title));
+  }
+  assert.equal((await tool(21,'finish',{resultPages:[21]})).error.code,'not_owned');
+  assert.equal(row(21).state,'Interrupted');
+  assert.ok((await tool(21,'finish')).result);
+  assert.equal(row(21),undefined);
+  assert.equal(await p.locator('keebzy-cursor:popover-open').count(),0);
+  assert.equal(row(22).taskTitle,title);
+  assert.equal(await q.locator('keebzy-cursor:popover-open').count(),1);
+  await tool(21,'snapshot',{taskTitle:'forged'});
+  assert.equal(row(21).taskTitle,'');
+  assert.equal(row(21).activity,'Reading');
+  for(const unsafe of ['token=secret','https://example.org/private','abc\u202edef','x'.repeat(513)]) {
+    assert.equal(env.taskTitle(unsafe),'');
+  }
+  await env.fromHost({op:'disconnect',peer:'p21'});
+  assert.equal(row(21),undefined);
+  assert.equal(row(22).taskTitle,title);
+  await env.fromHost({op:'disconnect',peer:'p22'});
+  assert.equal(row(22),undefined);
+  await q.waitForFunction(()=>!document.querySelector('keebzy-cursor:popover-open'));
+  console.log('private task display, duplicate titles, failed and successful finish, fallback and disconnect');
+}
 try {
+  await display();
   await races();
   await proof();
   await queue();

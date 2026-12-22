@@ -533,6 +533,9 @@ struct Server {
     desk_client: String,
     desk_epoch: Option<Value>,
     thread_id: Option<String>,
+    task_title: String,
+    task_open: bool,
+    last_ok: bool,
     desktop: Option<Desktop>,
     desktop_active: bool,
     fresh_browser: bool,
@@ -550,6 +553,17 @@ struct Server {
 }
 
 impl Server {
+    // Lifecycle messages retire presentation only. They never retry or
+    // change a completed tool result, even when the controller is offline.
+    fn retire(&mut self, confirmed: bool) {
+        if self.task_open {
+            if let Some(desk) = &self.desk {
+                let op = if confirmed { "finish" } else { "disconnect" };
+                let _ = desk.signal(&self.desk_client, op, self.thread_id.as_deref());
+            }
+            self.task_open = false;
+        }
+    }
     fn label(&self) -> String {
         self.client
             .clone()
@@ -835,6 +849,7 @@ impl Server {
                         name,
                         observe,
                         &client,
+                        &self.task_title,
                     )
                 })
                 .transpose()?;
@@ -854,6 +869,7 @@ impl Server {
             }
             let command = json!({"op": "command", "id": state::random_hex(16), "method": method, "lease":stamp,
                 "modeKey":self.desk_client,"modeIntegration":crate::policy::integration(),"adapterVersion":env!("CARGO_PKG_VERSION"),
+                "taskTitle":self.task_title,
                 "params": args, "client": client, "reset_observations": self.fresh_browser});
             result = self
                 .bridge
@@ -1116,7 +1132,7 @@ impl Server {
                     .board
                     .clone()
                     .filter(|_| !matches!(name, "resume_control" | "desktop_handoff"));
-                if let Some((board, key)) = &shown {
+                let ready = if let Some((board, key)) = &shown {
                     let desktop = (name == "run_verified" && args.get("window").is_some())
                         || matches!(
                             name,
@@ -1128,10 +1144,23 @@ impl Server {
                                 | "focus_window"
                         )
                         || (matches!(name, "screenshot" | "press_key") && self.desktop_active);
-                    board.begin(key, &self.label(), name, desktop);
-                }
+                    board.begin(key, &self.label(), name, desktop, &self.task_title)
+                } else {
+                    Ok(())
+                };
                 let started = Instant::now();
-                let outcome = self.call(name, &args, cancel);
+                let outcome = ready.and_then(|()| self.call(name, &args, cancel));
+                self.last_ok = outcome
+                    .as_ref()
+                    .is_ok_and(|v| name != "run_verified" || v["ok"] == true)
+                    && !cancel.load(Ordering::Acquire)
+                    && !self.closed.load(Ordering::Acquire);
+                if name != "resume_control" {
+                    self.task_open = true;
+                    if name == "presence_finish" && self.last_ok {
+                        self.retire(true);
+                    }
+                }
                 let elapsed = started.elapsed();
                 // Restrict names to our own inventory. Clients may send arbitrary strings.
                 if installed_tools(&self.routes, self.desk.is_some())
@@ -1150,7 +1179,7 @@ impl Server {
                     );
                 }
                 if let Some((board, key)) = &shown {
-                    board.end(key, &outcome);
+                    board.end(key, &outcome, cancel.load(Ordering::Acquire));
                 }
                 match outcome {
                     Ok(v) => {
@@ -1209,6 +1238,7 @@ struct Lane {
     input: mpsc::SyncSender<Job>,
     closed: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
     worker: thread::JoinHandle<()>,
     last: Instant,
 }
@@ -1219,6 +1249,8 @@ impl Lane {
         let closed = session.closed.clone();
         let busy = Arc::new(AtomicBool::new(false));
         let worker_busy = busy.clone();
+        let completed = Arc::new(AtomicBool::new(false));
+        let explicit_end = completed.clone();
         let worker = thread::spawn(move || {
             for job in jobs {
                 let id = job.msg.get("id").map(Value::to_string);
@@ -1243,20 +1275,31 @@ impl Lane {
                     }
                 }
             }
+            let confirmed = explicit_end.load(Ordering::Acquire) && session.last_ok;
+            session.retire(confirmed);
             if let Some((board, key)) = &session.board {
-                board.close(key);
+                if confirmed {
+                    board.complete(key);
+                } else {
+                    board.close(key);
+                }
             }
         });
         Self {
             input,
             closed,
             busy,
+            completed,
             worker,
             last: Instant::now(),
         }
     }
 
-    fn finish(self) {
+    fn finish(self, confirmed: bool) {
+        self.completed.store(
+            confirmed && !self.busy.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.closed.store(true, Ordering::Release);
         drop(self.input);
         let _ = self.worker.join();
@@ -1287,6 +1330,12 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         desk_client: crate::authority::identifier(),
         desk_epoch: None,
         thread_id: std::env::var("T3CODE_THREAD_ID").ok(),
+        task_title: std::env::var("KEEBZY_TASK_TITLE")
+            .ok()
+            .and_then(|s| state::task_title(&s))
+            .unwrap_or_default(),
+        task_open: false,
+        last_ok: false,
         desktop: None,
         desktop_active: false,
         fresh_browser: false,
@@ -1299,8 +1348,13 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         metrics: Default::default(),
         board: None,
     };
-    let board = (transport.desk.is_none() && transport.root.config()?["profile"] != "managed")
-        .then(|| Arc::new(crate::activity::Board::new(&transport.root, true)));
+    let config = transport.root.config()?;
+    let board = (transport.desk.is_none() && config["profile"] != "managed").then(|| {
+        Arc::new(crate::activity::Board::new(
+            &transport.root,
+            config["desktop_sha256"].is_string() || config["mode"].is_string(),
+        ))
+    });
     let pending: Pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let mut lanes = std::collections::HashMap::<String, Lane>::new();
     // Only client-supplied metadata partitions requests. Never infer an
@@ -1359,7 +1413,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         };
         if ending {
             if let Some(lane) = lanes.remove(key) {
-                lane.finish();
+                lane.finish(true);
             }
             continue;
         }
@@ -1378,7 +1432,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
             .collect();
         for stale in expired {
             if let Some(lane) = lanes.remove(&stale) {
-                lane.finish();
+                lane.finish(false);
             }
         }
         if !lanes.contains_key(key) && lanes.len() >= 16 {
@@ -1401,6 +1455,12 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
                     // Session labels partition the transport. Only the launcher
                     // can bind a thread, never a tool argument or session label.
                     thread_id: transport.thread_id.clone(),
+                    task_title: meta["keebzy.dev/taskTitle"]
+                        .as_str()
+                        .and_then(state::task_title)
+                        .unwrap_or_else(|| transport.task_title.clone()),
+                    task_open: false,
+                    last_ok: false,
                     desktop: None,
                     desktop_active: !transport.routes.iter().any(|r| r == "browser"),
                     fresh_browser: false,
@@ -1451,7 +1511,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         lane.closed.store(true, Ordering::Release);
     }
     for lane in lanes.into_values() {
-        lane.finish();
+        lane.finish(false);
     }
     Ok(())
 }

@@ -1,14 +1,12 @@
 //! What each conversation in this process is doing, published for the owner's
-//! desktop overlay. Agent names, tool actions and page or window titles only:
-//! never URLs, typed values or page text.
+//! desktop overlay. Titles are supplied by the launcher, never tool results.
 use crate::state::{self, Root};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     path::PathBuf,
     sync::Mutex,
-    time::{Duration, Instant},
 };
 
 fn action(tool: &str) -> &'static str {
@@ -36,16 +34,42 @@ struct Entry {
     color: String,
     desktop: bool,
     action: &'static str,
-    target: String,
+    title: String,
+    finishing: bool,
+    outcome: &'static str,
     busy: bool,
     changed_ms: u64,
+}
+
+#[derive(Default)]
+struct Tasks {
+    active: BTreeMap<String, Entry>,
+    // Only IDs and terminal outcomes. Keep no task names after completion.
+    retired: VecDeque<(String, &'static str)>,
+}
+
+impl Tasks {
+    fn retire(&mut self, key: &str, confirmed: bool) {
+        if let Some(entry) = self.active.remove(key) {
+            let reason = match entry.outcome {
+                "failed" | "cancelled" | "uncertain" => entry.outcome,
+                _ if confirmed && !entry.busy => "complete",
+                _ => "disconnected",
+            };
+            self.retired.push_back((key.into(), reason));
+            if self.retired.len() > 32 {
+                self.retired.pop_front();
+            }
+        }
+    }
 }
 
 pub struct Board {
     root: Root,
     file: PathBuf,
     overlay: Option<(Root, String)>,
-    inner: Mutex<(BTreeMap<String, Entry>, Option<Instant>)>,
+    started_ms: u64,
+    inner: Mutex<Tasks>,
 }
 
 impl Board {
@@ -61,12 +85,13 @@ impl Board {
             file: dir.join(format!("{}.json", std::process::id())),
             overlay: overlay
                 .then(|| (root.clone(), format!("Local\\Keebzy.Overlay.{}", &id[..16]))),
-            inner: Mutex::new((BTreeMap::new(), None)),
+            started_ms: state::now_ms(),
+            inner: Mutex::default(),
         };
         if let Some((root, mutex)) = &board.overlay {
             // The MCP process holds a shared installation lock. No exclusive upgrade can be in progress.
             let _ = fs::remove_file(root.state("overlay.shutdown"));
-            board.publish(&BTreeMap::new());
+            let _ = board.publish(&Tasks::default());
             show_overlay(root, mutex);
         }
         board
@@ -110,23 +135,43 @@ impl Board {
         avoid
     }
 
-    pub fn begin(&self, key: &str, label: &str, tool: &str, desktop: bool) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        let avoid = self.avoid_colors(&inner.0, key);
+    pub fn begin(
+        &self,
+        key: &str,
+        label: &str,
+        tool: &str,
+        desktop: bool,
+        title: &str,
+    ) -> Result<(), String> {
+        const LOST: &str =
+            "controller_unavailable: restore Keebzy and observe again. Nothing sent.";
+        if self.root.control().stopped || crate::policy::suspended(&self.root, key) {
+            // Let the normal policy gate report the hold. Never wake or resume a dismissed Stop.
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().map_err(|_| LOST)?;
+        let avoid = self.avoid_colors(&inner.active, key);
         let color = crate::colors::resolve(&self.root, label, &avoid);
-        let entry = inner.0.entry(key.to_owned()).or_insert_with(|| Entry {
+        inner.retired.retain(|(id, _)| id != key);
+        let entry = inner.active.entry(key.to_owned()).or_insert_with(|| Entry {
             label: String::new(),
             color: color.clone(),
             desktop,
             action: "",
-            target: String::new(),
+            title: String::new(),
+            finishing: false,
+            outcome: "",
             busy: false,
             changed_ms: 0,
         });
-        if entry.desktop != desktop {
-            entry.target.clear();
+        entry.finishing = tool == "presence_finish";
+        if !title.trim().is_empty() {
+            entry.title = title
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(160)
+                .collect();
         }
         entry.label = label.to_owned();
         entry.color = color;
@@ -134,49 +179,65 @@ impl Board {
         entry.action = action(tool);
         entry.busy = true;
         entry.changed_ms = state::now_ms();
-        self.publish(&inner.0);
+        self.publish(&inner).map_err(|_| LOST)?;
+        drop(inner);
         if let Some((root, mutex)) = &self.overlay {
-            if inner
-                .1
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(2))
-            {
-                inner.1 = Some(Instant::now());
-                show_overlay(root, mutex);
+            show_overlay(root, mutex);
+            if !crate::desktop::ready_for(root, key) {
+                return Err(LOST.into());
             }
         }
+        Ok(())
     }
 
-    /// Titles come from the result the agent just received; reads that list
-    /// many pages or windows keep the previous target.
-    pub fn end(&self, key: &str, result: &Result<Value, String>) {
+    pub fn end(&self, key: &str, result: &Result<Value, String>, cancelled: bool) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        let Some(entry) = inner.0.get_mut(key) else {
+        let Some(entry) = inner.active.get_mut(key) else {
             return;
         };
-        if let Ok(v) = result {
-            let title = v["after"]["title"].as_str().or_else(|| v["title"].as_str());
-            if let Some(title) = title {
-                entry.target = title.chars().filter(|c| !c.is_control()).take(80).collect();
+        entry.outcome = match result {
+            _ if cancelled => "cancelled",
+            Ok(v) if v["uncertain"] == true => "uncertain",
+            Err(e)
+                if e.contains("interrupted")
+                    || e.contains("uncertain")
+                    || e.contains("Never replay") =>
+            {
+                "uncertain"
             }
-        }
+            _ if entry.outcome == "uncertain" => "uncertain",
+            Err(_) => "failed",
+            Ok(v) if v["ok"] == false || v["error"].is_string() => "failed",
+            _ => "",
+        };
         entry.busy = false;
         entry.changed_ms = state::now_ms();
-        self.publish(&inner.0);
+        if entry.finishing && entry.outcome.is_empty() {
+            inner.retire(key, true);
+        }
+        let _ = self.publish(&inner);
     }
 
     pub fn close(&self, key: &str) {
+        self.retire(key, false);
+    }
+
+    pub fn complete(&self, key: &str) {
+        self.retire(key, true);
+    }
+
+    fn retire(&self, key: &str, confirmed: bool) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.0.remove(key).is_some() {
-            self.publish(&inner.0);
-        }
+        inner.retire(key, confirmed);
+        let _ = self.publish(&inner);
     }
 
-    fn publish(&self, agents: &BTreeMap<String, Entry>) {
-        let agents: Vec<Value> = agents
+    fn publish(&self, tasks: &Tasks) -> std::io::Result<()> {
+        let agents: Vec<Value> = tasks.active
             .iter()
             .map(|(key,e)| {
                 let color = crate::colors::effective_color(&self.root, &e.label)
@@ -184,12 +245,12 @@ impl Board {
                     .unwrap_or_else(|| e.color.clone());
                 json!({"modeKey":key,"modeIntegration":crate::policy::integration(),"label": e.label, "agentKey": crate::colors::key(&e.label), "color": color,
                     "route": if e.desktop {"desktop"} else {"browser"}, "action": e.action,
-                    "target": e.target, "busy": e.busy, "changed_ms": e.changed_ms})
+                    "title": e.title, "busy": e.busy, "outcome": e.outcome, "changed_ms": e.changed_ms})
             })
             .collect();
-        let body = json!({"pid": std::process::id(), "agents": agents}).to_string();
-        // Best effort: the overlay is a view, never a gate for the agent.
-        let _ = state::write_atomic(&self.file, body.as_bytes());
+        let retired: BTreeMap<_, _> = tasks.retired.iter().cloned().collect();
+        let body = json!({"pid": std::process::id(), "started_ms":self.started_ms,"agents": agents,"retired":retired}).to_string();
+        state::write_atomic(&self.file, body.as_bytes())
     }
 }
 
@@ -216,7 +277,23 @@ fn show_overlay(root: &Root, mutex: &str) {
         }
         !h.is_null()
     };
-    if running || !crate::desktop::verified(root) {
+    if running {
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+        let event: Vec<u16> = format!("{mutex}.Wake")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: OpenEventW receives a terminated name, and we own this handle.
+        unsafe {
+            let wake = OpenEventW(EVENT_MODIFY_STATE, 0, event.as_ptr());
+            if !wake.is_null() {
+                SetEvent(wake);
+                CloseHandle(wake);
+            }
+        }
+        return;
+    }
+    if !crate::desktop::verified(root) {
         return;
     }
     // The resident overlay must never inherit the stdio client's pipe handles.
@@ -262,6 +339,54 @@ mod tests {
     use std::{fs, time::Duration};
 
     #[test]
+    fn task_boundaries_distinguish_thinking_completion_failure_and_disconnect() {
+        let root = Root(
+            std::env::temp_dir().join(format!("keebzy-lifecycle-{}", crate::state::random_hex(8))),
+        );
+        let board = Board::new(&root, false);
+        let state = || serde_json::from_slice::<Value>(&fs::read(&board.file).unwrap()).unwrap();
+        let start = |key: &str, tool: &str| {
+            board
+                .begin(key, "Same agent", tool, false, "Named task")
+                .unwrap();
+        };
+        for key in ["a", "b"] {
+            start(key, "list_pages");
+            board.end(key, &Ok(json!({"title":"untrusted page title"})), false);
+        }
+        assert_eq!(state()["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(state()["agents"][0]["busy"], false);
+        assert!(!state().to_string().contains("untrusted"));
+        start("a", "presence_finish");
+        board.end("a", &Ok(json!({})), false);
+        assert_eq!(state()["retired"]["a"], "complete");
+        assert_eq!(state()["agents"][0]["modeKey"], "b");
+        board.close("b");
+        assert_eq!(state()["retired"]["b"], "disconnected");
+        for (key, result, cancelled, reason) in [
+            ("a", Ok(json!({})), true, "cancelled"),
+            ("b", Err("input_busy".into()), false, "failed"),
+            (
+                "c",
+                Ok(json!({"ok":false,"uncertain":true})),
+                false,
+                "uncertain",
+            ),
+            ("d", Ok(json!({})), false, "complete"),
+        ] {
+            start(key, "click");
+            assert!(state()["retired"].get(key).is_none());
+            board.end(key, &result, cancelled);
+            board.complete(key);
+            assert_eq!(state()["retired"][key], reason);
+        }
+        assert!(state()["agents"].as_array().unwrap().is_empty());
+        assert!(!state().to_string().contains("Named task"));
+        drop(board);
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    #[test]
     fn activity_uses_persisted_color_and_publishes_agent_key() {
         let root = Root(
             std::env::temp_dir().join(format!("keebzy-activity-{}", crate::state::random_hex(8))),
@@ -269,20 +394,26 @@ mod tests {
         fs::create_dir_all(root.state("activity")).unwrap();
         let board = Board::new(&root, false);
         let auto = crate::colors::resolve(&root, "Fixture agent", &[]);
-        board.begin("a", "Fixture agent", "list_windows", true);
-        board.end("a", &Ok(json!({"title": "Window"})));
+        board
+            .begin("a", "Fixture agent", "list_windows", true, "Trusted task")
+            .unwrap();
+        board.end("a", &Ok(json!({"title": "Window"})), false);
         let file = root
             .state("activity")
             .join(format!("{}.json", std::process::id()));
         let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(doc["agents"][0]["color"], auto);
+        assert_eq!(doc["agents"][0]["title"], "Trusted task");
+        assert!(!doc.to_string().contains("Window"));
         assert_eq!(
             doc["agents"][0]["agentKey"],
             crate::colors::key("Fixture agent")
         );
         let chosen = if auto == "yellow" { "red" } else { "yellow" };
         crate::colors::set_color(&root, "Fixture agent", chosen).unwrap();
-        board.begin("a", "Fixture agent", "list_windows", true);
+        board
+            .begin("a", "Fixture agent", "list_windows", true, "")
+            .unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(doc["agents"][0]["color"], chosen);
         drop(board);

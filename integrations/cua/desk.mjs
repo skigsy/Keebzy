@@ -249,12 +249,18 @@ export async function pause(route,all=false){
  if(!reply||!['stopped','ok'].includes(reply.result))return check(reply);
  return reply;
 }
-export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task){
+// Descriptive only. A title must never select a thread or widen an approval.
+export function displayTitle(value){
+ if(typeof value!=='string'||value.length>512||/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value)||
+    /:\/\/|\b(?:password|passcode|token|secret|api[_ -]?key)\s*[:=]|\bbearer\s+\S+|(?:sk-|ghp_|github_pat_)[\w-]{12,}|[\w-]{36,}/i.test(value))return '';
+ return Array.from(value.replace(/\s+/gu,' ').trim()).slice(0,120).join('');
+}
+export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task,title){
  const info=classify(name,args,route);
  // Chrome checks the actual focused document immediately before Enter.
  if(route==='Chrome'&&name==='press_key'&&/(^|[+])enter$/i.test(args.key))info.risk='';
  if(!info.risk&&riskHint)info.risk=riskHint;
- const base={route,id,task,action:checkName(name)?name:'tool',...info};
+ const base={route,id,task,title:displayTitle(title)||displayTitle(process.env.KEEBZY_TASK_TITLE),action:checkName(name)?name:'tool',...info};
  if(route==='Cua'&&args.physicalPointer===true)base.physicalPointer=true;
  if(route==='Cua'&&Number.isSafeInteger(args.hwnd)&&Number.isSafeInteger(args.pid)&&args.hwnd>0&&args.pid>0){base.hwnd=args.hwnd;base.pid=args.pid}
  if(route==='Cua'&&args.session?.startsWith?.('tc-'))base.transfer=args.session;
@@ -316,7 +322,7 @@ export function threadMeta(thread){
  const t=thread&&typeof thread==='object'?thread:{};
  const link=typeof t.link==='string'?t.link:'';
  const env=/^https:\/\/app\.t3\.codes\/threads\/([A-Za-z0-9_-]{1,64})\//.exec(link)?.[1];
- const meta={title:typeof t.title==='string'?t.title.slice(0,200):'',question:Number.isSafeInteger(t.pendingRequestCount)&&t.pendingRequestCount>0};
+ const meta={title:displayTitle(t.title),question:Number.isSafeInteger(t.pendingRequestCount)&&t.pendingRequestCount>0};
  if(env)meta.environment=env;
  return meta;
 }
@@ -409,6 +415,10 @@ export class WorkInterval {
   this.onEnd?.();
   return this.send({op:'finish',id:'task',route:this.route});
  }
+ disconnect(){
+  this.clear();
+  return this.send({op:'disconnect',id:'task',route:this.route});
+ }
  async tick(){
   const item=this.waiting;
   if(!item||item.busy)return;
@@ -418,7 +428,8 @@ export class WorkInterval {
    if(age>=20000&&this.now()-item.since>=20000){this.clear();return}
    // Leave the desk's original 20s lease intact when there is no launcher.
    // Once verification goes stale, let the last 8s renewal expire naturally.
-   const op=item.run&&age<=12000?'poll':'status';
+   // Post-call liveness is display-only. It cannot renew input authority.
+   const op=item.run&&age<=12000?'thinking':'status';
    const r=await this.send({op,id:item.id,route:this.route});
    if(this.waiting!==item)return;
    if(!['ok','show'].includes(r?.result)){this.clear();return}

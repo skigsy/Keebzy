@@ -4,7 +4,7 @@ import {spawn,spawnSync} from 'node:child_process';
 import {existsSync,readFileSync} from 'node:fs';
 import {createInterface} from 'node:readline';
 import path from 'node:path';
-import {unpackStep} from './desk.mjs';
+import {unpackStep,displayTitle} from './desk.mjs';
 
 // A page snapshot cannot show Chrome's own notice. This is a diagnostic only.
 // Never turn arbitrary web text, an OK label or a partial tree into authorization.
@@ -205,7 +205,14 @@ export class CuaMotion {
  }
  visual(name,p,options={}){
   const color=['Blue','Teal','Violet'].includes(options.edgeColor)?options.edgeColor:'Gold';
-  const mode=typeof options.source==='string'&&/^[a-z0-9-]{1,24}$/.test(options.source)?color+':'+options.source+(/^#[0-9a-f]{6}$/i.test(options.colorHex)?':'+options.colorHex:''):color;
+  let mode=color;
+  if(typeof options.source==='string'&&/^[a-z0-9-]{1,24}$/.test(options.source)){
+   const hex=/^#[0-9a-f]{6}$/i.test(options.colorHex)?options.colorHex:'';
+   const title=displayTitle(options.taskTitle);
+   mode+=':'+options.source+(hex||title?':'+hex:'');
+   // Renderer stdin is space-delimited. Keep display metadata out of argv and logs.
+   if(title)mode+=':'+Buffer.from(title,'utf8').toString('base64');
+  }
   // Observation can start the frame. UIA work never requires a screenshot.
   if(['list_windows','get_window_state','get_desktop_state'].includes(name))
    return [name==='get_desktop_state'||options.compact?-1:-2,-1,0,0,options.reduced?0:1,240,mode,0];

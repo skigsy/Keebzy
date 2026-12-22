@@ -14,6 +14,7 @@ internal sealed class PresenceWindow : Form {
     const int Layered=0x80000, Transparent=0x20, NoActivate=0x08000000, ToolWindow=0x80;
     readonly bool pointer;
     public event Action<string> Chosen;
+    public event Action ContextRequested;
     public event Action<string> Hovered;
     public float ScaleFactor=1;
     public int Origin,ButtonTop=14;
@@ -65,6 +66,7 @@ internal sealed class PresenceWindow : Form {
         }
         return after;
     }
+    internal bool Healthy {get{return Visible&&IsWindowVisible(Handle)&&(GetWindowLong(Handle,-20)&8)!=0&&Hits.Exists(hit=>hit.action=="stop");}}
     BarHit HitAt(Point client){
         float lx=(client.X+Origin)/ScaleFactor,ly=client.Y/ScaleFactor;
         for(int i=Hits.Count-1;i>=0;i--)if(Hits[i].area.Contains(lx,ly))return Hits[i];
@@ -109,6 +111,7 @@ internal sealed class PresenceWindow : Form {
         if(pressed!=null&&pressed.action=="stop"&&Chosen!=null){pressed=null;Chosen("stop");}
     }
     protected override void OnMouseUp(MouseEventArgs e){
+        if(!pointer&&e.Button==MouseButtons.Right&&ContextRequested!=null&&OwnerInput.Owner()){ContextRequested();return;}
         if(pointer||e.Button!=MouseButtons.Left||Chosen==null)return;
         LastOwner=OwnerInput.Owner();
         if(Hits.Count>0){
@@ -134,14 +137,14 @@ internal sealed class PresenceWindow : Form {
             Hide();
     }
     // Unified layered bar: interactive only inside hits, click-through everywhere else.
-    public void PaintBarA(PresenceWindow unused,Bitmap image,Point location,float scale,System.Collections.Generic.List<BarHit> hits){
+    public void PaintBarA(PresenceWindow unused,Bitmap image,Point location,float scale,System.Collections.Generic.List<BarHit> hits,byte alpha=255){
         PassiveMode=false;
         ScaleFactor=scale;
         Origin=0;
         Hits.Clear();
         if(hits!=null)Hits.AddRange(hits);
         if(unused!=null&&unused.Visible)unused.Hide();
-        PaintAt(image,location);
+        PaintAt(image,location,alpha);
     }
     public void PaintPassiveActions(PresenceWindow title,Bitmap image,Point location,float scale,int hideLeft,int hideRight){
         PassiveMode=true;
@@ -198,14 +201,15 @@ internal sealed class Presence : ApplicationContext {
     internal static readonly Bitmap robot=Asset("orb.png");
     internal static readonly Bitmap orbIdle=Asset("orb-idle.png")??robot,orbPaused=Asset("orb-paused.png")??robot,orbReview=Asset("orb-review.png")??robot;
     internal static Color cursorColor;
+    internal static string cursorTask="";
     internal static Bitmap AgentRing(float scale,float pulse,Source source){
         return Companion(scale,pulse,source,false,false);
     }
     // Keep the real pointer visible for physical input. The virtual arrow uses the same agent color.
-    internal static Bitmap Companion(float scale,float pulse,Source source,bool virtualArrow,bool flip,float idlePhase=0f){
+    internal static Bitmap Companion(float scale,float pulse,Source source,bool virtualArrow,bool flip,float idlePhase=0f,bool above=false){
         var color=cursorColor.IsEmpty?Crew.Get(source).Color:cursorColor;
         int side=(int)Math.Ceiling(144*scale/2)*2;
-        int width=Math.Max(side,2*(int)Math.Ceiling((44+source.name.Length*12)*scale));
+        int width=Math.Max(side,2*(int)Math.Ceiling((String.IsNullOrEmpty(cursorTask)?Math.Min(222,44+source.name.Length*12):222)*scale));
         var image=new Bitmap(width,side,PixelFormat.Format32bppPArgb);
         using(var g=Graphics.FromImage(image)){
             g.SmoothingMode=SmoothingMode.AntiAlias;
@@ -244,7 +248,7 @@ internal sealed class Presence : ApplicationContext {
                 }
                 SleekArrow(g,color,idlePhase,pulse>=0);
                 g.Restore(st);
-                DeskStyle.Badge(g,source,flip?-12:17,16,flip);
+                DeskStyle.Badge(g,source,flip?-12:17,above?-38:16,flip);
             }else{
                 // Tracking the real Windows OS mouse pointer: soft luminous halo, no duplicate arrow.
                 float breathe=idlePhase>0?0.85f+0.15f*(float)Math.Sin(idlePhase*2.6f):1f;
@@ -258,7 +262,7 @@ internal sealed class Presence : ApplicationContext {
                 }
                 using(var rim=new Pen(Color.FromArgb(195,Crew.Mix(color,Color.White,0.35f)),1.6f))
                     g.DrawEllipse(rim,-12,-12,24,24);
-                DeskStyle.Badge(g,source,flip?-12:16,15,flip);
+                DeskStyle.Badge(g,source,flip?-12:16,above?-38:15,flip);
             }
         }
         return image;
@@ -322,7 +326,7 @@ internal sealed class Presence : ApplicationContext {
         }
         return image;
     }
-    static Bitmap Draw(bool pointer,float scale,float pulse,out System.Collections.Generic.List<BarHit> hits){
+    static Bitmap Draw(bool pointer,float scale,float pulse,out System.Collections.Generic.List<BarHit> hits,byte alpha=255){
         hits=null;
         // This renderer role belongs to the Workstation executor, so its source is Muse.
         var source=Sources.Muse==Sources.Unknown?new Source("remote","Remote","Remote agent",DeskStyle.Gold):Sources.Muse;

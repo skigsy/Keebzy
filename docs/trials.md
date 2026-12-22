@@ -1,4 +1,12 @@
-# Windows trials for 0.5.1
+# Windows trials
+
+## 0.5.2
+
+The standard Windows controller kept the same window through a minute of thinking time (928 samples). A second task interrupted dismissal. The controller returned to the tray after work ended, even with the adapter still connected. The test also terminated the controller while an action was waiting. Keebzy withheld the input and restored one controller on a fresh observation.
+
+The managed controller handled 100 client identities and ten waiting reviews. The test checked that dismissing the stopped overlay and restoring it from the tray left Stop in force. Separate fixtures covered successful completion, failure, disconnection and a client crash.
+
+## 0.5.1
 
 These measurements come from a Windows x64 development machine. They describe individual runs, including contention from parallel tests. The inputs were disposable. No account cleanup or real message delivery was involved.
 

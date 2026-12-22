@@ -18,9 +18,9 @@ try {
     const context = await browser.newContext({viewport:{width:382,height:600}, deviceScaleFactor:scale});
     await context.addInitScript(({font,version})=>{
       const status = window.testStatus = {version, managed:true, connected:true, paired:'this',control:'running',defaultMode:'copilot',reviews:[],active:[
-        {client:'Claude', peer:'a', mode:'copilot',modeSource:'default', modeIntegration:'Example',method:'fill_form', target:'New project', pending:true, color:'purple', custom:true},
-        {client:'Codex', method:'snapshot', target:'Solstice budget', pending:true, color:'green'},
-        {client:'Orca', method:'snapshot', target:'Schedule', pending:true, color:'cyan'}
+        {client:'Claude', peer:'a', mode:'copilot',modeSource:'default', modeIntegration:'Example',method:'fill_form', taskTitle:'Prepare the project brief', activity:'Filling', pending:true, color:'purple', custom:true},
+        {client:'Codex', peer:'b', mode:'passenger',modeSource:'session', method:'snapshot', taskTitle:'Review the budget', activity:'Reading', pending:true, color:'green'},
+        {client:'Orca', peer:'c', mode:'copilot',modeSource:'default', method:'snapshot', activity:'Reading', pending:true, color:'cyan'}
       ]};
       window.chrome.runtime = {sendMessage:async msg=>{
         if (msg.type==='status') return structuredClone(status);
@@ -50,6 +50,35 @@ try {
     assert.equal(await p.locator('.swatch[aria-pressed=true]').getAttribute('data-color'),'purple');
     assert.equal(await p.locator('.palette').evaluate(el=>el.offsetHeight<55),true,'palette on one row');
     await save('popup');
+    assert.deepEqual(await p.locator('.agent-info b').allTextContents(),
+      ['Prepare the project brief','Review the budget','Reading']);
+    assert.deepEqual(await p.locator('.agent-info small').allTextContents(),
+      ['Claude · Chrome · Filling','Codex · Chrome · Reading','Orca · Chrome · In progress']);
+    const original=await p.evaluate(()=>structuredClone(testStatus.active));
+    const long='Check the quarterly budget and finalize the spending plan for the engineering team · '+ 'Q4'.repeat(32);
+    await p.evaluate(title=>{
+      testStatus.active[1].taskTitle=title;
+      testStatus.active[2].activity='';
+      return refresh();
+    },long);
+    const row=p.locator('.agent[data-peer=b]');
+    assert.ok((await row.locator('b').textContent()).endsWith('…'));
+    assert.equal(await row.locator('b').getAttribute('title'),long);
+    assert.equal(await p.locator('.agent[data-peer=c] b').textContent(),'Orca');
+    await row.locator('.dot').click();
+    assert.equal(await row.locator('b').textContent(),long);
+    assert.ok(await row.locator('b').evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
+    await save('long-title');
+    await row.locator('select').focus();
+    await p.evaluate(()=>{
+      testStatus.active[0].taskTitle=testStatus.active[1].taskTitle;
+      testStatus.active.unshift(testStatus.active.pop());
+      return refresh();
+    });
+    assert.equal(await p.evaluate(()=>document.activeElement.closest('.agent')?.dataset.peer),'b');
+    assert.equal(await row.locator('.swatch').count(),8);
+    await p.evaluate(active=>{testStatus.active=active;return refresh()},original);
+    await p.locator('.dot').first().click();
     await p.evaluate(()=>{testStatus.scopedPause=true;return refresh()});
     assert.ok(await p.locator('#stop').isVisible());
     await save('mixed');
@@ -87,7 +116,7 @@ try {
     await p.setContent('<body style="margin:0;height:260px;background:#e5ecf6"><input aria-label="Name" style="margin:122px 220px 0;font:16px system-ui;padding:10px 18px;border:1px solid #a5b4cc;border-radius:8px;width:280px" value="New project"></body>');
     await p.addScriptTag({content:source});
     await p.evaluate(()=>{
-      pageAction({kind:'notice', token:'fixture', label:'Claude', activity:'filling', color:'#b689ff', state:'running'});
+      pageAction({kind:'notice', token:'fixture', label:'Filling · Claude', actor:'Claude', color:'#b689ff', state:'running'});
       const uid = pageAction({kind:'snapshot'}).controls[0].uid;
       pageAction({kind:'point',uid});
     });

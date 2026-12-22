@@ -220,9 +220,10 @@ impl Desk {
         name: &str,
         observe: bool,
         label: &str,
+        title: &str,
     ) -> Result<Lease, String> {
         let req = json!({"op":"enter","client":client,"id":identifier(),"route":"Chrome","thread":thread,
-            "action":name,"colorKey":crate::colors::key(label),"observe":observe,"input":!observe});
+            "action":name,"title":title,"colorKey":crate::colors::key(label),"observe":observe,"input":!observe});
         let res = self.send(req.clone())?;
         if !res["source"]
             .as_str()

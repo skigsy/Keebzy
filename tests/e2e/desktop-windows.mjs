@@ -1,5 +1,6 @@
 // Run on an interactive, non-elevated Windows desktop. No real input or approvals.
 // node tests/e2e/desktop-windows.mjs <keebzy.exe> <empty work folder>
+import { guardFixture } from './fixture-lifetime.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, watch, appendFileSync, rmSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { museFixture } from './muse.mjs';
 
 const exe = resolve(process.argv[2]), work = resolve(process.argv[3]);
 mkdirSync(work, { recursive: true });
+await guardFixture(work);
 assert.deepEqual(readdirSync(work), []);
 const root = join(work, 'install');
 const run = (app, args) => spawnSync(app, args, { encoding: 'utf8', windowsHide: true });
@@ -172,17 +174,17 @@ try {
     }
     throw new Error('Visible owner surface did not start');
   };
-  const idle=await readyOverlay();
-  assert.equal(idle.agents,0);
-  if(process.env.KEEBZY_CONTINUITY==='1'){
-    const sample=spawnSync(target,[join(root,'KeebzyDesktop.exe'),'overlay','60500'],{cwd:work,windowsHide:true,timeout:70000});
-    assert.equal(sample.status,0,'visible idle controller changed or disappeared');
-    const [hwnd,frames,ms]=readFileSync(join(work,'continuity.txt'),'utf8').split(' ').map(Number);
-    const later=readOverlay();
-    assert.ok(hwnd===idle.hwnd&&hwnd===later.hwnd&&frames>500&&later.agents===0&&later.heartbeat_ms>idle.heartbeat_ms);
-    console.log('ok  one visible idle HWND across 1, 15 and 60 seconds', {hwnd,frames,ms});
-  }
-  await openFixture();
+  const waitOverlay=async (condition,description)=>{
+    for(let i=0;i<120;i++){
+      const state=readOverlay();
+      if(state?.hwnd&&Math.abs(Date.now()-state.heartbeat_ms)<4000&&condition(state))return state;
+      await sleep(40);
+    }
+    throw Error('Missing controller state: '+description+' ('+readOverlay()?.phase+')');
+  };
+  const closeLane=session=>mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/keebzy/session_closed',
+    params:{_meta:{'keebzy.dev/session':session}}})+'\n');
+  const idle=await waitOverlay(o=>o.hidden&&!o.visible&&!o.agents,'tray only');
   mcp = spawn(info.mcp.command, info.mcp.args, { windowsHide: true, env: { ...process.env, KEEBZY_TEST_DESKTOP_MODE: '' } });
   createInterface({ input: mcp.stdout }).on('line', line => {
     const msg = JSON.parse(line);
@@ -193,6 +195,32 @@ try {
   assert.match(init.instructions, /list_windows/);
   assert.deepEqual((await request('tools/list', {})).tools.map(t => t.name),
     ['list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'clipboard_write', 'focus_window', 'screenshot', 'press_key', 'resume_control', 'run_verified']);
+  assert.ok(readOverlay().hidden,'negotiating a transport must not wake activity');
+  await call('wake','list_windows');
+  const live=await waitOverlay(o=>o.visible&&o.agents===1,'first lane');
+  assert.equal(live.hwnd,idle.hwnd);
+  if(process.env.KEEBZY_CONTINUITY==='1'){
+    const sample=spawnSync(target,[join(root,'KeebzyDesktop.exe'),'overlay','60500'],{cwd:work,windowsHide:true,timeout:70000});
+    assert.equal(sample.status,0,'thinking controller changed or disappeared');
+    const [hwnd,frames,ms]=readFileSync(join(work,'continuity.txt'),'utf8').split(' ').map(Number);
+    const later=readOverlay();
+    assert.ok(hwnd===idle.hwnd&&hwnd===later.hwnd&&frames>500&&later.agents===1&&later.heartbeat_ms>live.heartbeat_ms);
+    console.log('ok  one visible thinking HWND across 1, 15 and 60 seconds', {hwnd,frames,ms});
+  }
+  await call('parallel','list_windows');
+  await waitOverlay(o=>o.visible&&o.agents===2,'two lanes');
+  closeLane('parallel');
+  await waitOverlay(o=>o.visible&&o.agents===1&&o.hwnd===idle.hwnd,'remaining lane');
+  closeLane('wake');
+  await waitOverlay(o=>o.phase==='All done'&&o.visible,'confirmed completion');
+  await call('interrupt-fade','list_windows');
+  await sleep(1250);
+  assert.ok(readOverlay().visible&&readOverlay().hwnd===idle.hwnd&&readOverlay().agents===1);
+  closeLane('interrupt-fade');
+  await waitOverlay(o=>o.phase==='All done'&&o.visible,'final completion');
+  await waitOverlay(o=>o.hidden&&!o.visible&&!o.agents&&o.hwnd===idle.hwnd,'same controller back in tray');
+  console.log('ok  sleeping adapter, overlapping tasks, cancelled dismissal and return to tray');
+  await openFixture();
   await call('a', 'list_pages', {}, /Unknown tool/);
   const [a, b] = await Promise.all([find('a'), find('b')]);
   assert.match(run(exe, ['remove', '--root', root]).stderr, /still in use/);

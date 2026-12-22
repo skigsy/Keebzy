@@ -1,4 +1,5 @@
 // Synthetic loopback-only MCP trials. Output contains timings and checks, never UI data.
+import { guardFixture } from './fixture-lifetime.mjs';
 import {editorAssets,editorTrial} from './editors.mjs';
 import {grantedFixture} from './fixture-extension.mjs';
 import assert from 'node:assert/strict';
@@ -18,6 +19,7 @@ assert.ok(binary&&folder&&['single','verified'].includes(variant));
 assert.ok(Number.isInteger(+rounds)&&+rounds>0&&+rounds<=30);
 const exe=resolve(binary),work=resolve(folder),root=join(work,'install');
 mkdirSync(work,{recursive:true});
+await guardFixture(work);
 assert.deepEqual(readdirSync(work),[]);
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const host='keebzy_trials_'+randomBytes(6).toString('hex');

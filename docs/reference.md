@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.1. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.2. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -89,6 +89,8 @@ If your integration shares a process across conversations, pass a stable opaque 
 ```
 
 Use distinct IDs of 1–128 UTF-8 bytes without surrounding whitespace or control characters. Never use credentials as IDs. The client label is optional and set on the first call. Labels are for display and local audit records. Send `notifications/keebzy/session_closed` with the same metadata when done. Each process accepts 16 conversations. Requests run in order within one conversation and independently between conversations. Without an ID all calls on a shared process belong to a single conversation. Use separate processes if the client cannot supply IDs.
+
+To show a task name above the client name, pass `keebzy.dev/taskTitle` in `_meta` or set `KEEBZY_TASK_TITLE` for a dedicated process. Use a short, non-sensitive label. The controller can also use a linked thread’s title. A title never selects a session, authorizes an action or changes a tab group. Web pages only see a generic activity label and the agent name on the cursor.
 
 Each connection gets its own tabs, grouped under its name in its own color. The first time an agent appears, Keebzy gives it a random color from the eight usable Chrome tab-group colors, preferring a color no other agent working at the same time is using. The automatic color and any color you choose are stored locally under `state/colors` and keep the same agent the same color across reconnects, restarts and upgrades, in the tab strip, the popup and the agents overlay. To change a color, open the Keebzy popup and click the colored dot next to an agent, then pick one of the colors or **Auto** to return to its automatic color. In the desktop overlay, expand the list and click an agent row to use the same palette. Two clients with the same name get distinct labels. Only the opener can close a tab. When the connection ends, its tabs stay open as ordinary tabs and its pending approvals close. If the opener disconnects or the native host restarts, those tabs become reclaimable for ten minutes: another connection can take a fresh snapshot and then close one. Standard MCP `notifications/cancelled` cancels the request and closes any approval it was waiting on; no late action is sent.
 
@@ -196,13 +198,13 @@ A candidate means several ordinary fields were visible before a fill, a click le
 
 ## While it works
 
-![Persistent Windows controller](media/desk.png)
+![Windows activity controller](media/desk.png)
 
 ![Active agents and color choices](media/agent-colors.png)
 
 
 - The Chrome cursor and label belong to that tab. Use the extension popup for pairing, site access and activity.
-- The floating controller remains visible even with no active agent. Choose a face to find its row, open the gold badge for a pending decision or expand the roster to change an agent’s color. Chrome tab groups use the nearest supported color from a smaller palette.
+- One floating controller stays on screen while agents work. It fades out when the last task ends. A client can stay connected without keeping it open. Right-click the capsule or roster to move it, open settings or stop all work and close it. Closing a stopped overlay leaves Stop in force. Restore it from the tray and choose **Resume** when you’re ready. Choose a face to find its row, open the gold badge for a pending decision or expand the roster to change an agent’s color. Chrome tab groups use the nearest supported color from a smaller palette.
 - **Stop all** or **Esc** interrupts work. Holds survive restarts. A sent action can still finish. Check its effect before continuing.
 - **Resume** on the controller lets agents continue. Standard installs also offer Resume in the popup. An agent can also call `resume_control` when you ask it to. Either way it must observe the active route again before acting.
 - Copilot reviews recognized payment controls and submissions. Check the site and amount before deciding. Labels and form metadata vary across sites and languages.

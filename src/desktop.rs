@@ -159,6 +159,45 @@ pub fn ready(root: &Root) -> bool {
     true
 }
 
+/// A tray-only process, a retiring capsule, or another task's presentation
+/// does not acknowledge the newly published lane.
+pub fn ready_for(root: &Root, key: &str) -> bool {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let report = overlay(root);
+        if report["visible"] == true && report["colors"][key].is_number() && visible(root) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn cursor_title(root: &Root, key: &Value) -> String {
+    let file = root
+        .state("activity")
+        .join(format!("{}.json", std::process::id()));
+    let doc: Value = fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    doc["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["modeKey"] == *key)
+        .and_then(|a| {
+            a["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .or_else(|| a["action"].as_str())
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
 pub struct Desktop {
     monitor: crate::peer::Monitor,
     observed_revision: Option<u64>,
@@ -252,7 +291,7 @@ impl Desktop {
             }
         }
         let request = json!({"mode":policy["mode"],"modeKey":policy["modeKey"],"modeIntegration":policy["modeIntegration"],"modeRevision":policy["modeRevision"],"modeSource":policy["modeSource"],"client":client,"op":name,"args":args,"epoch":epoch,
-            "color":crate::colors::effective_color(root,client),
+            "title":cursor_title(root,&policy["modeKey"]),"color":crate::colors::effective_color(root,client),
             "check_peer":self.monitor.enabled(),"protected":self.protected});
         let uncertain = if input {
             "desktop_interrupted: check the window. An action may have happened. Never replay it."

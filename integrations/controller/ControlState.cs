@@ -15,6 +15,7 @@ using System.Text.RegularExpressions;
 internal sealed class ControlRequest {
     public string op, client, route, action, site, risk, id, thread;
     internal int caller;
+    internal long callerStarted;
     public string[] sites {get;set;}
     public string colorKey {get;set;}
     internal string inventory,modeKey,modeIntegration;
@@ -39,7 +40,10 @@ internal sealed class Work {
     internal string colorKey;
     internal ControlRequest grant;
     internal long activity;
-    internal bool completed;
+    internal bool completed,lost;
+    internal int caller;
+    internal long callerStarted;
+    internal string title="",outcome="",turn;
     internal ModePolicy policy;
     internal string modeKey,modeIntegration;
     public string client, route, action, id, subject, risk, thread;
@@ -52,7 +56,7 @@ internal sealed class Work {
     public string Label {get {return route+"   /   "+(active?action:"Waiting for next step");}}
 }
 internal sealed class Preferences {
-    public bool reducedMotion, quiet, ask, compact;
+    public bool reducedMotion, quiet, ask, compact,bottom;
     public bool transfers=true,randomize=true,minimal;
     public string monitor;
     public string color="Gold";
@@ -79,9 +83,43 @@ internal sealed class SessionHolds {
     }
 }
 internal sealed class ThreadMeta {
-    internal string title="",environment="";
+    internal string title="",environment="",turn;
     internal bool question;
     internal long at;
+}
+// A presentation state machine only. A hidden view never clears a hold or
+// admits a request. Timings use the desk's monotonic clock.
+internal sealed class OverlayFlow {
+    internal bool hidden=true,manual,closedHold,fold;
+    internal long endAt=-1;
+    internal string caption="";
+    internal byte opacity=255;
+    internal int lift;
+    bool hadTasks;
+    internal void Restore(){closedHold=false;manual=true;hidden=false;Reset();}
+    internal void Close(bool held){closedHold=held;manual=false;hidden=true;hadTasks=false;Reset();}
+    void Reset(){fold=false;endAt=-1;caption="";opacity=255;lift=0;}
+    internal void Step(long now,bool work,bool held,bool expanded,bool reduced,string result){
+        if(!held)closedHold=false;
+        if(closedHold){hidden=true;return;}
+        if(work||held){
+            hadTasks=work;manual=false;hidden=false;Reset();return;
+        }
+        if(hadTasks){
+            hadTasks=false;
+            endAt=now+(expanded&&!reduced?140:0);
+            caption=String.IsNullOrEmpty(result)?"Task ended":result;
+        }
+        if(endAt<0){hidden=!manual;return;}
+        fold=now<endAt&&!reduced;
+        long elapsed=now-endAt;
+        if(elapsed<(reduced?940:1080)){
+            float t=Math.Max(0,elapsed-940)/140f;
+            opacity=(byte)Math.Max(1,255-(int)Math.Round(t*255));lift=(int)Math.Round(6*t);
+            return;
+        }
+        Close(false);
+    }
 }
 internal sealed class ControlState {
     internal readonly string root;
@@ -106,6 +144,7 @@ internal sealed class ControlState {
     internal SessionHolds scoped=new SessionHolds();
     internal Preferences settings;
     internal Source pendingSource;
+    internal string outcome="Task ended";
     internal string hold="", note="Ready", pending="", show="", deciding="", pendingAction="", pendingRisk="";
     // Key of the one request allowed to move the real pointer or send keys.
     internal string seat;
@@ -399,6 +438,75 @@ internal sealed class ControlState {
         CancelReviews(null);scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();
         released.Clear();observeFirst.Add("*");hold="";jobs.Clear();firstSeen.Clear();note=reason;Change();
     }
+    // Explicit terminal results are distinct from retirement of stale
+    // display records. Neither an open socket nor time alone proves success.
+    internal static string TaskTitle(string text){
+        text=Clean(text,120);
+        if(Regex.IsMatch(text,@"(?i)(?:https?://|[a-z]+://|\b(?:bearer|password|passcode|api[_ -]?key|secret|token)\s*[:= ]\s*\S+|[a-z0-9_-]{36,})"))return "";
+        return text;
+    }
+    internal void ReconcileThread(string thread,ThreadMeta current,long started){
+        var prev=Meta(thread);
+        if(current==null||(prev!=null&&prev.at>started))return;
+        current.at=Now;
+        if(current.title==""&&prev!=null)current.title=prev.title;
+        threads[thread]=current;
+        foreach(var j in jobs.Values.Where(w=>w.source==Sources.T3&&ThreadOf(w.client)==thread&&!w.active&&!w.lost&&w.activity>=0).ToList()){
+            if(current.turn!=null&&(j.turn==null||current.turn==j.turn)){j.turn=current.turn;j.until=Now+20000;}
+            else if(j.turn!=null&&current.turn!=j.turn&&!current.question){
+                CancelReviews(j.client);
+                Retire(j,"Task ended");
+            }else if(current.question)j.until=Now+20000;
+        }
+        Forget();Change(false);
+    }
+    internal string Title(string client,Source source){
+        var meta=source==Sources.T3&&source!=Sources.Unknown?Meta(ThreadOf(client)):null;
+        if(meta!=null&&meta.title!="")return meta.title;
+        return jobs.Values.Where(j=>j.client==client&&j.source==source&&j.title!="").Select(j=>j.title).FirstOrDefault()??"";
+    }
+    internal bool ConfirmedStop(){
+        try{return hold=="stopped"&&valid&&seat==null&&!jobs.Values.Any(j=>j.active)&&waiting.Count==0&&
+            File.ReadAllText(FileName("hold")).Trim()=="stopped"&&File.ReadAllText(FileName("observe")).Trim()=="1";}
+        catch{return false;}
+    }
+    internal bool Running {get{return hold==""&&(waiting.Count>0||contenders.Count>0||jobs.Values.Any(j=>!IsStopped(j.client,j.route)));}}
+    internal bool StopAndClose(){
+        if(hold==""&&!scoped.Empty&&!Running){
+            // A scoped pause must not silently become a global Stop.
+            try{
+                var json=new JavaScriptSerializer();
+                var disk=json.Deserialize<SessionHolds>(File.ReadAllText(FileName("sessions.json")));
+                if(valid&&seat==null&&disk!=null&&disk.all==scoped.all&&disk.clients.SequenceEqual(scoped.clients)&&
+                    disk.units.SequenceEqual(scoped.units)&&disk.allowed.SequenceEqual(scoped.allowed)&&disk.sources.SequenceEqual(scoped.sources))return true;
+            }catch{}
+            note="Pause could not be verified";Change(false);return false;
+        }
+        if(!ConfirmedStop()){
+            if(hold=="")Hold("stopped");
+            if(!ConfirmedStop()){note="Stop could not be verified";Change(false);return false;}
+        }
+        return true;
+    }
+    long nextReconcile;
+    static bool Gone(Work j){
+        if(j.caller<=0||j.callerStarted==0)return false;
+        long born;string image;
+        return !Sources.Describe((uint)j.caller,out image,out born)||j.callerStarted!=born;
+    }
+    void Retire(Work j,string reason){
+        jobs.Remove(j.Key);
+        string result=j.outcome!=""?j.outcome:reason;
+        if(outcome!="Check result"&&(result!="All done"||outcome=="Task ended"||outcome=="All done"))outcome=result;
+    }
+    void Lose(Work j){
+        j.lost=true;
+        if(j.active){
+            // Retain the seat until the native dispatch drains or expires.
+            j.outcome=j.input?"Check result":"Interrupted";
+            j.activity=-Math.Abs(j.activity);
+        }else Retire(j,"Disconnected");
+    }
     internal void Expire(long now){
         ReconcileStop();
         foreach(var w in waiting.Values)w.until=now+8000;
@@ -406,13 +514,23 @@ internal sealed class ControlState {
         // The approval dialog pumps timer ticks. Dropping an unrelated waiting
         // row must refresh the roster without revoking the pending decision.
         bool dirty=false,invalidate=false;
+        if(now>=nextReconcile){
+            nextReconcile=now+1800;
+            foreach(var j in jobs.Values.Concat(grants.Values).Distinct().Where(w=>!w.lost&&Gone(w)).ToList()){
+                CancelReviews(j.client);
+                if(jobs.ContainsKey(j.Key))Lose(j);
+                dirty=true;
+            }
+        }
         foreach(var k in jobs.Where(x=>x.Value.until<now).Select(x=>x.Key).ToList()){
             invalidate|=jobs[k].active||k==deciding;
-            jobs.Remove(k);dirty=true;
+            var j=jobs[k];
+            Retire(j,j.active?(j.input?"Check result":"Interrupted"):"Session idle");
+            dirty=true;
         }
         foreach(var k in contenders.Where(x=>x.Value.until<now).Select(x=>x.Key).ToList()){
             invalidate|=k==deciding;
-            contenders.Remove(k);dirty=true;
+            contenders.Remove(k);outcome="Interrupted";dirty=true;
         }
         if(seat!=null&&!jobs.ContainsKey(seat)){seat=null;dirty=invalidate=true;}
         if(dirty){Forget();if(hold=="")note="Activity expired";Change(invalidate);}
@@ -461,7 +579,9 @@ internal sealed class ControlState {
                 string env=r.environment!=null&&Regex.IsMatch(r.environment,"^[A-Za-z0-9_-]{1,64}$")?r.environment:"";
                 string id=thread.ToString("D");
                 if(threads.Count>=256&&!threads.ContainsKey(id))threads.Remove(threads.OrderBy(x=>x.Value.at).First().Key);
-                threads[id]=new ThreadMeta{title=Clean(r.title,120),environment=env,question=r.question,at=now};
+                var old=Meta(id);
+                string title=TaskTitle(r.title);
+                threads[id]=new ThreadMeta{title=title==""&&old!=null?old.title:title,environment=env,question=r.question,at=now,turn=r.turn};
                 Change();
             }
         }
@@ -718,6 +838,7 @@ internal sealed class ControlState {
         internal string browser,desktop,thread,epoch;
         internal long until,created;
         internal int caller;
+    internal long callerStarted;
     }
     readonly Dictionary<string,Handoff> offers=new Dictionary<string,Handoff>();
     bool Live(Handoff offer){
@@ -784,6 +905,7 @@ internal sealed class ControlState {
             jobs.Remove(key);Change();return "withdrawn";
         }
         if(r.op=="cancel"&&source!=Sources.Unknown){
+            if(item!=null&&item.active)item.outcome=item.input?"Check result":"Interrupted";
             if(deciding==key){Change();return "withdrawn";}
             contenders.Remove(key);
             return "ok";
@@ -857,16 +979,28 @@ internal sealed class ControlState {
         if(r.route=="Desktop"&&(item==null||!item.active)&&(r.op=="leave"||r.op=="failed")){
             contenders.Remove(key);if(seat==key)seat=null;return "ok";
         }
-        if(r.op=="finish"){
-            foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList()){
-                jobs[k].completed=true;jobs[k].until=Now+480;
+        if(r.op=="thinking"){
+            // A launcher heartbeat extends only a completed tool's display.
+            // Never renew an active input lease, alter policy or clear a hold.
+            if(item==null||item.active||item.lost||item.source!=source||source==Sources.Unknown||item.route!=r.route||
+                item.caller!=r.caller||item.callerStarted!=r.callerStarted||item.until<Now)return "expired";
+            item.until=Now+20000;
+            string title=TaskTitle(r.title);
+            if(title!=""&&title!=item.title){item.title=title;Change(false);}
+            return "ok";
+        }
+        if(r.op=="finish"||r.op=="disconnect"){
+            if(source==Sources.Unknown)return "unattributed_source";
+            var ended=jobs.Values.Where(j=>j.client==r.client&&j.route==r.route&&j.source==source).ToList();
+            if(r.op=="disconnect")CancelReviews(r.client);
+            foreach(var j in ended){
+                if(r.op=="disconnect")Lose(j);
+                else if(!j.active)Retire(j,"All done");
             }
             foreach(string k in contenders.Keys.Where(k=>k.StartsWith(r.client+".",StringComparison.Ordinal)).ToList())contenders.Remove(k);
             if(seat!=null&&!jobs.ContainsKey(seat))seat=null;
             Forget();
-            note=r.route+" work finished";Change();
-            // T3 already reports chat completion. Keep attention and stop alerts.
-            if(r.route!="Chrome"&&notify!=null)notify(note);
+            if(ended.Count>0){note=outcome;Change(false);}
             return "ok";
         }
         if(r.op=="offer")return Transfer(r,source,item);
@@ -889,19 +1023,21 @@ internal sealed class ControlState {
             if(seat==key)seat=null;
             if(item==null){Forget();Change();return "expired";}
             if(item.transfer!=null&&item.action=="end session")offers.Remove(item.transfer);
+            if((r.op=="failed"||item.lost)&&item.outcome=="")item.outcome=item.input?"Check result":"Failed";
             item.active=false;item.input=false;item.until=Now+20000;
-            if(r.op=="failed")item.activity=-Math.Abs(item.activity);
+            if(r.op=="failed"||item.lost){item.activity=-Math.Abs(item.activity);item.until=Now+2500;}
             // The adapter withholds the response until the final desk check.
             if(r.op=="leave"&&item.fullDisplay&&privateDesktop()){
                 jobs.Remove(key);Forget();Change();return "sensitive_desktop";
             }
+            if(r.op=="leave"&&item.lost){Change();return "expired";}
             if(r.op=="leave"&&Revoked(item)){Change();return "permission_revoked";}
             if(r.op=="leave"&&r.observe&&!Changed(item.policy,policy))released.Add(r.client);
             if(r.op=="failed"){note="Action needs attention";if(notify!=null)notify(note);}
             Change();return "ok";
         }
         if(r.op=="poll"||r.op=="witness"){
-            if(item==null||!item.active||item.route!=r.route||item.until<Now)return "expired";
+            if(item==null||item.lost||!item.active||item.route!=r.route||item.until<Now)return "expired";
             if(r.op=="witness"&&(source==Sources.Unknown||r.route!="Chrome"))return "unattributed_source";
             if(item.input&&Peer!=""){RevokeForPeer();return "peer_control";}
             if(item.active&&item.fullDisplay&&privateDesktop())return "sensitive_desktop";
@@ -941,7 +1077,7 @@ internal sealed class ControlState {
         }
         if((r.op!="enter"&&r.op!="target")||!Safe(r.action))return "invalid_request";
         if((observeFirst.Contains("*")||observeFirst.Contains(r.client))&&!released.Contains(r.client)&&!r.observe)return "observe_first";
-        if(r.op=="target"&&(item==null||!item.active||item.until<Now))return "expired";
+        if(r.op=="target"&&(item==null||item.lost||!item.active||item.until<Now))return "expired";
         string subject;
         if(r.hwnd!=0){
             string status=WindowIdentity(r.hwnd,r.pid,out subject);
@@ -963,6 +1099,13 @@ internal sealed class ControlState {
         if(r.op=="target"&&item!=null&&item.route!=r.route)return "unattributed_source";
         if(item==null)item=new Work{client=r.client,route=r.route,id=r.id,thread=r.thread};
         item.source=source;
+        if(r.op=="enter"){
+            item.caller=r.caller;item.callerStarted=r.callerStarted;item.lost=false;item.outcome="";
+            var meta=source==Sources.T3?Meta(ThreadOf(r.client)):null;
+            item.turn=meta==null?null:meta.turn;
+            item.title=TaskTitle(r.title);
+            if(item.title=="")item.title=Title(r.client,source);
+        }
         item.modeKey=r.modeKey;item.modeIntegration=r.modeIntegration;item.policy=policy;
         item.completed=false;item.activity=++sequence;
         if(r.route=="Chrome"&&r.colorKey!=null&&Regex.IsMatch(r.colorKey,@"\A[a-f0-9]{64}\z"))item.colorKey=r.colorKey;
@@ -997,6 +1140,7 @@ internal sealed class ControlState {
         item.active=true;item.input=r.input;item.until=Now+Math.Max(8000,r.route=="Desktop"?125000:8000);
         item.seq=FirstSeen(r.client);
         AdmitGrant(r,item);
+        if(jobs.Count==0)this.outcome="Task ended";
         jobs[key]=item;note=item.Label;Change();return hold==""?"ok":hold;
     }
 }
