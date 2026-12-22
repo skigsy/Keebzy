@@ -334,7 +334,7 @@ export function launcherThread(id){
  if(checkName(id))return true;
  const parts=id.split(':');
  return parts.length===4&&parts[0]==='thread'&&parts[1]==='project'&&
-  launcherUuid.test(parts[2])&&launcherUuid.test(parts[3]);
+  launcherUuid.test(parts[2].replace(/^mcp%3A/i,''))&&launcherUuid.test(parts[3]);
 }
 // Query only the launcher-provided thread. Never derive an owner from foreground focus.
 export async function currentTurn(){
@@ -342,8 +342,8 @@ export async function currentTurn(){
  const cli=launcherPath();
  if(!launcherThread(thread)||!cli||!existsSync(cli)||!installed)return;
  try{
-  const env={...process.env,KEEBZY_T3_LAUNCHER:cli};
-  const command='""%KEEBZY_T3_LAUNCHER%" thread show '+thread+' --messages 0 --json"';
+  const env={...process.env,KEEBZY_T3_LAUNCHER:cli,KEEBZY_T3_THREAD:thread};
+  const command='""%KEEBZY_T3_LAUNCHER%" thread show "%KEEBZY_T3_THREAD%" --messages 0 --json"';
   const {stdout}=await run(process.env.ComSpec||'cmd.exe',['/d','/v:off','/s','/c',command],{windowsHide:true,windowsVerbatimArguments:true,timeout:4000,maxBuffer:65536,env,cwd:root});
   const r=JSON.parse(stdout);
   if(r.thread?.threadId===thread&&r.messages?.length===0){

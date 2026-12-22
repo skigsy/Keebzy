@@ -8,7 +8,7 @@
 
 [**Try the simulation**](https://skigsy.github.io/Keebzy/#try) · [**Windows download and permissions**](#install-on-windows) · [Manual](docs/reference.md)
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.5
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.6
 
 </div>
 
@@ -35,9 +35,9 @@ Codex can keep working in its own tab. The shared bar shows which agent is doing
 
 ## Install on Windows
 
-[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/download/v0.5.5/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/tag/v0.5.5) · [Build from source](docs/reference.md#start-with-an-agent)
+[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/download/v0.5.6/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/tag/v0.5.6) · [Build from source](docs/reference.md#start-with-an-agent)
 
-The v0.5.5 installer is unsigned. Review the [source for this release](https://github.com/skigsy/Keebzy/tree/v0.5.5) and the permissions below before deciding whether to run it.
+The v0.5.6 installer is unsigned. Review the [source for this release](https://github.com/skigsy/Keebzy/tree/v0.5.6) and the permissions below before deciding whether to run it.
 
 1. Choose browser control, desktop control or both. Use an AI app with local MCP support. Desktop control needs an interactive, non-elevated Windows session.
 2. For Chrome, use a profile you choose. Enable Developer Mode, load the unpacked extension and pair it. Chrome requires debugger permission at install time. Ordinary actions use extension APIs. [Read about trusted actions and screenshots](docs/reference.md).

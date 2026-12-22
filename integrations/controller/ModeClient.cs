@@ -271,13 +271,21 @@ internal static class ModeClient {
                 value=clean[0];
             }
             var targetArgs=clean.Skip(value==null?0:1).ToArray();
-            Guid thread;
             if(targetArgs.Length==0){
-                if(managed&&Guid.TryParseExact(Environment.GetEnvironmentVariable("T3CODE_THREAD_ID"),"D",out thread))
-                    targetArgs=new[]{"session","t3:"+thread.ToString("D")};
+                string launcher=Environment.GetEnvironmentVariable("T3CODE_THREAD_ID");
+                if(managed&&launcher!=null){
+                    string thread=ModePolicy.ThreadKey(launcher);
+                    if(thread==null)throw new ArgumentException();
+                    targetArgs=new[]{"session","t3:"+thread};
+                }
                 else if(value!="inherit")targetArgs=new[]{"default"};
             }
             if(targetArgs.Length==1&&targetArgs[0]=="default"&&value!="inherit")targetArgs=new[]{"default","-"};
+            else if(managed&&targetArgs.Length==2&&targetArgs[0]=="session"&&targetArgs[1].StartsWith("t3:",StringComparison.Ordinal)){
+                string thread=ModePolicy.ThreadKey(targetArgs[1].Substring(3));
+                if(thread==null)throw new ArgumentException();
+                targetArgs[1]="t3:"+thread;
+            }
             else if(targetArgs.Length!=2||(targetArgs[0]!="integration"&&targetArgs[0]!="session")||
                 !Regex.IsMatch(targetArgs[1],@"\A[a-zA-Z0-9][a-zA-Z0-9:_. -]{0,100}\z")||targetArgs[1]!=targetArgs[1].Trim())
                 throw new ArgumentException();

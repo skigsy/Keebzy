@@ -26,6 +26,18 @@ fn is_uuid(text: &str) -> bool {
             .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
+fn launcher_key(text: &str) -> Option<String> {
+    if is_uuid(text) {
+        return Some(format!("t3:{}", text.to_ascii_lowercase()));
+    }
+    let lower = text.to_ascii_lowercase();
+    let (project, thread) = lower
+        .strip_prefix("thread:project:mcp%3a")?
+        .split_once(':')?;
+    (is_uuid(project) && is_uuid(thread))
+        .then(|| format!("t3:thread:project:mcp%3A{project}:{thread}"))
+}
+
 fn valid_scope_id(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 101
@@ -76,8 +88,10 @@ fn resolve_scope(
 ) -> Result<(String, String), String> {
     let parts: Vec<String> = if args.is_empty() {
         if managed {
-            if let Some(tid) = thread_env.filter(|t| is_uuid(t)) {
-                vec!["session".into(), format!("t3:{}", tid.to_ascii_lowercase())]
+            if let Some(tid) = thread_env {
+                let key = launcher_key(tid)
+                    .ok_or("Unknown launcher identity. Supply an explicit scope.")?;
+                vec!["session".into(), key]
             } else if value != Some("inherit") {
                 vec!["default".into()]
             } else {
@@ -95,6 +109,10 @@ fn resolve_scope(
     match parts.as_slice() {
         [only] if only == "default" && value != Some("inherit") => {
             Ok(("default".into(), "-".into()))
+        }
+        [layer, key] if managed && layer == "session" && key.starts_with("t3:") => {
+            let session = launcher_key(&key[3..]).ok_or("Invalid T3 session.")?;
+            Ok((layer.clone(), session))
         }
         [layer, key] if (layer == "integration" || layer == "session") && valid_scope_id(key) => {
             Ok((layer.clone(), key.clone()))
@@ -605,6 +623,27 @@ mod tests {
         }
         fs::write(root.join(state::CONFIG), cfg.to_string()).unwrap();
         root
+    }
+
+    #[test]
+    fn managed_mode_never_widens_invalid_launcher_scope() {
+        let id = "thread:project:mcp%3A11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222";
+        let key = format!("t3:{id}");
+        for value in [None, Some("autopilot"), Some("inherit")] {
+            let scoped = resolve_scope(&[], true, value, Some(id)).unwrap();
+            assert_eq!(scoped, ("session".to_owned(), key.clone()));
+            let args = ["session".into(), key.clone()];
+            assert_eq!(resolve_scope(&args, true, value, None).unwrap(), scoped);
+        }
+        for bad in [
+            "",
+            "unknown",
+            &format!("{id}:extra"),
+            &id.replace("%3A", "%20"),
+        ] {
+            assert!(resolve_scope(&[], true, Some("autopilot"), Some(bad)).is_err());
+        }
+        assert_eq!(resolve_scope(&[], true, None, None).unwrap().0, "default");
     }
 
     #[test]

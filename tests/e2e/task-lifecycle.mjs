@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorkInterval, displayTitle } from '../../integrations/cua/desk.mjs';
+import { WorkInterval, displayTitle, launcherThread } from '../../integrations/cua/desk.mjs';
 import { CuaMotion } from '../../integrations/cua/cua-pointer.mjs';
+
+test('T3 launcher accepts a qualified project without widening tool identity', () => {
+  const id='11111111-1111-4111-8111-111111111111';
+  const thread='thread:project:mcp%3A'+id+':'+id;
+  assert.ok(launcherThread(thread));
+  assert.ok(launcherThread('thread:project:'+id+':'+id));
+  for(const invalid of [thread+':extra', thread.replace('%3A','%20'),thread+' "',thread.replace('mcp','unknown')])
+    assert.equal(launcherThread(invalid),false);
+});
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 

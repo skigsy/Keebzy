@@ -58,14 +58,14 @@ internal sealed class OwnerCommands {
         return source!=Sources.Unknown&&source!=Sources.LocalTest;
     }
     string IntegrationFor(string key){
-        var parts=key.Split(':');
-        Guid id;
+        var parts=key.Split(new[]{':'},2);
         if(parts.Length!=2)return null;
         if(parts[0]=="client"){
             var job=state.jobs.Values.FirstOrDefault(j=>j.modeKey==key&&Integration(j.modeIntegration));
             return job==null?null:job.modeIntegration;
         }
-        if(!Integration(parts[0])||!Guid.TryParseExact(parts[1],"D",out id)||id.ToString()!=parts[1])return null;
+        if(!Integration(parts[0])||ModePolicy.ThreadKey(parts[1])!=parts[1]||
+            (parts[1].Length!=36&&parts[0]!="t3"))return null;
         return parts[0];
     }
     bool ParsePermission(string command,out string target,out string action){
@@ -265,7 +265,7 @@ internal sealed class OwnerCommands {
             // An independently resumed thread may choose its own future mode.
             // Never change a default or integration across an existing fence.
             if(p[0]!="session"||p[1].StartsWith("client:",StringComparison.Ordinal))return "stopped";
-            var thread=p[1].Split(':')[1];
+            var thread=p[1].Substring(p[1].IndexOf(':')+1);
             foreach(string route in new[]{"Chrome","Desktop"}){
                 string unit=thread+"|"+route;
                 if(!state.scoped.allowed.Contains(unit)||state.scoped.units.Contains(unit)||

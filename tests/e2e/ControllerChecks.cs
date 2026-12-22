@@ -71,7 +71,7 @@ sealed class ControllerChecks {
                         }else Assert(!request.input&&request.action=="list_windows","unexpected fixture operation");
                     }
                     var source=Sources.Identify(request,pid,image,false);
-                    Assert(source.id==(native?"fixture-node":"browser-test"),"unexpected fixture client");
+                    Assert(source.id==(native?"fixture-node":"t3"),"unexpected fixture client");
                     var result=state.Handle(request,source);
                     Console.WriteLine(request.op+" "+result);
                     var data=Encoding.UTF8.GetBytes(json.Serialize(new{source=source.id,result,inventory=request.inventory,scopedPause=state.Stopped,generation=state.generation,authorizationEpoch=state.AuthorizationEpoch(request.client,request.route),compact=true,mode=request.policy==null?"passenger":request.policy.mode,modeSource=request.policy==null?"invalid":request.policy.source,modeRevision=request.policy==null?"":request.policy.revision,modeKey=request.modeKey,modeIntegration=request.modeIntegration,edgeColor="Gold",colorHex="#5CA1FF",busy=false})+"\n");
@@ -377,6 +377,51 @@ sealed class ControllerChecks {
         state=new ControlState(dir);
         Assert(state.valid&&state.IsStopped("older","Desktop")&&DeskProjection.ActivityRows(state).Single().Detail.Contains("unknown"),"legacy holds keep unknown provenance");
     }
+    static void Reconnect(string root,Source fixture){
+        var path=Path.Combine(root,"reconnect");
+        var t3=new Source("t3","T3","T3",System.Drawing.Color.Black);
+        var project=Guid.NewGuid().ToString("D");
+        var leaf=Guid.NewGuid().ToString("D");
+        var thread="thread:project:mcp%3A"+project+":"+leaf;
+        Func<string,ControlRequest> read=id=>new ControlRequest{route="Chrome",id="op",
+            client=Guid.NewGuid().ToString("D"),action="list_pages",op="enter",observe=true,thread=id};
+        var desk=new ControlState(path);
+        var a=read(thread);
+        Assert(desk.Handle(a,t3)=="ok"&&a.modeKey=="t3:"+thread,"qualified T3 enrollment");
+        var other=thread.Replace(project,Guid.NewGuid().ToString("D"));
+        a.thread=other;
+        Assert(desk.Handle(a,t3)=="unattributed_source","client cannot switch projects");
+        a.thread=thread;
+        Assert(desk.Handle(read(thread),fixture)=="unattributed_source","thread is not source proof");
+        foreach(var bad in new[]{thread+"|Chrome",thread+":extra",thread.Replace(project,"bad"),thread.Replace(leaf,"bad")})
+            Assert(desk.Handle(read(bad),t3)=="unattributed_source","invalid qualified thread");
+        var witness=new ControlRequest{route="Chrome",id=a.id,client=a.client,op="witness"};
+        Assert(desk.Handle(witness,Sources.Unknown)=="unattributed_source","unknown witness rejected");
+        Assert(desk.Handle(witness,fixture)=="ok"&&witness.modeKey==a.modeKey,"new native witness inherits verified job");
+        desk.StopSession(a.client,"Chrome");
+        var fresh=new ControlState(path);
+        Assert(fresh.Handle(read(thread),t3)=="stopped","scoped Stop survives replacement");
+        Assert(fresh.Handle(read(other),t3)=="ok","project isolation for equal thread UUIDs");
+        var desktop=read(thread);desktop.route="Cua";desktop.action="list_windows";
+        Assert(fresh.Handle(desktop,t3)=="ok","Chrome Stop stays route scoped");
+        Assert(fresh.ResumeUnit(thread+"|Chrome","test")=="ok","scoped resume after restart");
+        var b=read(thread);
+        Assert(fresh.Handle(b,t3)=="ok"&&b.modeKey==a.modeKey,"new client restores same session on observation");
+        var pool=new ControlState(Path.Combine(root,"adapter-pool"));
+        var live=read(thread);
+        live.op="gate";live.caller=System.Diagnostics.Process.GetCurrentProcess().Id;
+        Assert(pool.Handle(live,t3)=="ok","live adapter binding");
+        var held=read(other);held.caller=Int32.MaxValue;
+        Assert(pool.Handle(held,t3)=="ok","held client setup");
+        pool.StopSession(held.client,"Chrome");
+        for(int i=0;i<300;i++){
+            var replacement=read(thread);
+            replacement.op="gate";replacement.caller=Int32.MaxValue;
+            if(pool.Handle(replacement,t3)!="ok")throw new InvalidOperationException("binding pool exhausted at "+i);
+        }
+        Assert(pool.clientThread.Count<=256&&pool.ThreadOf(live.client)==thread,"retire dead transports only");
+        Assert(pool.ThreadOf(held.client)==other&&pool.Handle(read(other),t3)=="stopped","reclamation preserves Stop");
+    }
     static void ResumePolicy(string root,Source fixture){
         var state=new ControlState(Path.Combine(root,"resume-policy"));
         var req=Enter("demo","list_windows",true);
@@ -456,6 +501,21 @@ sealed class ControllerChecks {
             var saved=Sources.All;
             try{
                 Sources.All=saved.Concat(new[]{demo}).ToArray();
+                var qualified="thread:project:mcp%3A"+Guid.NewGuid().ToString("D")+":"+Guid.NewGuid().ToString("D");
+                var channel=new Channel{linkFrom="https://example.test/threads/{environment}/{thread}"};
+                var link="https://example.test/threads/demo/"+Uri.EscapeDataString(qualified);
+                Assert(Delivery.EnvironmentOf(channel,link,qualified)=="demo","qualified thread link");
+                Assert(Delivery.EnvironmentOf(channel,link,Guid.NewGuid().ToString("D"))=="","wrong thread link");
+                var scopedMode="session t3:"+qualified+" passenger";
+                Assert(owner.NativeGate(scopedMode)=="ready","qualified session mode");
+                Assert(owner.NativeGate(scopedMode.Replace("%3A","%2F"))=="invalid_command","malformed project");
+                Assert(owner.NativeGate(scopedMode.Replace("t3:","client:"))=="invalid_command","qualified T3 only");
+                state.scoped.all=true;
+                state.scoped.allowed.Add(qualified+"|Chrome");
+                Assert(owner.NativeGate(scopedMode)=="stopped","one route still held");
+                state.scoped.allowed.Add(qualified+"|Desktop");
+                Assert(owner.NativeGate(scopedMode)=="ready","full qualified key used for both routes");
+                state.scoped.all=false;state.scoped.allowed.Clear();
                 var native="session "+session+" autopilot";
                 Assert(owner.NativeGate(native)=="ready","ordinary session can request Windows verification");
                 Assert(owner.NativeGate("setting ask false")=="invalid_command","native mode only");
@@ -561,7 +621,7 @@ sealed class ControllerChecks {
             var s=new ControlState(root);
             var fixture=Sources.LocalTest;
             Assert(fixture!=Sources.Unknown,"Invalid fallback");
-            ResumePolicy(root,fixture);HoldChecks(root,fixture);Provenance(root,fixture);OwnerChecks(root);Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
+            Reconnect(root,fixture);ResumePolicy(root,fixture);HoldChecks(root,fixture);Provenance(root,fixture);OwnerChecks(root);Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
             Assert(Sources.Channels.Count==0,"A public build cannot carry local channels");
             Assert(!OwnerInput.Hardware(),"No message must not confer approval");
             var sites=new ControlState(Path.Combine(root,"sites"));

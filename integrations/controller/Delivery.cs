@@ -51,17 +51,21 @@ internal static class Delivery {
             }
         }catch{}
     }
-    static bool Uuid(string thread){Guid g;return Guid.TryParseExact(thread??"","D",out g);}
+    static bool ValidThread(string thread){
+        return !String.IsNullOrEmpty(thread)&&String.Equals(ModePolicy.ThreadKey(thread),thread,StringComparison.OrdinalIgnoreCase);
+    }
     static string Cli(Channel channel){
         string cli=Sources.Expand(channel.cli);
         return Path.IsPathRooted(cli)&&cli.IndexOfAny(new[]{'&','|','!','%','^','<','>','"'})<0&&File.Exists(cli)?cli:"";
     }
     // Runs the channel CLI through cmd with fixed, validated arguments. stdin carries the message.
-    static bool Run(string cli,string args,string input,int timeout,out string output){
+    static bool Run(string cli,string thread,string args,string input,int timeout,out string output){
         output="";
+        if(!ValidThread(thread))return false;
         var info=new ProcessStartInfo(Environment.GetEnvironmentVariable("ComSpec")??"cmd.exe","/d /s /c \"\""+cli+"\" "+args+"\""){
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
             StandardOutputEncoding=Encoding.UTF8,WorkingDirectory=Path.GetDirectoryName(cli)};
+        info.EnvironmentVariables["KEEBZY_T3_THREAD"]=thread;
         using(var p=Process.Start(info)){
             var text=new StringBuilder();var done=new ManualResetEvent(false);
             p.OutputDataReceived+=(o,e)=>{if(e.Data==null)done.Set();else if(text.Length<262144)text.AppendLine(e.Data);};
@@ -82,7 +86,7 @@ internal static class Delivery {
     sealed class Show {public bool ok;public int pending;public string link="",environment="",title="",turn;}
     internal static ThreadMeta ReadTask(string thread){
         Channel channel;
-        if(!Uuid(thread)||Sources.T3==null||Sources.T3==Sources.Unknown||!Sources.Channels.TryGetValue(Sources.T3.channel,out channel))return null;
+        if(!ValidThread(thread)||Sources.T3==null||Sources.T3==Sources.Unknown||!Sources.Channels.TryGetValue(Sources.T3.channel,out channel))return null;
         string cli=Cli(channel);
         if(cli=="")return null;
         var info=Status(channel,cli,thread);
@@ -90,7 +94,7 @@ internal static class Delivery {
     }
     static Show Status(Channel channel,string cli,string thread){
         string output;var s=new Show();
-        if(!Run(cli,"thread show "+thread+" --messages 0 --json",null,6000,out output))return s;
+        if(!Run(cli,thread,"thread show \"%KEEBZY_T3_THREAD%\" --messages 0 --json",null,6000,out output))return s;
         try{
             var doc=new JavaScriptSerializer{MaxJsonLength=262144}.DeserializeObject(output) as System.Collections.Generic.Dictionary<string,object>;
             var t=doc!=null&&doc.ContainsKey("thread")?doc["thread"] as System.Collections.Generic.Dictionary<string,object>:null;
@@ -108,7 +112,7 @@ internal static class Delivery {
     // Reads {environment} back out of the thread's own web link, using the channel's pattern.
     internal static string EnvironmentOf(Channel channel,string link,string thread){
         if(String.IsNullOrEmpty(channel.linkFrom)||String.IsNullOrEmpty(link))return "";
-        string pattern="^"+Regex.Escape(channel.linkFrom).Replace(@"\{environment}","(?<e>[A-Za-z0-9_-]{1,64})").Replace(@"\{thread}",Regex.Escape(thread))+"$";
+        string pattern="^"+Regex.Escape(channel.linkFrom).Replace(@"\{environment}","(?<e>[A-Za-z0-9_-]{1,64})").Replace(@"\{thread}",Regex.Escape(Uri.EscapeDataString(thread)))+"$";
         var m=Regex.Match(link,pattern,RegexOptions.IgnoreCase);
         return m.Success?m.Groups["e"].Value:"";
     }
@@ -117,14 +121,14 @@ internal static class Delivery {
     internal static string Message(Source source,string thread,string route){
         Channel channel;
         if(source==null||source.resume!="message"||!Sources.Channels.TryGetValue(source.channel,out channel))return "unsupported";
-        if(!Uuid(thread))return "no_thread";
+        if(!ValidThread(thread))return "no_thread";
         string cli=Cli(channel);
         if(cli=="")return "unavailable";
         var status=Status(channel,cli,thread);
         if(!status.ok){Audit("resume",source,thread,route,"unavailable");return "unavailable";}
         if(status.pending>0){Audit("resume",source,thread,route,"question");return "question";}
         string text=source.ResumeText(ControlState.Family(route)),output;
-        bool ran=Run(cli,"thread send "+thread+" - --json",text,9000,out output);
+        bool ran=Run(cli,thread,"thread send \"%KEEBZY_T3_THREAD%\" - --json",text,9000,out output);
         var m=Regex.Match(output,"\"delivery\"\\s*:\\s*\"(started|queued)\"");
         string outcome=ran&&m.Success?m.Groups[1].Value:"failed";
         Audit("resume",source,thread,route,outcome);
@@ -167,13 +171,13 @@ internal static class Delivery {
                     Launch(open.url);Audit("open",source,thread,"","protocol");return "Opened "+source.name;
                 case "thread":{
                     Channel channel;
-                    if(!Uuid(thread)||!Sources.Channels.TryGetValue(open.channel,out channel)||String.IsNullOrEmpty(channel.link))return "No thread to open";
+                    if(!ValidThread(thread)||!Sources.Channels.TryGetValue(open.channel,out channel)||String.IsNullOrEmpty(channel.link))return "No thread to open";
                     if(String.IsNullOrEmpty(environment)){
                         string cli=Cli(channel);
                         if(cli!="")environment=Status(channel,cli,thread).environment;
                     }
                     if(String.IsNullOrEmpty(environment)&&channel.link.Contains("{environment}"))return "Thread link unavailable";
-                    string link=channel.link.Replace("{environment}",environment??"").Replace("{thread}",thread.ToLowerInvariant());
+                    string link=channel.link.Replace("{environment}",environment??"").Replace("{thread}",Uri.EscapeDataString(ModePolicy.ThreadKey(thread)));
                     if(!Sources.SafeProtocol(link)&&!Sources.SafeWeb(link))return "Blocked link";
                     Launch(link);Audit("open",source,thread,"","thread");return "Opened thread in "+(open.app==""?source.name:open.app);
                 }
@@ -193,14 +197,14 @@ internal static class Delivery {
     internal static string EndMessage(Source source,string thread){
         Channel channel;
         if(source==null||source.endKind!="message"||!Sources.Channels.TryGetValue(source.endChannel,out channel))return "unsupported";
-        if(!Uuid(thread))return "no_thread";
+        if(!ValidThread(thread))return "no_thread";
         string cli=Cli(channel);
         if(cli=="")return "unavailable";
         var status=Status(channel,cli,thread);
         if(!status.ok)return "unavailable";
         if(status.pending>0)return "question";
         string output;
-        bool ran=Run(cli,"thread send "+thread+" - --json",source.endText,9000,out output);
+        bool ran=Run(cli,thread,"thread send \"%KEEBZY_T3_THREAD%\" - --json",source.endText,9000,out output);
         var m=Regex.Match(output,"\"delivery\"\\s*:\\s*\"(started|queued)\"");
         string outcome=ran&&m.Success?m.Groups[1].Value:"failed";
         Audit("end",source,thread,"all",outcome);

@@ -145,6 +145,7 @@ internal sealed class ControlState {
     readonly Dictionary<string,Source> clientSource=new Dictionary<string,Source>();
     // Launcher-provided thread per client and display facts per thread.
     internal readonly Dictionary<string,string> clientThread=new Dictionary<string,string>();
+    readonly Dictionary<string,int> adapterPids=new Dictionary<string,int>();
     internal readonly Dictionary<string,ThreadMeta> threads=new Dictionary<string,ThreadMeta>(StringComparer.OrdinalIgnoreCase);
     // When the last stop landed. Resume ignores clicks inside the following 0.9 s.
     internal long stoppedAt=-100000;
@@ -153,7 +154,7 @@ internal sealed class ControlState {
         internal long started;
         internal bool ready;
     }
-    readonly Dictionary<Guid,Probe> probes=new Dictionary<Guid,Probe>();
+    readonly Dictionary<string,Probe> probes=new Dictionary<string,Probe>();
     internal SessionHolds scoped=new SessionHolds();
     internal Preferences settings;
     internal Source pendingSource;
@@ -265,15 +266,14 @@ internal sealed class ControlState {
     internal Source SourceOf(string client){Source s;return clientSource.TryGetValue(client??"",out s)?s:Sources.Unknown;}
     internal static string Family(string route){return route=="Chrome"?"Chrome":"Desktop";}
     internal static bool Unit(string key){
-        var parts=(key??"").Split('|');Guid g;
-        return parts.Length==2&&Guid.TryParseExact(parts[0],"D",out g)&&(parts[1]=="Chrome"||parts[1]=="Desktop");
+        var parts=(key??"").Split('|');
+        return parts.Length==2&&ModePolicy.ThreadKey(parts[0])!=null&&(parts[1]=="Chrome"||parts[1]=="Desktop");
     }
     // A T3 thread is the unit of work. Its route families stop and resume independently,
     // and a replacement transport for the same thread inherits the stop.
     internal string UnitOf(string client,string route){
-        string thread;Guid g;
-        if(!clientThread.TryGetValue(client??"",out thread)||!Guid.TryParseExact(thread,"D",out g))return "";
-        return thread.ToLowerInvariant()+"|"+Family(route);
+        string thread=ModePolicy.ThreadKey(ThreadOf(client));
+        return thread==null?"":thread+"|"+Family(route);
     }
     // Keep scoped stops independent. Restart and global permission changes
     // fence every scope, including a session stopped and resumed between polls.
@@ -296,8 +296,8 @@ internal sealed class ControlState {
             j.route=="Chrome"&&j.until>=Now&&j.policy!=null&&j.policy.mode=="copilot");
     }
     static string UnitOf(ControlRequest r){
-        Guid g;
-        return r!=null&&r.client!="workstation"&&Guid.TryParseExact(r.thread??"","D",out g)?r.thread.ToLowerInvariant()+"|"+Family(r.route):"";
+        string thread=r==null||r.client=="workstation"?null:ModePolicy.ThreadKey(r.thread);
+        return thread==null?"":thread+"|"+Family(r.route);
     }
     void Park(SessionHolds next,string client,string route,Source source,string last="",HoldOrigin origin=null){
         if(String.IsNullOrEmpty(client))return;
@@ -474,7 +474,7 @@ internal sealed class ControlState {
         if(!valid||pending!="")return;
         Write("observe","1");File.Delete(FileName("hold"));File.Delete(FileName("sessions.json"));
         AuditHold(reason,"all",scoped.global);
-        CancelReviews(null);scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();runningSince.Clear();
+        CancelReviews(null);scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();adapterPids.Clear();runningSince.Clear();
         released.Clear();observeFirst.Add("*");hold="";jobs.Clear();firstSeen.Clear();note=reason;Change();
     }
     // Explicit terminal results are distinct from retirement of stale
@@ -583,10 +583,31 @@ internal sealed class ControlState {
         if(!runningSince.ContainsKey(client))runningSince[client]=DateTime.UtcNow.ToString("o");
         clientSource[client]=source;
     }
-    void Bind(ControlRequest r){
-        Guid g;
-        if(r.client!="workstation"&&Guid.TryParseExact(r.thread??"","D",out g)&&(clientThread.Count<256||clientThread.ContainsKey(r.client)))
-            clientThread[r.client]=r.thread.ToLowerInvariant();
+    void Bind(ControlRequest r,Source source){
+        string thread=ModePolicy.ThreadKey(r.thread);
+        if(thread==null||r.client=="workstation"||(thread.Length!=36&&source.id!="t3"))return;
+        if(clientThread.Count>=256&&!clientThread.ContainsKey(r.client)){
+            // A new stdio process gets a new client UUID. Only reclaim bindings
+            // whose pipe peer has exited and which carry no outstanding work.
+            var keep=new HashSet<string>(scoped.clients.Concat(scoped.allowed));
+            foreach(var row in scoped.parked)keep.Add(row.client);
+            foreach(var job in jobs.Values.Concat(contenders.Values).Concat(waiting.Values).Concat(grants.Values))
+                keep.Add(job.client);
+            foreach(var offer in offers.Values){keep.Add(offer.browser);keep.Add(offer.desktop);}
+            var live=new HashSet<int>();
+            try{
+                foreach(var process in Process.GetProcesses())using(process)live.Add(process.Id);
+            }catch{return;}
+            foreach(var pair in adapterPids.ToList()){
+                var client=pair.Key;
+                if(keep.Contains(client)||live.Contains(pair.Value))continue;
+                adapterPids.Remove(client);clientThread.Remove(client);clientSource.Remove(client);
+                released.Remove(client);observeFirst.Remove(client);
+            }
+            if(clientThread.Count>=256)return;
+        }
+        clientThread[r.client]=thread;
+        if(r.caller>0)adapterPids[r.client]=r.caller;
     }
     internal static string Clean(string s,int max){
         if(String.IsNullOrEmpty(s))return "";
@@ -599,8 +620,8 @@ internal sealed class ControlState {
     // The elected adapter runs its own launcher. A sample is display lifecycle
     // information only: it never grants a lease, unblocks input or consumes Show.
     internal object SampleTurn(ControlRequest r,Source source,long now){
-        Guid thread;
-        if(source!=Sources.T3||!Safe(r.client)||!Safe(r.id)||!Guid.TryParseExact(r.thread,"D",out thread))
+        string thread=ModePolicy.ThreadKey(r.thread);
+        if(source!=Sources.T3||source==Sources.Unknown||!Safe(r.client)||!Safe(r.id)||thread==null)
             return new {result="invalid_request"};
         if(hold!=""||Scoped(r.client,source,UnitOf(r))!="")return new {result="stopped"};
         if(pending!="")return new {result="approval_pending"};
@@ -617,7 +638,7 @@ internal sealed class ControlState {
             p.turn=r.turn;p.ready=true;
             if(r.title!=null||r.environment!=null){
                 string env=r.environment!=null&&Regex.IsMatch(r.environment,"^[A-Za-z0-9_-]{1,64}$")?r.environment:"";
-                string id=thread.ToString("D");
+                string id=thread;
                 if(threads.Count>=256&&!threads.ContainsKey(id))threads.Remove(threads.OrderBy(x=>x.Value.at).First().Key);
                 var old=Meta(id);
                 string title=TaskTitle(r.title);
@@ -924,7 +945,7 @@ internal sealed class ControlState {
         Work item; jobs.TryGetValue(key,out item);
         if(r.thread!=null&&ThreadOf(r.client)!=null&&!String.Equals(r.thread,ThreadOf(r.client),StringComparison.OrdinalIgnoreCase))return "unattributed_source";
         if(source!=Sources.Unknown&&r.op!="witness"&&(SourceOf(r.client)==Sources.Unknown||SourceOf(r.client)==source)){
-            Bind(r);
+            Bind(r,source);
             if(!String.IsNullOrEmpty(r.thread)&&ThreadOf(r.client)==null&&r.client!="workstation")return "unattributed_source";
         }
         var bound=r.op=="witness"&&item!=null?item.source:source;

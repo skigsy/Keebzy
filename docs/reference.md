@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.5. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.6. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -196,7 +196,7 @@ Open **Settings** from the tray. Activity puts paused routes first. Check the ag
 
 From an independent command channel on the managed computer, run `keebzy holds` or `keebzy holds --json`. This works while desktop control is paused. The same inventory is available through `& $owner show holds`. It includes the global Stop, the gate for new arrivals, each paused route, its origin in UTC and the exact command to preview. Earlier holds may have no recorded cause. Check the last action before releasing anything.
 
-A remote release requires the owner's signature. Follow the [owner signing instructions](https://github.com/skigsy/Keebzy/blob/v0.5.5/docs/owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
+A remote release requires the owner's signature. Follow the [owner signing instructions](https://github.com/skigsy/Keebzy/blob/v0.5.6/docs/owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
 
 ```powershell
 # On the managed computer. Use ./keebzy-owner.ps1 in a release package.

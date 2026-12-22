@@ -7,6 +7,19 @@ using Map=System.Collections.Generic.Dictionary<string,object>;
 // Set requires hardware owner input or a verified, revision-bound owner command.
 // The key and integration come from authenticated transport state, never tool arguments.
 internal sealed class ModePolicy {
+    // Preserve the project boundary when a replacement transport enrolls.
+    // A thread key identifies a session, never the calling process.
+    internal static string ThreadKey(string value){
+        Guid id,project;
+        if(String.IsNullOrEmpty(value))return null;
+        if(value.Length==36&&Guid.TryParseExact(value,"D",out id))return id.ToString("D");
+        const string prefix="thread:project:mcp%3A";
+        if(value.Length!=prefix.Length+73||!value.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)||
+           value[prefix.Length+36]!=':'||!Guid.TryParseExact(value.Substring(prefix.Length,36),"D",out project)||
+           !Guid.TryParseExact(value.Substring(prefix.Length+37),"D",out id))return null;
+        return prefix+project.ToString("D")+":"+id.ToString("D");
+    }
+
     internal string mode="passenger",source="invalid",revision="";
     internal bool valid;
     static bool Known(object value){return Equals(value,"copilot")||Equals(value,"passenger")||Equals(value,"autopilot");}

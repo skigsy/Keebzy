@@ -95,7 +95,7 @@ class Agent {
     this.name = name;
     // Hermetic labels: a host app's environment (T3 Code, KEEBZY_CLIENT) would rename the agent.
     const env = { ...process.env };
-    if(controller)env.T3CODE_THREAD_ID=crypto.randomUUID();else delete env.T3CODE_THREAD_ID;
+    if(controller)env.T3CODE_THREAD_ID=`thread:project:mcp%3A${crypto.randomUUID()}:${crypto.randomUUID()}`;else delete env.T3CODE_THREAD_ID;
     delete env.KEEBZY_CLIENT;
     if (taskTitle) env.KEEBZY_TASK_TITLE = taskTitle;
     else delete env.KEEBZY_TASK_TITLE;
@@ -241,7 +241,7 @@ try {
   if(controller){
     mkdirSync(controller);
     const catalog=JSON.parse(readFileSync(new URL('../../integrations/controller/defaults.json',import.meta.url)));
-    catalog.sources.push({id:'browser-test',name:'Browser',accent:'#6da8ff',match:{kind:'image',image:join(root,'keebzy.exe')}});
+    catalog.sources.push({id:'t3',name:'Browser',accent:'#6da8ff',match:{kind:'image',image:join(root,'keebzy.exe')}});
     writeFileSync(join(controller,'sources.json'),JSON.stringify(catalog));
     const file=join(controller,'checks.exe');
     copyFileSync(resolve(process.argv[5]),file);
@@ -442,6 +442,18 @@ try {
       checkContention({Agent,agent,root,work,state,site,browser:a,control,until}));
     await a.close();
   }else if(controller){
+    await step('managed host restarts under the same attributed MCP client',async()=>{
+      await agent.ok('list_pages');
+      const before=state('bridge.json');
+      await a.close();
+      await until('managed host exit',()=>!state('bridge.json'));
+      a=await launch('profile-a');
+      await until('new managed host',()=>state('bridge.json')&&state('bridge.json')!==before);
+      const status=cli(['verify','--root',root,'--json']).status;
+      assert.equal(status.browser_connected,true);
+      assert.equal(status.control,'running');
+      await agent.ok('list_pages');
+    });
     await step('managed native host checks the same lease as the controller and honors Stop',async()=>{
       await agent.ok('list_pages');
       await agent.refused('new_page',{url:'http://127.0.0.1:9/blocked'},/blocked_target/);
