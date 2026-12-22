@@ -135,6 +135,8 @@ For a list of named items, **Allow once** covers one item and its confirmation. 
 
 ## Install in one prompt
 
+**Change modes from a terminal.** The current source build includes `KeebzyMode.exe` beside the installer. Ask an agent to run `KeebzyMode check copilot default` to test availability without opening a prompt. Use `request` for a specific change and confirm it through Windows on the computer running Keebzy. [Session controls and Windows verification](docs/reference.md#native-mode-requests).
+
 On Windows x64, open **KeebzySetup.exe** from a verified build. Choose browser, desktop or both. Select **Install Keebzy** to confirm. The installer walks you through pairing and checks the installed tools. Browser control requires Chrome 116+ and a separate extension pairing step. Desktop control requires an interactive, non-elevated Windows session. Use an AI app with local MCP support.
 
 For source builds, follow the [prerequisites and commands](docs/reference.md). Choose a [setup profile](docs/reference.md#setup-profiles) or configure protected apps, blocked sites and controller coexistence individually.

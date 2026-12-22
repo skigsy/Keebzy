@@ -9,7 +9,7 @@ $js=Join-Path $base 'integrations/cua'
 if(Test-Path -LiteralPath $Output){throw 'Controller destination exists'}
 $dest=(New-Item -ItemType Directory -Path $Output).FullName
 $csc=Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-$shared=@('PresenceOverlay','ControlState','OwnerCommands','ControlDesk','DeskStyle','DesktopFrame','Sources','DeskProjection','Delivery','Crew','Roster') |
+$shared=@('PresenceOverlay','ControlState','OwnerCommands','OwnerVerification','ControlDesk','DeskStyle','DesktopFrame','Sources','DeskProjection','Delivery','Crew','Roster') |
     ForEach-Object {Join-Path $native "$_.cs"}
 $shared+=(Join-Path $base "src/Protection.cs")
 $shared+=(Join-Path $base "src/Fonts.cs")
@@ -23,10 +23,17 @@ $res=@("/resource:$native/defaults.json,sources.json","/resource:$base/extension
     "/resource:$base/extension/review.png,orb-review.png","/resource:$base/extension/keebzy-wordmark.png,wordmark.png")
 $flags=@('/nologo','/codepage:65001','/optimize+','/target:winexe','/platform:x64','/define:PRODUCTION',
     '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll')
+$kits=Get-ItemPropertyValue -Path 'HKLM:/SOFTWARE/Microsoft/Windows Kits/Installed Roots' -Name KitsRoot10
+$meta=Get-ChildItem "$kits/UnionMetadata" -Directory | Where-Object Name -Match '^10\.0\.\d+\.0$' |
+    Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
+if (!$meta) {throw 'Windows 10 or newer SDK metadata required'}
+$flags+=@('/r:System.Runtime.dll','/r:System.Runtime.WindowsRuntime.dll',"/r:$($meta.FullName)/Windows.winmd")
 & $csc @flags @res "/out:$dest/T3PresenceOverlay.exe" @shared
 if($LASTEXITCODE){throw 'Controller build failed'}
 & $csc @flags @res /main:CuaPointer "/out:$dest/T3CuaDesktop.exe" @shared (Join-Path $native 'CuaPointer.cs')
 if($LASTEXITCODE){throw 'Renderer build failed'}
+& $csc @flags /target:exe "/out:$dest/KeebzyMode.exe" (Join-Path $native ModeClient.cs) (Join-Path $native OwnerVerification.cs) (Join-Path $base src/ModePolicy.cs)
+if($LASTEXITCODE){throw 'Mode client build failed'}
 $checks=Join-Path ([IO.Path]::GetTempPath()) ('keebzy-checks-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $checks | Out-Null
 try{

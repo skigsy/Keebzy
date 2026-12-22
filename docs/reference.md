@@ -118,6 +118,30 @@ Optional integrations are disabled by default. In the private source catalog add
 
 Staging verifies the local catalog and file hashes. It creates no live pipe, service, startup task or session. A controller operator must preserve the previous desk state and its Stop records, provision the local pipe, supervise the desk and test peer detection and recovery before activation. With the controller online and browser connections closed, the installed executable accepts `config set controller <absolute-slot-path>`. The separate desktop client uses Node 24, the staged `route.mjs Cua` and `KEEBZY_CUA_PROFILE` set to the private slot’s `profile.json`. Do not start a second owner desk.
 
+### Native mode requests
+
+Use `KeebzyMode.exe` from the verified Windows distribution, next to `KeebzySetup.exe`. Run it under the Windows account that installed Keebzy at the default location. The initial 0.5.3 download predates this feature. Source builds use the Windows SDK metadata and .NET Framework libraries already required for Windows builds.
+
+```powershell
+.\KeebzyMode.exe show default
+.\KeebzyMode.exe check copilot default
+.\KeebzyMode.exe request copilot default
+```
+
+**Show** reads the effective mode and source. **Check** reports whether the requested scope and Windows verification are available without opening a prompt. **Request** opens Windows verification on the PC running Keebzy. Read the requested mode and scope there. Confirm only a change you intended. Cancel to leave the mode alone. The client reads the result back and exits with zero on success. A phone chat or a tool argument cannot confirm the request. Windows handles verification locally. No certificate setup is needed.
+
+The scope is `default`, `integration NAME` or `session KEY`. Choose `passenger`, `copilot`, `autopilot` or `inherit`. Inheritance removes a session or integration override. An inherited mode can still be Autopilot. For standard installs use the exact integration name (quote names containing spaces) or the current session UUID from the local activity record. For managed installs use the identifiers from `show default`. A managed T3 shell with a valid thread UUID can omit the scope to address only its own thread. The client never silently widens a request to a default.
+
+```powershell
+# In the target managed T3 thread
+.\KeebzyMode.exe show
+.\KeebzyMode.exe check autopilot
+.\KeebzyMode.exe request autopilot
+.\KeebzyMode.exe show
+```
+
+Managed installs route the request through the running controller. A thread under a partial Stop must already be resumed for both route families. Broader changes remain blocked while any hold exists. Active work, pending decisions and stale requests can block the change. Requests expire after 90 seconds. After an interruption, inspect the scope and the local owner audit before doing anything else. Never replay a request on timeout. Mode changes do not approve earlier actions or remove blocked targets. Read the target again before continuing.
+
 ### Managed owner commands
 
 The source build includes a PowerShell 7 client for the managed Windows controller. Use the matching controller and script together. The original 0.5.3 download predates this interface. The client reads the enrolled controller location or accepts an explicit `-Controller` directory. Each call returns JSON.

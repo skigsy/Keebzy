@@ -1167,6 +1167,21 @@ internal sealed partial class ControlDesk : ApplicationContext {
                     Sources.Describe((uint)clientPid,out path,out request.callerStarted);
                 }
             }
+            if(request!=null&&(request.op=="owner_request"||request.op=="owner_check")){
+                if(fixture)return;
+                timer.Change(95000,Timeout.Infinite);
+                using(var cancel=new System.Threading.CancellationTokenSource(90000)){
+                    Func<bool> connected=()=>stream.IsConnected&&PeekNamedPipe(stream.SafePipeHandle.DangerousGetHandle(),IntPtr.Zero,0,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+                    var task=(System.Threading.Tasks.Task<object>)dispatcher.Invoke(new Func<System.Threading.Tasks.Task<object>>(
+                        ()=>ownerCommands.Request(request.command,request.op=="owner_check",connected,cancel.Token)));
+                    while(!task.Wait(150)){
+                        if(!connected()){cancel.Cancel();return;}
+                    }
+                    var response=Encoding.UTF8.GetBytes(json.Serialize(task.Result)+"\n");
+                    stream.Write(response,0,response.Length);stream.Flush();
+                    return;
+                }
+            }
             // A contender waits here, visibly, for the single physical seat. It never
             // receives a queued action: on release it gets permission to proceed now.
             var deadline=state.clock.ElapsedMilliseconds+8000;

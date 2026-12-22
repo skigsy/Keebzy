@@ -133,6 +133,62 @@ internal sealed class OwnerCommands {
             integrations=Sources.All.Where(x=>Integration(x.id)).Select(x=>x.id).ToArray(),
             sessions=state.jobs.Values.Where(j=>j.modeKey!=null&&Integration(j.modeIntegration)).Select(j=>j.modeKey).Distinct().Take(128).ToArray()};
     }
+    bool prompting;
+    long nextPrompt;
+    internal string NativeGate(string command){
+        var p=(command??"").Split(' ');
+        if(p.Length!=3||(p[0]!="default"&&p[0]!="session"&&p[0]!="integration")||
+            command.Length>160||command.Any(Char.IsControl)||!Valid(p))return "invalid_command";
+        if(!state.valid||state.hold!=""||File.Exists(Path.Combine(state.root,"pending-stop"))||
+            File.Exists(Path.Combine(state.root,"hold"))||File.Exists(Path.Combine(state.root,"recovery.blocked")))return "stopped";
+        if(state.Stopped){
+            // An independently resumed thread may choose its own future mode.
+            // Never change a default or integration across an existing fence.
+            if(p[0]!="session"||p[1].StartsWith("client:",StringComparison.Ordinal))return "stopped";
+            var thread=p[1].Split(':')[1];
+            foreach(string route in new[]{"Chrome","Desktop"}){
+                string unit=thread+"|"+route;
+                if(!state.scoped.allowed.Contains(unit)||state.scoped.units.Contains(unit)||
+                    state.scoped.parked.Any(x=>x.key==unit))return "stopped";
+            }
+            if(state.clientThread.Any(x=>x.Value==thread&&state.scoped.clients.Contains(x.Key)))return "stopped";
+        }
+        if(reviewOpen()||state.pending!=""||state.waiting.Count!=0||state.Reviews.Any()||state.seat!=null||
+            state.contenders.Count!=0||state.jobs.Values.Any(j=>j.active)||state.Peer!="")return "busy";
+        return "ready";
+    }
+    // Called only on the controller UI thread. The Windows response never crosses the pipe.
+    internal async System.Threading.Tasks.Task<object> Request(string command,bool check,Func<bool> connected,System.Threading.CancellationToken cancel){
+        var gate=NativeGate(command);
+        if(gate!="ready")return new{result=gate};
+        if(prompting)return new{result="busy"};
+        if(!Presence.DefaultDesktop())return new{result="control_offline"};
+        var now=DateTime.UtcNow.Ticks;
+        var plan=Plan(command,now);
+        if(plan==null)return new{result="policy_unavailable"};
+        if(check)return new{result="ready",verification=await OwnerVerification.Availability(),command};
+        if(state.Now<nextPrompt)return new{result="cooldown"};
+        prompting=true;
+        try{
+            if(!connected())return new{result="disconnected"};
+            Record(plan,"windows_requested");
+            var result=await OwnerVerification.Confirm(command,cancel);
+            if(result=="verified"){
+                if(cancel.IsCancellationRequested||!connected()||!Presence.DefaultDesktop()||
+                    NativeGate(command)!="ready"||Plan(command,now)!=plan)result="stale";
+                else{
+                    var p=command.Split(' ');
+                    epoch=Guid.NewGuid().ToString("N");
+                    Record(plan,"windows_verified");
+                    var ok=ModePolicy.Set(state.ModeFile,p[0]=="default"?"default":p[0]+"s",p[1],p[2]=="inherit"?null:p[2],plan.Split('|')[4]);
+                    result=ok?"applied":"conflict";
+                    if(ok)state.CheckModes();
+                }
+            }
+            Record(plan,result);
+            return new{result,command};
+        }finally{prompting=false;nextPrompt=state.Now+15000;}
+    }
     internal bool applied;
     internal object Dispatch(ControlRequest request){
         applied=false;

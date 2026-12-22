@@ -327,6 +327,27 @@ sealed class ControllerChecks {
             var saved=Sources.All;
             try{
                 Sources.All=saved.Concat(new[]{demo}).ToArray();
+                var native="session "+session+" autopilot";
+                Assert(owner.NativeGate(native)=="ready","ordinary session can request Windows verification");
+                Assert(owner.NativeGate("setting ask false")=="invalid_command","native mode only");
+                Assert(owner.NativeGate("session t3:* autopilot")=="invalid_command","no wildcard requests");
+                state.scoped.all=true;
+                Assert(owner.NativeGate(native)=="stopped","global stop cannot request");
+                var unit=session.Substring(3);
+                state.scoped.allowed.Add(unit+"|Chrome");
+                Assert(owner.NativeGate(native)=="stopped","both route families must be free");
+                state.scoped.allowed.Add(unit+"|Desktop");
+                Assert(owner.NativeGate(native)=="ready","unrelated holds do not fence a resumed session");
+                Assert(owner.NativeGate("default - autopilot")=="stopped"&&owner.NativeGate("integration t3 autopilot")=="stopped","no widening");
+                state.scoped.units.Add(unit+"|Chrome");
+                Assert(owner.NativeGate(native)=="stopped","a fresh session stop wins");
+                state.scoped.units.Clear();
+                state.pending="request";
+                Assert(owner.NativeGate(native)=="busy"&&state.pending=="request","no pending decision is changed");
+                state.pending="";
+                state.scoped=new SessionHolds();
+                Assert(owner.NativeGate("default - inherit")=="invalid_command","cannot inherit default");
+                Assert(owner.NativeGate("default - copilot")=="ready","default may request verification");
                 foreach(string action in new[]{"integration t3 passenger","session "+session+" copilot","session "+session+" inherit","integration t3 inherit","setting minimal true"}){
                     var cmd=plan(action);
                     Assert(owner.Apply(cmd,sign(cmd),signer)=="applied",action);

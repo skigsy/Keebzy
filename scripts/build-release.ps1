@@ -37,6 +37,7 @@ try {
     Copy-Item assets/fonts/OFL.txt -Destination "$Output/Inter-OFL.txt"
     $dest = (Resolve-Path -LiteralPath $Output).ProviderPath
     & "$PSScriptRoot/build-controller.ps1" -Output (Join-Path $dest 'managed')
+    Move-Item -LiteralPath "$dest/managed/KeebzyMode.exe" -Destination "$dest/KeebzyMode.exe"
     $files = [ordered]@{}
     Get-ChildItem $dest -File -Recurse | Sort-Object FullName | ForEach-Object {
         $files[[IO.Path]::GetRelativePath($dest,$_.FullName).Replace('\','/')] = (Get-FileHash -LiteralPath $_.FullName).Hash
