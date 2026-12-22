@@ -146,6 +146,10 @@ internal static class ModeClient {
             return managed?Managed(controller,verb,String.Join(" ",target),value):
                 Local(Path.Combine(root,"state"),verb,target[0],target[1],value);
         }catch(ArgumentException){Console.Error.WriteLine(Help);return 2;}
+        catch(IOException){
+            Console.Error.WriteLine("No complete response from Keebzy. The result is unknown. Run KeebzyMode show for the same scope and check the owner audit. Do not repeat the request.");
+            return 1;
+        }
         catch(Exception e){
             Console.Error.WriteLine("Keebzy mode unavailable ("+e.GetType().Name+"). Check installation, session and owner audit. Read back before any further request.");
             return 1;

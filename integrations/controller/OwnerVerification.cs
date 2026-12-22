@@ -28,8 +28,23 @@ internal static class OwnerVerification {
         cancel.ThrowIfCancellationRequested();
         var iid=new Guid("fd596ffd-2318-558f-9dbe-d21df43764a5");
         var operation=(IAsyncOperation<UserConsentVerificationResult>)Factory().RequestVerificationForWindowAsync(hwnd,message,ref iid);
-        var result=await operation.AsTask(cancel);
-        return result==UserConsentVerificationResult.Verified?"verified":"declined";
+        // Cancellation is best-effort for the OS dialog. It must not block our
+        // deadline callback or determine how long the caller waits.
+        using(cancel.Register(()=>ThreadPool.QueueUserWorkItem(_=>{try{operation.Cancel();}catch{}}))){
+            var result=await operation.AsTask();
+            return result==UserConsentVerificationResult.Verified?"verified":"declined";
+        }
+    }
+    internal static async Task<string> WaitForDecision(Task<string> decision,CancellationToken deadline){
+        var expired=Task.Delay(Timeout.Infinite,deadline);
+        if(await Task.WhenAny(decision,expired)!=decision||deadline.IsCancellationRequested){
+            ObserveLateResult(decision);
+            return "verification_timeout";
+        }
+        return await decision;
+    }
+    static async void ObserveLateResult(Task<string> decision){
+        try{await decision.ConfigureAwait(false);}catch{}
     }
     internal static async Task<string> Confirm(string command,CancellationToken cancel){
         var p=command.Split(' ');
@@ -45,8 +60,8 @@ internal static class OwnerVerification {
             form.Controls.Add(new System.Windows.Forms.Label{Text=message,Left=20,Top=20,Width=440,Height=85,
                 Font=System.Drawing.SystemFonts.MessageBoxFont,UseMnemonic=false});
             form.Show();
-            try{return await Verify(form.Handle,message,cancel);}
-            catch(OperationCanceledException){return "cancelled";}
+            try{return await WaitForDecision(Verify(form.Handle,message,cancel),cancel);}
+            catch(OperationCanceledException){return cancel.IsCancellationRequested?"verification_timeout":"cancelled";}
             catch{return "verification_unavailable";}
             finally{form.Close();}
         }

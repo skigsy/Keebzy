@@ -134,6 +134,7 @@ internal sealed class OwnerCommands {
             sessions=state.jobs.Values.Where(j=>j.modeKey!=null&&Integration(j.modeIntegration)).Select(j=>j.modeKey).Distinct().Take(128).ToArray()};
     }
     bool prompting;
+    internal bool Prompting {get{return prompting;}}
     long nextPrompt;
     internal string NativeGate(string command){
         var p=(command??"").Split(' ');

@@ -1222,7 +1222,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
                         taskTitle=request==null||source==Sources.Unknown||request.op=="witness"?"":state.Title(request.client,source),
                         authorizationEpoch=request==null||request.modeKey==null?null:state.AuthorizationEpoch(request.client,request.route),
                         inventory=request==null?null:request.inventory,
-                        scopedPause=state.Stopped,busy=state.jobs.Values.Any(v=>v.active)||state.waiting.Count>0||state.Peer!="",
+                        scopedPause=state.Stopped,busy=ownerCommands.Prompting||state.jobs.Values.Any(v=>v.active)||state.waiting.Count>0||state.Peer!="",
                         mode=policy.mode,modeSource=policy.source,modeRevision=policy.revision,
                         modeKey=request==null?null:request.modeKey,modeIntegration=request==null?null:request.modeIntegration,
                         colorHex=request==null?null:Crew.Hex(request.modeKey),edgeColor=state.settings.color,

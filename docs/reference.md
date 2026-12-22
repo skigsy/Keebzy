@@ -140,7 +140,7 @@ The scope is `default`, `integration NAME` or `session KEY`. Choose `passenger`,
 .\KeebzyMode.exe show
 ```
 
-Managed installs route the request through the running controller. A thread under a partial Stop must already be resumed for both route families. Broader changes remain blocked while any hold exists. Active work, pending decisions and stale requests can block the change. Requests expire after 90 seconds. After an interruption, inspect the scope and the local owner audit before doing anything else. Never replay a request on timeout. Mode changes do not approve earlier actions or remove blocked targets. Read the target again before continuing.
+Managed installs route the request through the running controller. A thread under a partial Stop must already be resumed for both route families. Broader changes remain blocked while any hold exists. Active work, pending decisions and stale requests can block the change. Requests expire after 90 seconds. A `verification_timeout` leaves the current mode unchanged and discards any later Windows response. After an interruption, inspect the scope and the local owner audit before doing anything else. Never replay a request on timeout. Mode changes do not approve earlier actions or remove blocked targets. Read the target again before continuing.
 
 ### Managed owner commands
 

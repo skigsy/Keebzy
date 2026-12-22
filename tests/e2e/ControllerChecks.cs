@@ -300,6 +300,19 @@ sealed class ControllerChecks {
     }
     static void OwnerChecks(string root){
         var state=new ControlState(Path.Combine(root,"owner"));
+        // Windows may ignore IAsyncInfo.Cancel until the owner closes the dialog.
+        // Only the controller deadline can decide when the caller stops waiting.
+        var never=new System.Threading.Tasks.TaskCompletionSource<string>();
+        using(var deadline=new System.Threading.CancellationTokenSource()){
+            var pending=OwnerVerification.WaitForDecision(never.Task,deadline.Token);
+            Assert(!pending.IsCompleted,"wait for owner");
+            deadline.Cancel();
+            Assert(pending.Wait(1500)&&pending.Result=="verification_timeout","unresponsive Windows verification expires");
+            never.SetResult("verified");
+            Assert(pending.Result=="verification_timeout","late verification cannot change result");
+            Assert(OwnerVerification.WaitForDecision(never.Task,deadline.Token).Result=="verification_timeout","deadline wins a race");
+        }
+        Assert(OwnerVerification.WaitForDecision(System.Threading.Tasks.Task.FromResult("declined"),System.Threading.CancellationToken.None).Result=="declined","decline returned");
         var owner=new OwnerCommands(state);
         var session="t3:11111111-1111-4111-8111-111111111111";
         var path=state.ModeFile;
