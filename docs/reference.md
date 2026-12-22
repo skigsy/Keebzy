@@ -118,6 +118,33 @@ Optional integrations are disabled by default. In the private source catalog add
 
 Staging verifies the local catalog and file hashes. It creates no live pipe, service, startup task or session. A controller operator must preserve the previous desk state and its Stop records, provision the local pipe, supervise the desk and test peer detection and recovery before activation. With the controller online and browser connections closed, the installed executable accepts `config set controller <absolute-slot-path>`. The separate desktop client uses Node 24, the staged `route.mjs Cua` and `KEEBZY_CUA_PROFILE` set to the private slot’s `profile.json`. Do not start a second owner desk.
 
+### Managed owner commands
+
+The source build includes a PowerShell 7 client for the managed Windows controller. Use the matching controller and script together. The original 0.5.3 download predates this interface. The client reads the enrolled controller location or accepts an explicit `-Controller` directory. Each call returns JSON.
+
+```powershell
+$owner = './scripts/keebzy-owner.ps1'
+& $owner show
+& $owner show 'integration t3'
+$scope = "session t3:$env:T3CODE_THREAD_ID"
+& $owner show $scope
+$plan = & $owner plan "$scope autopilot" | ConvertFrom-Json
+& $owner plan "$scope inherit"
+& $owner plan 'integration t3 copilot'
+& $owner plan 'default - passenger'
+& $owner plan 'setting minimal true'
+```
+
+Choose an integration from `show` and a session from the active keys or a known lowercase thread UUID for that integration. Omit the session example if your client has no UUID. A client key only applies while its job is known. The response reports the policy for that selector, its source, overrides and revision. A selector identifies a policy. It cannot establish the caller's identity or prove the route is running. Holds and denials take precedence.
+
+The three modes are `passenger`, `copilot` and `autopilot`. Use `inherit` to remove an integration or session override. Boolean settings are `ask`, `transfers`, `minimal`, `randomize`, `bottom` and `reducedMotion`. Use `color` with Gold, Blue, Violet or Teal, and `monitor` with primary or an attached display device name. Use `badge <session-key> <color>` with blue, purple, cyan, green, orange, pink, yellow, red or inherit. Target permissions, pending decisions, Stop and Resume remain separate.
+
+**Authorization.** Without an independently enrolled owner signer the client can only inspect and preview. The controller reads a public RSA CSP PUBLICKEYBLOB of at least 2048 bits from the administrator-controlled 64-bit machine policy value `HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey` (REG_BINARY). Keep the private key outside the agent's reach. The client cannot enroll keys. This assumes trusted Windows administration and controller files. It does not isolate untrusted software with write access to those files.
+
+An owner-controlled signer must verify the intended scope and change and sign the exact preview payload as UTF-8 without a newline, RSA PKCS#1 v1.5 with SHA-256. Supply the resulting Base64 signature through `& $owner apply $plan.payload -Signature $signature`, then read the same scope again. No chat connector ships with the client. Never sign on the strength of a forwarded message, source label or agent assertion.
+
+A signature covers a single controller lifetime, generation, state and mode revisions, UTC ticks and command. It expires after five minutes. A successful change invalidates previous plans. Active work, holds, reviews and grants can block application. Read the local `desk/owner-audit.jsonl` for authorized attempts and results. An incomplete record or timeout requires readback before any further action. An applied change configures future behavior and never decides a pending request.
+
 In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. This route grants no extra permissions.
 
 ### Browser tools

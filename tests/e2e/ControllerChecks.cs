@@ -298,6 +298,57 @@ sealed class ControllerChecks {
             Assert(!queue.Decide("deny:"+id(6)),"no second decision");
         }
     }
+    static void OwnerChecks(string root){
+        var state=new ControlState(Path.Combine(root,"owner"));
+        var owner=new OwnerCommands(state);
+        var session="t3:11111111-1111-4111-8111-111111111111";
+        var path=state.ModeFile;
+        state.settings.permissions["example"]="block";
+        using(var signer=new System.Security.Cryptography.RSACryptoServiceProvider(2048)){
+            signer.PersistKeyInCsp=false;
+            Func<string,string> sign=payload=>Convert.ToBase64String(signer.SignData(Encoding.UTF8.GetBytes(payload),"SHA256"));
+            Func<string,string> plan=command=>owner.Plan(command,DateTime.UtcNow.Ticks);
+            string change=plan("default - autopilot");
+            Assert(!File.Exists(path),"preview cannot write");
+            Assert(owner.Apply(change,"true",signer)=="unauthorized","reject forged flag");
+            Assert(owner.Apply(change,sign(change),null)=="unauthorized","missing trust anchor");
+            Assert(owner.Apply(change.Replace("autopilot","passenger"),sign(change),signer)=="unauthorized","reject changed value");
+            owner.reviewOpen=()=>true;
+            Assert(owner.Apply(change,sign(change),signer)=="busy","file review preserved");
+            owner.reviewOpen=()=>false;
+            state.pending="pending";
+            Assert(owner.Apply(change,sign(change),signer)=="busy"&&!File.Exists(path)&&state.pending=="pending","pending review preserved");
+            state.pending="";
+            Assert(owner.Apply(change,sign(change),signer)=="applied","owner signed default");
+            Assert(owner.Apply(change,sign(change),signer)=="stale","replay");
+            var stale=owner.Plan("default - passenger",DateTime.UtcNow.AddMinutes(-6).Ticks);
+            Assert(owner.Apply(stale,sign(stale),signer)=="stale","expired");
+            var demo=new Source("t3","Test","Test",System.Drawing.Color.Black);
+            var saved=Sources.All;
+            try{
+                Sources.All=saved.Concat(new[]{demo}).ToArray();
+                foreach(string action in new[]{"integration t3 passenger","session "+session+" copilot","session "+session+" inherit","integration t3 inherit","setting minimal true"}){
+                    var cmd=plan(action);
+                    Assert(owner.Apply(cmd,sign(cmd),signer)=="applied",action);
+                    var selected=ModePolicy.Read(path,session,"t3");
+                    Assert(selected.mode==(action.EndsWith("copilot")?"copilot":action.StartsWith("integration t3 passenger")||action.StartsWith("session")?"passenger":"autopilot"),"precedence");
+                }
+                var view=new JavaScriptSerializer().Serialize(owner.Dispatch(new ControlRequest{op="owner_show",command="session "+session}));
+                Assert(view.Contains("\"source\":\"default\"")&&view.Contains("\"sessionMode\":\"inherit\""),"wire readback");
+                var proposed=plan("session "+session+" passenger");
+                Assert(ModePolicy.Set(path,"default",null,"copilot")&&owner.Apply(proposed,sign(proposed),signer)=="stale","owner edit wins");
+                Assert(!ModePolicy.Set(path,"default",null,"autopilot","wrong"),"compare revision inside lock");
+                Assert(File.ReadAllLines(Path.Combine(state.root,"owner-audit.jsonl")).Length==12,"authorized and applied audit");
+                Assert(state.settings.minimal&&state.settings.permissions["example"]=="block","preserve denials");
+                foreach(var invalid in new[]{"default - inherit","integration fake autopilot","session t3:* autopilot","setting permissions allow","review all approve","resume all true","setting ask true extra"}){
+                    Assert(plan(invalid)==null,"refuse "+invalid);
+                }
+                state.Hold("stopped");
+                var held=plan("default - copilot");
+                Assert(owner.Apply(held,sign(held),signer)=="busy"&&state.Stopped,"hold preserved");
+            }finally{Sources.All=saved;}
+        }
+    }
     static int Main(string[] args){
         try{
             if(args.Length==1&&(args[0]=="browser"||args[0]=="background")){FixtureDesk(args[0]=="background");return 0;}
@@ -306,7 +357,7 @@ sealed class ControllerChecks {
             var s=new ControlState(root);
             var fixture=Sources.LocalTest;
             Assert(fixture!=Sources.Unknown,"Invalid fallback");
-            Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
+            OwnerChecks(root);Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
             Assert(Sources.Channels.Count==0,"A public build cannot carry local channels");
             Assert(!OwnerInput.Hardware(),"No message must not confer approval");
             var sites=new ControlState(Path.Combine(root,"sites"));

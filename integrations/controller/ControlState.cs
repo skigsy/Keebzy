@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 internal sealed class ControlRequest {
+    public string command,signature;
     public string op, client, route, action, site, risk, id, thread;
     internal int caller;
     internal long callerStarted;

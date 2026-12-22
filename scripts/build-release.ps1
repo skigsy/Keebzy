@@ -32,7 +32,7 @@ try {
     New-Item -ItemType Directory -Force $docs | Out-Null
     Copy-Item -LiteralPath $artifacts.executable -Destination "$Output/keebzy.exe"
     Copy-Item -LiteralPath "$Output/keebzy.exe" -Destination "$Output/KeebzySetup.exe"
-    Copy-Item README.md, LICENSE, scripts/stage-managed.ps1, scripts/test-release.ps1 -Destination $Output
+    Copy-Item README.md, LICENSE, scripts/stage-managed.ps1, scripts/test-release.ps1, scripts/keebzy-owner.ps1 -Destination $Output
     Copy-Item docs/reference.md,docs/porting.md,docs/trials.md -Destination $docs
     Copy-Item assets/fonts/OFL.txt -Destination "$Output/Inter-OFL.txt"
     $dest = (Resolve-Path -LiteralPath $Output).ProviderPath

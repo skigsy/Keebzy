@@ -4,7 +4,7 @@ using System.Linq;
 using System.Web.Script.Serialization;
 using Map=System.Collections.Generic.Dictionary<string,object>;
 
-// Only an owner UI handling trusted hardware input may call Set.
+// Set requires hardware owner input or a verified, revision-bound owner command.
 // The key and integration come from authenticated transport state, never tool arguments.
 internal sealed class ModePolicy {
     internal string mode="passenger",source="invalid",revision="";
@@ -41,7 +41,7 @@ internal sealed class ModePolicy {
             return policy;
         }catch{return new ModePolicy();}
     }
-    internal static bool Set(string path,string group,string key,string mode){
+    internal static bool Set(string path,string group,string key,string mode,string expected=null){
         if(mode!=null&&!Known(mode))return false;
         if(group=="default"){if(mode==null)return false;}
         else if((group!="sessions"&&group!="integrations")||String.IsNullOrEmpty(key))return false;
@@ -49,6 +49,7 @@ internal sealed class ModePolicy {
         try{
             using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
                 var doc=Load(path);
+                if(expected!=null&&!Equals(doc["revision"],expected))return false;
                 if(group=="default")doc[group]=mode;
                 else if(mode==null)((Map)doc[group]).Remove(key);
                 else ((Map)doc[group])[key]=mode;

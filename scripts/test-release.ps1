@@ -14,7 +14,7 @@ function Assert-ReleaseFile([string]$Folder,[string]$Name,[string]$Expected) {
     $path=Join-Path $Folder $Name
     if((Get-FileHash -LiteralPath $path).Hash -ne $Expected){throw "Shared file mismatch $Name"}
 }
-$required=@('stage-managed.ps1','test-release.ps1','keebzy.exe','KeebzySetup.exe','LICENSE','README.md','docs/reference.md','docs/porting.md','docs/trials.md','Inter-OFL.txt',
+$required=@('keebzy-owner.ps1','stage-managed.ps1','test-release.ps1','keebzy.exe','KeebzySetup.exe','LICENSE','README.md','docs/reference.md','docs/porting.md','docs/trials.md','Inter-OFL.txt',
     'managed/T3PresenceOverlay.exe','managed/T3CuaDesktop.exe','managed/cua-pointer.mjs','managed/desk.mjs','managed/driver.mjs',
     'managed/handoff.mjs','managed/profile.mjs','managed/route.mjs','managed/verified.mjs')
 $extension=@('approve.html','approve.js','idle.png','inter-OFL.txt','inter.woff2','keebzy-wordmark.png','keebzy-wordmark.svg','manifest.json','owner.css','paused.png','popup.html','popup.js','review.png','solid.png','worker.js')

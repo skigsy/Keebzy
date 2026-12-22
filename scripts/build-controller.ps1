@@ -9,7 +9,7 @@ $js=Join-Path $base 'integrations/cua'
 if(Test-Path -LiteralPath $Output){throw 'Controller destination exists'}
 $dest=(New-Item -ItemType Directory -Path $Output).FullName
 $csc=Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-$shared=@('PresenceOverlay','ControlState','ControlDesk','DeskStyle','DesktopFrame','Sources','DeskProjection','Delivery','Crew','Roster') |
+$shared=@('PresenceOverlay','ControlState','OwnerCommands','ControlDesk','DeskStyle','DesktopFrame','Sources','DeskProjection','Delivery','Crew','Roster') |
     ForEach-Object {Join-Path $native "$_.cs"}
 $shared+=(Join-Path $base "src/Protection.cs")
 $shared+=(Join-Path $base "src/Fonts.cs")

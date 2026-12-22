@@ -16,6 +16,9 @@ using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
 internal sealed partial class ControlDesk : ApplicationContext {
+    readonly OwnerCommands ownerCommands;
+    bool syncingSettings;
+    Action syncSettings=delegate{};
     readonly ControlState state;
     readonly NotifyIcon icon;
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
@@ -122,10 +125,12 @@ internal sealed partial class ControlDesk : ApplicationContext {
         // which delays Esc, so the desk runs at normal with an above-normal UI thread.
         try{using(var self=Process.GetCurrentProcess())if(self.PriorityClass==ProcessPriorityClass.BelowNormal||self.PriorityClass==ProcessPriorityClass.Idle)self.PriorityClass=ProcessPriorityClass.Normal;}catch{}
         Thread.CurrentThread.Priority=ThreadPriority.AboveNormal;
-        fixture=test;pipe=name;state=new ControlState(Root);
+        fixture=test;pipe=name;state=new ControlState(Root);ownerCommands=new OwnerCommands(state);
         state.ownerQueue=true;
         queue=new ReviewQueue(state.root){Local=()=>state.Reviews,DecideLocal=state.Choose};
         queue.Eligible=state.BrowserReview;
+        ownerCommands.reviewOpen=()=>reviewOpen||queue.items.Count!=0||
+            (Directory.Exists(Path.Combine(state.root,"reviews"))&&Directory.EnumerateFiles(Path.Combine(state.root,"reviews")).Any());
         queue.Accent=r=>{
             var agent=rosterView.agents.FirstOrDefault(a=>a.Key==r.modeKey);
             return agent==null?DeskStyle.Emerald:agent.Ink;
@@ -151,15 +156,16 @@ internal sealed partial class ControlDesk : ApplicationContext {
         ButtonAt(panel,"Stop all",197,194,165,()=>Hold("stopped"));
         ButtonAt(panel,"Resume all",370,194,180,()=>OwnerResumeAll(OwnerInput.Owner()));
         Heading(panel,"Appearance",236);
-        Check("Ask for new sites and apps",24,388,state.settings.ask,v=>{state.settings.ask=v;state.PolicyChanged();});
-        Check("Review sensitive forms",292,388,state.settings.transfers,v=>{state.settings.transfers=v;state.PolicyChanged();});
-        Check("Minimal badges",24,268,state.settings.minimal,v=>state.settings.minimal=v);
-        Check("Randomize colors",292,268,state.settings.randomize,v=>{state.settings.randomize=v;Crew.Shuffle();});
+        Check("Ask for new sites and apps",24,388,()=>state.settings.ask,v=>{state.settings.ask=v;state.PolicyChanged();});
+        Check("Review sensitive forms",292,388,()=>state.settings.transfers,v=>{state.settings.transfers=v;state.PolicyChanged();});
+        Check("Minimal badges",24,268,()=>state.settings.minimal,v=>state.settings.minimal=v);
+        Check("Randomize colors",292,268,()=>state.settings.randomize,v=>{state.settings.randomize=v;Crew.Shuffle();});
         TextLabel(panel,"Edge accent",24,316,84,26,9.5f);
         int left=110;
         foreach(string shade in new[]{"Gold","Blue","Violet","Teal"}){
             var choice=new AccentChoice(shade){Left=left,Top=312,Width=104,Height=30,Checked=shade==state.settings.color};
-            choice.CheckedChanged+=(o,e)=>{if(choice.Checked){state.settings.color=choice.Text;state.Save();}};
+            choice.CheckedChanged+=(o,e)=>{if(!syncingSettings&&choice.Checked){state.settings.color=choice.Text;state.Save();}};
+            syncSettings+=()=>choice.Checked=choice.Text==state.settings.color;
             panel.Controls.Add(choice);left+=112;
         }
         Heading(panel,"Permissions",354);
@@ -188,6 +194,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         foreach(var screen in Screen.AllScreens)displays[screen.DeviceName]=screen.DeviceName;
         ConfigureList(displayBox,24,753,245,"Capsule display",displays,state.settings.monitor,key=>{state.settings.monitor=key;state.Save();});
         ButtonAt(panel,"Copy window reference",278,753,272,Pick);
+        syncSettings+=()=>displayBox.Text=(state.settings.monitor==""||state.settings.monitor==null?"Primary display":state.settings.monitor)+"   \u2304";
         icon=new NotifyIcon{Text="Keebzy",Icon=idleRobot,Visible=!fixture};
         var menu=DeskMenuRenderer.Create();
         DeskMenuRenderer.Item(menu,"Settings","\uE713",Open);
@@ -364,11 +371,12 @@ internal sealed partial class ControlDesk : ApplicationContext {
         var b=new DeskButton{Text=s,Left=x,Top=y,Width=w,Height=34};
         b.Click+=(o,e)=>action();f.Controls.Add(b);
     }
-    void Check(string s,int x,int y,bool value,Action<bool> save){
-        var c=new DeskCheck{Text=s,Left=x,Top=y,Checked=value,Width=258,Height=36};
+    void Check(string s,int x,int y,Func<bool> value,Action<bool> save){
+        var c=new DeskCheck{Text=s,Left=x,Top=y,Checked=value(),Width=258,Height=36};
+        syncSettings+=()=>c.Checked=value();
         bool reverting=false;
         c.CheckedChanged+=(o,e)=>{
-            if(reverting)return;
+            if(syncingSettings||reverting)return;
             if(!OwnerInput.Owner()){reverting=true;c.Checked=!c.Checked;reverting=false;return;}
             save(c.Checked);state.Save();};panel.Controls.Add(c);
     }
@@ -1167,6 +1175,15 @@ internal sealed partial class ControlDesk : ApplicationContext {
             while(true){
                 string result=null;
                 reply=(string)dispatcher.Invoke(new Func<string>(()=>{
+                    if(request!=null&&(request.op=="owner_show"||request.op=="owner_plan"||request.op=="owner_apply")){
+                        var response=ownerCommands.Dispatch(request);
+                        if(request.op=="owner_apply"&&ownerCommands.applied){
+                            syncingSettings=true;
+                            try{syncSettings();}finally{syncingSettings=false;}
+                            CheckPolicy();Refresh();
+                        }
+                        return new JavaScriptSerializer().Serialize(response);
+                    }
                     if(request!=null&&(request.op=="probe"||request.op=="publish"))
                         return json.Serialize(state.SampleTurn(request,source,state.Now));
                     if(request!=null&&request.review!=null&&request.decision==null&&state.waiting.ContainsKey(request)){
