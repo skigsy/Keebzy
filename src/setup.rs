@@ -1312,7 +1312,7 @@ mod acl {
         owner_only(dir).map_err(io::Error::other)
     }
 
-    /// Read the DACL back as SDDL: protected, and every entry is the user, SYSTEM or Administrators.
+    /// Compare the actual trustee SIDs. SDDL can abbreviate the current user as LA.
     pub fn owner_only(dir: &Path) -> Result<(), String> {
         let sid = user_sid().map_err(|e| e.to_string())?;
         let out = Command::new("powershell.exe")
@@ -1320,7 +1320,16 @@ mod acl {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "(Get-Acl -LiteralPath $env:KEEBZY_ACL_PATH).Sddl",
+                r#"
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:KEEBZY_ACL_PATH
+if (!$acl.AreAccessRulesProtected) { throw 'the state folder still inherits permissions' }
+$raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+foreach ($ace in $raw.DiscretionaryAcl) {
+    if (!$ace.SecurityIdentifier) { throw 'unknown access entry' }
+    $ace.SecurityIdentifier.Value
+}
+"#,
             ])
             .env("KEEBZY_ACL_PATH", dir)
             // An inherited PowerShell 7 module path breaks Get-Acl in Windows PowerShell.
@@ -1328,25 +1337,37 @@ mod acl {
             .stdin(Stdio::null())
             .output()
             .map_err(|e| e.to_string())?;
-        let sddl = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let dacl = sddl
-            .split_once("D:")
-            .map(|(_, d)| d.split("S:").next().unwrap_or(d))
-            .ok_or_else(|| {
-                let why = String::from_utf8_lossy(&out.stderr);
-                format!("could not read permissions: {}", why.trim())
-            })?;
-        let (flags, aces) = dacl.split_once('(').ok_or("empty DACL")?;
-        if !flags.contains('P') {
-            return Err("the state folder still inherits permissions".into());
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("could not read permissions: {}", why.trim()));
         }
-        for ace in aces.trim_end_matches(')').split(")(") {
-            let trustee = ace.rsplit(';').next().unwrap_or("");
-            if !(trustee == sid || trustee == "SY" || trustee == "BA") {
+        check_trustees(&sid, &String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn check_trustees(user: &str, entries: &str) -> Result<(), String> {
+        if entries.trim().is_empty() {
+            return Err("empty DACL".into());
+        }
+        for trustee in entries.lines() {
+            // The installing user, SYSTEM and built-in Administrators only.
+            if trustee != user && trustee != "S-1-5-18" && trustee != "S-1-5-32-544" {
                 return Err(format!("unexpected access entry for {trustee}"));
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn administrator_must_match_the_actual_user() {
+        let admin = "S-1-5-21-1-2-3-500";
+        let user = "S-1-5-21-1-2-3-1001";
+        let entries = format!("{admin}\r\nS-1-5-18\r\nS-1-5-32-544\r\n");
+        assert!(check_trustees(admin, &entries).is_ok());
+        assert!(check_trustees(user, &entries).is_err());
+        assert!(check_trustees("S-1-5-21-3-2-1-500", &entries).is_err());
+        assert!(check_trustees(admin, "LA").is_err());
+        assert!(check_trustees(admin, &format!("{entries}S-1-1-0")).is_err());
+        assert!(check_trustees(admin, "").is_err());
     }
 }
 
