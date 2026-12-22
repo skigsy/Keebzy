@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.3. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.4. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -120,32 +120,35 @@ Staging verifies the local catalog and file hashes. It creates no live pipe, ser
 
 ### Native mode and settings CLI
 
-Use `KeebzyMode.exe` from the verified Windows distribution, next to `KeebzySetup.exe`. Run it under the Windows account that installed Keebzy at the default location. It works on both managed and standalone installs without opening Keebzy’s UI or requiring Windows Hello prompts.
+Use `keebzy.exe` directly (or the standalone `KeebzyMode.exe` helper) under the Windows account that installed Keebzy. Both work on managed and standalone installs without opening Keebzy’s UI or requiring Windows Hello prompts.
 
 ```powershell
 # Inspect current mode, settings, permissions and holds
-.\KeebzyMode.exe show default
+keebzy mode show default
+keebzy settings show --json
 
 # Change mode immediately (default, integration, or session)
-.\KeebzyMode.exe set autopilot default
-.\KeebzyMode.exe set copilot integration t3
-.\KeebzyMode.exe set autopilot session t3:<uuid>
-.\KeebzyMode.exe set inherit session t3:<uuid>
+keebzy mode set autopilot default
+keebzy mode set copilot integration t3
+keebzy mode set autopilot session t3:<uuid>
+keebzy mode set inherit session t3:<uuid>
 
 # In a managed T3 shell, omitting the scope targets that thread automatically
-.\KeebzyMode.exe show
-.\KeebzyMode.exe set autopilot
+keebzy mode show
+keebzy mode set autopilot
 
 # Change UI settings, session badge colors, auto colors, and site/app permissions
-.\KeebzyMode.exe setting ask false
-.\KeebzyMode.exe setting transfers true
-.\KeebzyMode.exe setting minimal true
-.\KeebzyMode.exe setting color Blue
-.\KeebzyMode.exe badge t3:<uuid> cyan
-.\KeebzyMode.exe permission https://example.com allow
-.\KeebzyMode.exe permission https://example.com forget
-.\KeebzyMode.exe shuffle
+keebzy settings set ask false
+keebzy settings set transfers true
+keebzy settings set minimal true
+keebzy settings set color Blue
+keebzy settings badge t3:<uuid> cyan
+keebzy settings permission https://example.com allow
+keebzy settings permission https://example.com forget
+keebzy settings shuffle
 ```
+
+`KeebzyMode.exe` remains included beside `KeebzySetup.exe` with matching commands (`show`, `set`, `setting`, `badge`, `permission`, `shuffle`, plus optional `--root <dir>` and optional Windows Hello `check` / `verify`).
 
 **Show** reads the effective mode, source, settings, permissions, integrations, sessions and holds. **Set** applies the change immediately through the running controller (on managed installs) or atomic state files (on standalone installs), syncs the UI, records the change in `owner-audit.jsonl`, and reads the updated state back. Every direct change preserves existing Stop/Esc holds and never auto-approves pending reviews. Mode changes invalidate stale leases and reviews whose effective mode changed.
 
@@ -290,6 +293,8 @@ To remove, use **Remove** in the popup or remove the card in `chrome://extension
 | `install browser\|desktop\|both [--root DIR] [--label NAME] [--yield-to …]` | Installs only the selected adapters. |
 | `upgrade [--root DIR] [--yield-to …]` | Replaces the installed build and extension files, preserving state. |
 | `config [--root DIR]` / `config set yield-to\|protected-apps\|blocked-sites VALUE` | Shows or updates settings without reinstalling. |
+| `mode [show] [scope]` / `mode set <mode> [scope]` | Reads or updates default, integration, or session control mode directly. |
+| `settings [show]` / `settings set\|badge\|permission\|shuffle ...` | Reads or updates UI settings, session badge colors, auto colors, and managed target permissions directly. |
 | `verify [--root DIR]` | Checks the install, loaded extension version and client's tool list. |
 | `doctor [--root DIR]` | Runs those checks plus writability and bridge diagnostics with suggested fixes. |
 | `clients` / `connect <client> [--allow]` / `disconnect <client>` | Lists detected MCP clients and safely patches or reverses their Keebzy entry. |

@@ -6,6 +6,7 @@ mod desktop;
 mod host;
 mod host_reviews;
 mod mcp;
+mod mode;
 mod peer;
 mod plan;
 mod policy;
@@ -20,6 +21,13 @@ keebzy install browser|desktop|both [--profile standard|advanced|managed] [--roo
 keebzy upgrade [--root DIR] [--yield-to auto|muse|off] [--json]
 keebzy config [--root DIR] [--json]
 keebzy config set yield-to|protected-apps|blocked-sites|controller VALUE [--root DIR] [--json]
+keebzy mode [show] [default | integration NAME | session KEY] [--root DIR] [--json]
+keebzy mode set autopilot|copilot|passenger|inherit [default | integration NAME | session KEY] [--root DIR] [--json]
+keebzy settings [show] [--root DIR] [--json]
+keebzy settings set <key> <value> [--root DIR] [--json]
+keebzy settings badge <session-key> <color|inherit> [--root DIR] [--json]
+keebzy settings permission <target> <allow|block|forget> [--root DIR] [--json]
+keebzy settings shuffle [--root DIR] [--json]
 keebzy verify [--root DIR] [--json]
 keebzy doctor [--root DIR] [--json]
 keebzy clients [--json]
@@ -92,9 +100,9 @@ fn profile_mode(
 }
 
 fn run(mut args: Vec<String>) -> Result<(), String> {
-    let json = args.last().map(String::as_str) == Some("--json");
+    let json = args.iter().any(|a| a == "--json");
     if json {
-        args.pop();
+        args.retain(|a| a != "--json");
     }
     let Some(command) = args.first().cloned() else {
         println!("{USAGE}");
@@ -169,6 +177,16 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             };
             let report = setup::config(get(&named, "root").map(PathBuf::from), change)?;
             print(report.clone(), setup::describe_config(&report));
+        }
+        "mode" => {
+            let (extra, named) = options(rest, &["root"])?;
+            let report = mode::mode(get(&named, "root").map(PathBuf::from), &extra)?;
+            print(report.clone(), mode::describe_mode(&report));
+        }
+        "settings" => {
+            let (extra, named) = options(rest, &["root"])?;
+            let report = mode::settings(get(&named, "root").map(PathBuf::from), &extra)?;
+            print(report.clone(), mode::describe_settings(&report));
         }
         "verify" => {
             let (extra, named) = options(rest, &["root"])?;

@@ -146,7 +146,7 @@ fn redirected(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn root_or_default(root: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn root_or_default(root: Option<PathBuf>) -> Result<PathBuf, String> {
     let root = match root {
         Some(r) => r,
         None => {

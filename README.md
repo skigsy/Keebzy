@@ -8,7 +8,7 @@
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.3
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.4
 
 [**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 
@@ -135,7 +135,7 @@ For a list of named items, **Allow once** covers one item and its confirmation. 
 
 ## Install in one prompt
 
-**Change modes and settings from an agent or terminal.** The distribution includes `KeebzyMode.exe` beside the installer. Run `KeebzyMode show` to inspect effective modes, settings and permissions, or `KeebzyMode set autopilot` / `KeebzyMode setting ask false` / `KeebzyMode permission https://example.com allow` to update Keebzy directly without opening the UI. [CLI mode and settings reference](docs/reference.md#native-mode-and-settings-cli).
+**Change modes and settings from an agent or terminal.** Run `keebzy mode show` / `keebzy mode set autopilot` / `keebzy settings set ask false` / `keebzy settings permission https://example.com allow` directly through `keebzy.exe` (or `KeebzyMode.exe`) without opening the UI. [CLI mode and settings reference](docs/reference.md#native-mode-and-settings-cli).
 
 On Windows x64, open **KeebzySetup.exe** from a verified build. Choose browser, desktop or both. Select **Install Keebzy** to confirm. The installer walks you through pairing and checks the installed tools. Browser control requires Chrome 116+ and a separate extension pairing step. Desktop control requires an interactive, non-elevated Windows session. Use an AI app with local MCP support.
 

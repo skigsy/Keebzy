@@ -45,7 +45,12 @@ impl Desk {
     fn transact(&self, msg: &Value) -> io::Result<Value> {
         self.transact_pending(msg, || {})
     }
-    fn transact_pending(&self, msg: &Value, mut heartbeat: impl FnMut()) -> io::Result<Value> {
+    fn transact_bounded(
+        &self,
+        msg: &Value,
+        max_bytes: u64,
+        mut heartbeat: impl FnMut(),
+    ) -> io::Result<Value> {
         if msg["op"] != "stop" && self.0.join("recovery.blocked").try_exists()? {
             return Err(io::Error::other(OFFLINE));
         }
@@ -78,8 +83,11 @@ impl Desk {
         let mut reader = std::io::BufReader::new(file);
         loop {
             let mut line = Vec::new();
-            let n = reader.by_ref().take(4097).read_until(b'\n', &mut line)?;
-            if n == 0 || n > 4096 || line.last() != Some(&b'\n') {
+            let n = reader
+                .by_ref()
+                .take(max_bytes + 1)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 || n as u64 > max_bytes || line.last() != Some(&b'\n') {
                 return Err(io::Error::other(OFFLINE));
             }
             let reply: Value = serde_json::from_slice(&line)?;
@@ -89,6 +97,27 @@ impl Desk {
             }
             return Ok(reply);
         }
+    }
+    fn transact_pending(&self, msg: &Value, heartbeat: impl FnMut()) -> io::Result<Value> {
+        self.transact_bounded(msg, 4096, heartbeat)
+    }
+    pub fn owner_exchange(&self, op: &str, command: &str) -> Result<Value, String> {
+        let msg = json!({"op": op, "command": command});
+        if msg.to_string().len() >= 4095 {
+            return Err("Owner command request is too large.".into());
+        }
+        let desk = self.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = tx.send(desk.transact_bounded(&msg, 65536, || {}));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                "No complete response from Keebzy controller. Run `keebzy mode show` and check owner-audit.jsonl."
+                    .to_owned()
+            })
     }
     fn send(&self, msg: Value) -> Result<Value, String> {
         let msg_is_stop = msg["op"] == "stop";

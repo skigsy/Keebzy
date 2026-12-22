@@ -327,6 +327,11 @@ sealed class Overlay : PresenceWindow {
         }
         bool wasStopped=stopped;
         try{stopped=File.Exists(control)&&Str(json.Deserialize<Map>(Read(control)),"state")!="running";}catch{stopped=true;}
+        minimal=File.Exists(Path.Combine(state,"minimal-badges"));
+        hideCursors=File.Exists(Path.Combine(state,"hide-cursors"));
+        shuffle=!File.Exists(Path.Combine(state,"ordered-colors"));
+        bottom=File.Exists(Path.Combine(state,"bottom"));
+        reduced=File.Exists(Path.Combine(state,"reduce-motion"));
         shown=active;
         // A killed UI Automation helper cannot run its review cleanup. Retire only its
         // known files. Browser reviews have a separate lifecycle and no helper PID.
