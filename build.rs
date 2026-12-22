@@ -31,7 +31,15 @@ fn main() {
     let dir = PathBuf::from(env::var_os("SystemRoot").unwrap())
         .join(r"Microsoft.NET\Framework64\v4.0.30319");
     let icon = windows_icon(&root, exe.parent().unwrap());
-    let mut compiler = Command::new(dir.join("csc.exe"));
+    println!("cargo:rerun-if-env-changed=KEEBZY_RELEASE_CSC");
+    let mut compiler = if let Some(csc) = env::var_os("KEEBZY_RELEASE_CSC") {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(&csc).display());
+        let mut command = Command::new(csc);
+        command.args(["/deterministic+", "/codepage:65001"]);
+        command
+    } else {
+        Command::new(dir.join("csc.exe"))
+    };
     compiler.arg(format!("/win32icon:{}", icon.display()));
     compiler.args([
         "/nologo",

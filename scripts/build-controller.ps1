@@ -27,6 +27,10 @@ $kits=Get-ItemPropertyValue -Path 'HKLM:/SOFTWARE/Microsoft/Windows Kits/Install
 $meta=Get-ChildItem "$kits/UnionMetadata" -Directory | Where-Object Name -Match '^10\.0\.\d+\.0$' |
     Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
 if (!$meta) {throw 'Windows 10 or newer SDK metadata required'}
+if ($env:KEEBZY_RELEASE_CSC) {
+    $csc = $env:KEEBZY_RELEASE_CSC
+    $flags += '/deterministic+'
+}
 $flags+=@('/r:System.Runtime.dll','/r:System.Runtime.WindowsRuntime.dll',"/r:$($meta.FullName)/Windows.winmd")
 & $csc @flags @res "/out:$dest/T3PresenceOverlay.exe" @shared
 if($LASTEXITCODE){throw 'Controller build failed'}

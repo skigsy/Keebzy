@@ -32,6 +32,9 @@ jobs:
       - name: Build, unpack and exercise the candidate
         run: ./scripts/check-candidate.ps1 -Output "$env:RUNNER_TEMP/trial" -Commit $env:GITHUB_SHA
         shell: pwsh
+      - name: Rebuild from the same commit in a fresh directory
+        run: ./scripts/test-rebuild.ps1 -Trial "$env:RUNNER_TEMP/trial"
+        shell: pwsh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: verification-${{ github.sha }}

@@ -5,13 +5,27 @@ $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 Push-Location (Split-Path $PSScriptRoot -Parent)
 $previous=$env:CARGO_ENCODED_RUSTFLAGS
+$previousCompiler=$env:KEEBZY_RELEASE_CSC
 try {
+    # The Framework compiler writes fresh module IDs on every invocation.
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (!(Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio Installer with vswhere is required for releases.' }
+    $compiler = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.Roslyn.Compiler -find 'MSBuild\Current\Bin\Roslyn\csc.exe'
+    if ($LASTEXITCODE -or !$compiler -or !(Test-Path -LiteralPath $compiler)) {
+        throw 'Install the Visual Studio Roslyn compiler component before building a release.'
+    }
+    $env:KEEBZY_RELEASE_CSC = $compiler
+    Write-Host "Roslyn $(& $compiler /version)"
+
     if ((Test-Path -LiteralPath $Output) -and (Get-ChildItem -Force -LiteralPath $Output)) { throw 'Choose a fresh output directory.' }
     # Preserve flags and paths containing spaces. Rust embeds panic locations from dependencies.
     $flags = if ($previous) { $previous.Split([char]31) } elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS -split '\s+' }
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
     $roots = @((Get-Location).ProviderPath, [IO.Path]::GetFullPath($cargoHome))
-    $flags = @($flags | Where-Object { $_ }) + @('-C','target-feature=+crt-static',
+    $target = (cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json).target_directory
+    $roots += $target
+    $flags = @($flags | Where-Object { $_ }) + @('-C','target-feature=+crt-static','-C','link-arg=/Brepro',
+        "--remap-path-prefix=$target=/target",
         "--remap-path-prefix=$($roots[0])=/source","--remap-path-prefix=$($roots[1])=/cargo")
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     $artifacts = cargo build --release --locked --offline --message-format=json-render-diagnostics |
@@ -52,5 +66,6 @@ try {
     Write-Host "Staged release files in $dest"
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS=$previous
+    $env:KEEBZY_RELEASE_CSC=$previousCompiler
     Pop-Location
 }

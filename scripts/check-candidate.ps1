@@ -27,7 +27,7 @@ try {
     $manifest = (Get-FileHash "$dest/dist/manifest.json").Hash
     $version = (Get-Content "$dest/dist/manifest.json" -Raw | ConvertFrom-Json).version
     $zip = Join-Path $dest "keebzy-$version-windows-x64.zip"
-    Compress-Archive -Path "$dest/dist/*" -DestinationPath $zip
+    & "$PSScriptRoot/write-zip.ps1" -Directory "$dest/dist" -Archive $zip
     Expand-Archive -LiteralPath $zip -DestinationPath "$dest/unpacked"
     & "$PSScriptRoot/test-release.ps1" -Distribution "$dest/unpacked" -ExpectedManifest $manifest
     $exe = "$dest/unpacked/keebzy.exe"
