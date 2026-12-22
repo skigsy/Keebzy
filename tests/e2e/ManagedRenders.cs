@@ -9,19 +9,65 @@ using System.Linq;
 using System.Windows.Forms;
 
 internal sealed partial class ControlDesk {
+    // Opt-in on an interactive test desktop. Only the disposable desk's own forms.
+    static void CheckSettings(ControlDesk desk){
+        using(var cover=new Form()){
+            var f=desk.panel;
+            desk.Open();
+            foreach(string scenario in new[]{"off-screen","minimized","hidden","behind","repeat"}){
+                if(scenario=="off-screen")f.Location=new Point(-30000,-30000);
+                if(scenario=="minimized")f.WindowState=FormWindowState.Minimized;
+                if(scenario=="hidden")f.Hide();
+                if(scenario=="behind"){cover.Show();cover.Activate();}
+                desk.icon.ContextMenuStrip.Items[0].PerformClick();
+                Application.DoEvents();
+                var area=Screen.FromPoint(Cursor.Position).WorkingArea;
+                if(!f.Visible||f.WindowState!=FormWindowState.Normal||!area.Contains(f.Bounds)||
+                    (GetForegroundWindow()!=f.Handle&&!f.TopMost))
+                    throw new Exception("Settings failed to restore: "+scenario+" "+f.Bounds+" visible="+f.Visible+" state="+f.WindowState+
+                        " topmost="+f.TopMost+" active="+(Form.ActiveForm==f)+" foreground="+(GetForegroundWindow()==f.Handle));
+            }
+            var wait=System.Diagnostics.Stopwatch.StartNew();
+            while(f.TopMost&&wait.ElapsedMilliseconds<2500){Application.DoEvents();System.Threading.Thread.Sleep(10);}
+            if(f.TopMost)throw new Exception("Settings stayed pinned");
+            f.Hide();
+        }
+    }
     internal static void RenderSettings(string directory,float scale,List<AgentRow> agents,string subject){
         using(var desk=new ControlDesk("",true)){
-            desk.summary.Text="3 agents · 3 working";
-            desk.work.Display(agents.Take(2).Select(a=>new SessionRow{label=a.label,title=a.title,source=a.source,surface=a.routes[0].surface,activity=a.detail}).ToList(),new string[0],true);
+            if(scale==1&&Environment.GetEnvironmentVariable("KEEBZY_TEST_SETTINGS")=="1")CheckSettings(desk);
+            var sample=new ControlRequest{op="enter",client="sample",id="one",action="list_windows",observe=true,route="Cua"};
+            if(desk.state.Handle(sample,Sources.LocalTest)!="ok")throw new Exception("sample");
+            sample.client="other";sample.id="two";sample.route="Chrome";sample.action="list_pages";
+            if(desk.state.Handle(sample,Sources.LocalTest)!="ok")throw new Exception("second sample");
+            desk.state.StopSession("sample","Cua");
+            var rows=DeskProjection.ActivityRows(desk.state);
+            desk.summary.Text=DeskProjection.PauseSummary(desk.state,rows);
+            desk.DisplayActivity(rows);
             desk.permissions.Items.Add("Allow     ·     https://projects.example");
             desk.permissions.Items.Add("Block     ·     https://other.example");
             var menu=desk.icon.ContextMenuStrip;
-            menu.Items[1].Text="Show activity · 3 agents";
+            desk.UpdateTray(menu);desk.UpdateTray(menu);
+            if(menu.Items.Count!=TrayCommands+3||!menu.Items[TrayCommands+1].Text.Contains("Windows · Paused since")||
+                !menu.Items[TrayCommands+2].Text.Contains("Chrome · Running since")||
+                menu.Items.Cast<ToolStripItem>().Any(i=>i.Text=="Resume all"))throw new Exception("mixed tray");
+            if(!desk.work.Controls.OfType<DeskButton>().Any(b=>b.Text=="Resume"&&b.AccessibleName.Contains("Windows")))
+                throw new Exception("missing row resume");
             menu.Font=DeskStyle.UiFont(9.25f*scale,FontStyle.Regular,GraphicsUnit.Point);
             foreach(ToolStripItem item in menu.Items)item.Height=(int)(item.Height*scale);
             DeskMenuRenderer.Fit(menu);
             ManagedRenders.Menu(menu,directory,scale);
+            // Off-screen DrawToBitmap also paints hidden children. Check the
+            // real visibility on the interactive fixture before omitting it.
+            if(scale==1&&Environment.GetEnvironmentVariable("KEEBZY_TEST_SETTINGS")=="1"){
+                desk.Open();
+                if(desk.resumeEveryone.Visible)throw new Exception("Blanket resume for scoped pause");
+                desk.panel.Hide();
+            }
+            desk.panel.Controls.Remove(desk.resumeEveryone);
             ManagedRenders.Capture(desk.panel,directory,"settings",scale);
+            desk.panel.Controls.Add(desk.resumeEveryone);
+            desk.state.Resume();
             // Exercise real close and restore handlers against a disposable desk.
             var test=new ControlRequest{op="enter",client="demo",id="test",action="list_windows",observe=true,route="Cua"};
             if(desk.state.Handle(test,Sources.LocalTest)!="ok")throw new Exception("fixture setup failed");

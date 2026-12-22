@@ -23,6 +23,7 @@ keebzy config [--root DIR] [--json]
 keebzy config set yield-to|protected-apps|blocked-sites|controller VALUE [--root DIR] [--json]
 keebzy mode [show] [default | integration NAME | session KEY] [--root DIR] [--json]
 keebzy mode set autopilot|copilot|passenger|inherit [default | integration NAME | session KEY] [--root DIR] [--json]
+keebzy holds [--root DIR] [--json]
 keebzy settings [show] [--root DIR] [--json]
 keebzy settings set <key> <value> [--root DIR] [--json]
 keebzy settings badge <session-key> <color|inherit> [--root DIR] [--json]
@@ -182,6 +183,14 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let (extra, named) = options(rest, &["root"])?;
             let report = mode::mode(get(&named, "root").map(PathBuf::from), &extra)?;
             print(report.clone(), mode::describe_mode(&report));
+        }
+        "holds" => {
+            let (extra, named) = options(rest, &["root"])?;
+            if !extra.is_empty() {
+                return Err(USAGE.into());
+            }
+            let report = mode::holds(get(&named, "root").map(PathBuf::from))?;
+            print(report.clone(), mode::describe_holds(&report));
         }
         "settings" => {
             let (extra, named) = options(rest, &["root"])?;

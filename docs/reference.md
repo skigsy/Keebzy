@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.4. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.5. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -188,7 +188,35 @@ Supported commands:
 - Appearance and layout: `setting color <Gold|Blue|Violet|Teal>`, `setting monitor <primary|device>`, `shuffle - colors`, `badge <session-key> <blue|purple|cyan|green|orange|pink|yellow|red|inherit>`.
 - Target permissions: `permission <origin-or-path> <allow|block|forget>`.
 
-**Optional machine policy lock.** By default, direct `set` commands apply immediately for the local Windows account without enrolling any certificate. If an administrator explicitly enrolls a 2048-bit+ RSA CSP `PUBLICKEYBLOB` at `HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey` (`REG_BINARY`), direct `set` returns `signature_required` and changes require `& $owner plan ...` followed by `& $owner apply $plan.payload -Signature $signature`. Every change is logged to `desk/owner-audit.jsonl`, preserves all Stop holds, and never decides a pending review.
+**Optional machine policy lock.** By default, direct `set` commands apply immediately for the local Windows account without enrolling any certificate. If an administrator explicitly enrolls a 2048-bit+ RSA CSP `PUBLICKEYBLOB` at `HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey` (`REG_BINARY`), direct `set` returns `signature_required` and changes require `& $owner plan ...` followed by `& $owner apply $plan.payload -Signature $signature`. Mode and settings changes go to `desk/owner-audit.jsonl`. They preserve Stop holds and leave pending reviews undecided.
+
+### Find and release a managed pause
+
+Open **Settings** from the tray. Activity puts paused routes first. Check the agent, Windows or Chrome surface, local time and cause. **Resume** affects that row. **Resume everyone** is a separate local action. A session can end while its hold remains in force.
+
+From an independent command channel on the managed computer, run `keebzy holds` or `keebzy holds --json`. This works while desktop control is paused. The same inventory is available through `& $owner show holds`. It includes the global Stop, the gate for new arrivals, each paused route, its origin in UTC and the exact command to preview. Earlier holds may have no recorded cause. Check the last action before releasing anything.
+
+A remote release requires the owner's signature. Follow the [owner signing instructions](https://github.com/skigsy/Keebzy/blob/v0.5.5/docs/owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
+
+```powershell
+# On the managed computer. Use ./keebzy-owner.ps1 in a release package.
+$owner = './scripts/keebzy-owner.ps1'
+& $owner show holds
+$change = Read-Host 'Exact resume command for one paused row'
+$plan = & $owner plan $change | ConvertFrom-Json
+if (!$plan.signerConfigured) { throw 'Owner key required' }
+$plan.signerPolicy
+$plan.payload
+```
+
+On the independent terminal, verify the client or thread and surface yourself. Sign only that command with `sign-owner.ps1`. Return the signature to the managed computer.
+
+```powershell
+& $owner apply $plan.payload -Signature (Read-Host 'Owner signature')
+& $owner show holds
+```
+
+A signed release clears only the selected row. Other holds and the Stop gate for new arrivals stay in force. The controller records the signing key fingerprint, UTC time, command and result in `desk/owner-audit.jsonl`. Signatures expire after five minutes. A new Stop, changed revision, open review or busy controller can prevent release. If the response is uncertain, read the inventory and audit before doing anything else. Observe the target again before acting. No command restarts a task or approves an action.
 
 In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. This route grants no extra permissions.
 
@@ -205,6 +233,10 @@ In enrolled browser mode the desk checks browser requests and receives Stop from
 - `fill_form` fills up to 30 fields in order and can click a submit control in the same call. Each field gets the same checks as `fill`, including payment review. If a field fails, the call stops, nothing further is sent, and the error lists the fields already filled so the agent never fills them twice.
 
 - `take_snapshot` reads visible text and controls from the main document, open shadow roots and same-origin frames. Use `offset`/`limit` (up to 300 controls per page) and `textOffset`/`textLimit` (up to 20,000 characters) for large pages. Password and payment values are hidden.
+- If load completion is enough, pass `atLoad: true` on `new_page`, `navigate_page` or `reload_page` for the usual 150-control, 4,000-character observation without the extra quiet period. Reload waits for Chrome to report loading and completion. Discard previous uids. For content that appears later use `wait_for`. Keep the default for dynamic pages or when checking an inventory.
+- For an ordinary `click` or a `fill_form` with a submit button, `afterText` can end the quiet wait early when new visible text appears. Use a distinctive fragment such as `"Saved draft 42"`. Existing text, reviewed actions, trusted clicks and named tasks keep the normal wait. Always verify `after`. A missing message says nothing about whether input was sent. Never repeat uncertain input. Use a fresh full snapshot to reconcile pending actions.
+- To read one control, pass `controlQuery` to `new_page`, `navigate_page` or `take_snapshot`. For example, `{"pageId":7,"controlQuery":"Order 1023"}` matches a case-insensitive fragment of a visible control name. It never searches typed values. Omit pagination. The result contains `match` and `controls`, with no page text. On navigation look in `after`. This reads immediately at load completion. Use `wait_for` for delayed content.
+- Only `unique` returns a control with a fresh uid and the usual value masking. Check its full name before acting. `missing`, `ambiguous` and `incomplete` return no controls and invalidate previous uids. Narrow an ambiguous query or use a full snapshot if the scan reaches its size limit. Use ordinary observations for task inventories and action verification.
 - `take_screenshot` and the browser route of `screenshot` require the all-sites grant. Normal capture reads the visible tab without changing focus. For an exact tab, take a fresh snapshot and explicitly set `allowDebugger: true`. The same site and capture rules apply. If Chrome fails to paint within four seconds, Keebzy drops the frame and releases the tab. Use `take_snapshot` for page content after `capture_timeout`. If the encoded reply exceeds 4 MiB, Keebzy returns `capture_too_large` and keeps the browser connected. A missing frame says nothing about the outcome of an earlier action. Never repeat input based on a missing screenshot.
 - In Copilot and Autopilot, opening a visual window, requesting a browser screenshot or starting a Windows handoff asks Windows to reset its display idle timer once. Background tab lists and DOM reads leave the timer alone. Keebzy does not unlock the desktop or change the power plan.
 - For a known trusted-only control, use `click` with its current uid and `trusted: true`. For a named navigation key, check `focused` on a top-level control before using `press_key` with `trusted: true`. Modifier combinations and form submission via trusted Enter are refused. Verify the effect before continuing. No automatic fallback, arbitrary commands or replay are available.

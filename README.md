@@ -8,7 +8,7 @@
 
 [**Try the simulation**](https://skigsy.github.io/Keebzy/#try) · [**Windows download and permissions**](#install-on-windows) · [Manual](docs/reference.md)
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.4
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.5
 
 </div>
 
@@ -20,7 +20,7 @@ Claude has an invoice open in Chrome. Codex tries to navigate that tab to anothe
 
 Codex can keep working in its own tab. The shared bar shows which agent is doing what. **Stop** blocks new actions through Keebzy across connected apps. An action already sent may finish.
 
-[Inspect the two-client test](tests/e2e/browser-windows.mjs#L936-L951) · [See how tab ownership works](extension/worker.js#L505-L511)
+[Inspect the two-client test](tests/e2e/browser-windows.mjs#L1042-L1065) · [See how tab ownership works](extension/worker.js#L505-L511)
 
 <a href="https://skigsy.github.io/Keebzy/">
   <picture>
@@ -35,9 +35,9 @@ Codex can keep working in its own tab. The shared bar shows which agent is doing
 
 ## Install on Windows
 
-[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/download/v0.5.4/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/tag/v0.5.4) · [Build from source](docs/reference.md#start-with-an-agent)
+[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/download/v0.5.5/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/tag/v0.5.5) · [Build from source](docs/reference.md#start-with-an-agent)
 
-The v0.5.4 installer is unsigned. Review the [source for this release](https://github.com/skigsy/Keebzy/tree/v0.5.4) and the permissions below before deciding whether to run it.
+The v0.5.5 installer is unsigned. Review the [source for this release](https://github.com/skigsy/Keebzy/tree/v0.5.5) and the permissions below before deciding whether to run it.
 
 1. Choose browser control, desktop control or both. Use an AI app with local MCP support. Desktop control needs an interactive, non-elevated Windows session.
 2. For Chrome, use a profile you choose. Enable Developer Mode, load the unpacked extension and pair it. Chrome requires debugger permission at install time. Ordinary actions use extension APIs. [Read about trusted actions and screenshots](docs/reference.md).
@@ -79,7 +79,7 @@ In [controlled Windows trials](docs/trials.md), a synthetic Chrome dialog needed
 
 ![Three active agents and Stop all](docs/media/desk.png)
 
-The managed desk also lets you pause one agent, inspect its routes or end a session. Resume releases only the selected scope. The next action requires a fresh observation.
+The managed desk also lets you pause one agent, inspect its routes or end a session. Resume releases only the selected scope. The next action requires a fresh observation. Run `keebzy holds` to see what’s paused and why. An owner with a separate signing key can [release a single route remotely](docs/reference.md#find-and-release-a-managed-pause).
 
 
 <img src="docs/media/keebzy-icon-stop.png" width="26" align="absmiddle" alt=""> **Stop every connected agent.** Click **Stop** or press **Esc** on the controlled page or while the desktop bar is visible. Keebzy blocks new actions across the installation, even after a restart or upgrade. An action already sent may finish. Check the result before choosing **Resume**.

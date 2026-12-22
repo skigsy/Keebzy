@@ -1,7 +1,8 @@
 // Local management commands for Keebzy modes, settings, badges and target permissions.
 // Direct commands work by default for the local Windows account without UI clicks.
 // When an administrator enrolls HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey, direct
-// writes return signature_required and require a signed owner_apply payload.
+// writes require a signed owner_apply payload. ResumePublicKey alone only
+// authorizes signed releases and never locks ordinary direct writes.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -16,19 +17,41 @@ using Microsoft.Win32;
 internal sealed class OwnerCommands {
     readonly ControlState state;
     string epoch=Guid.NewGuid().ToString("N");
-    internal OwnerCommands(ControlState state){this.state=state;}
-
-    static RSACryptoServiceProvider Verifier(){
-        using(var policy=Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Keebzy")){
-            var blob=policy==null?null:policy.GetValue("OwnerPublicKey") as byte[];
-            if(blob==null||blob.Length<1||blob.Length>2048||blob[0]!=6)return null;
-            var key=new RSACryptoServiceProvider(new CspParameters(24){Flags=CspProviderFlags.CreateEphemeralKey});
-            try{
-                key.ImportCspBlob(blob);
-                if(!key.PublicOnly||key.KeySize<2048)throw new InvalidDataException();
-                return key;
-            }catch{key.Dispose();throw;}
-        }
+    readonly Func<string,object> readPolicy;
+    internal OwnerCommands(ControlState state,Func<string,object> readPolicy=null){
+        this.state=state;
+        this.readPolicy=readPolicy??ReadMachinePolicy;
+    }
+    static object ReadMachinePolicy(string name){
+        using(var policy=Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Keebzy"))
+            return policy==null?null:policy.GetValue(name);
+    }
+    // Only the command inside the signed envelope can select the resume key.
+    // Never consult it for direct writes or for a mode, permission or setting.
+    static bool ResumeRequest(ControlRequest request){
+        if(request.op=="owner_show")return request.command=="holds";
+        string command=request.command??"";
+        if(request.op=="owner_apply"){
+            var fields=command.Split('|');
+            if(fields.Length!=7)return false;
+            command=fields[6];
+        }else if(request.op!="owner_plan")return false;
+        return command.StartsWith("resume ",StringComparison.Ordinal);
+    }
+    RSACryptoServiceProvider Verifier(ControlRequest request,out string signerPolicy){
+        // Only an absent dedicated policy allows legacy owner-key recovery.
+        object value=ResumeRequest(request)?readPolicy("ResumePublicKey"):null;
+        signerPolicy=value==null?"OwnerPublicKey":"ResumePublicKey";
+        if(value==null)value=readPolicy(signerPolicy);
+        if(value==null){signerPolicy=null;return null;}
+        var blob=value as byte[];
+        if(blob==null||blob.Length<1||blob.Length>2048||blob[0]!=6)throw new InvalidDataException();
+        var key=new RSACryptoServiceProvider(new CspParameters(24){Flags=CspProviderFlags.CreateEphemeralKey});
+        try{
+            key.ImportCspBlob(blob);
+            if(!key.PublicOnly||key.KeySize<2048)throw new InvalidDataException();
+            return key;
+        }catch{key.Dispose();throw;}
     }
     static bool Integration(string id){
         var source=Sources.Get(id);
@@ -85,15 +108,22 @@ internal sealed class OwnerCommands {
         return p[0]=="default"&&key=="-"&&value!="inherit"||
             p[0]=="integration"&&Integration(key)||p[0]=="session"&&IntegrationFor(key)!=null;
     }
+    // A signed plan names a real parked row. Never accept wildcards, an arbitrary
+    // client supplied by the caller, or this verb via the direct settings path.
+    Parked HeldRow(string command){
+        if(!state.valid||!state.Stopped||command==null||!command.StartsWith("resume ",StringComparison.Ordinal))return null;
+        return state.scoped.parked.SingleOrDefault(p=>p.ResumeCommand==command&&
+            (state.hold!=""||state.scoped.all||state.scoped.units.Contains(p.key)||state.scoped.clients.Contains(p.client)));
+    }
     internal string Plan(string command,long ticks){
-        if(!ValidCommand(command))return null;
+        if(!ValidCommand(command)&&HeldRow(command)==null)return null;
         var mode=ModePolicy.Read(state.ModeFile,null,null);
         if(!state.valid||!mode.valid)return null;
         return String.Join("|","keebzy-owner-v1",epoch,state.generation,state.revision.ToString(CultureInfo.InvariantCulture),
             mode.revision,ticks.ToString(CultureInfo.InvariantCulture),command);
     }
-    void Record(string command,string result){
-        var line=new JavaScriptSerializer().Serialize(new{utc=DateTime.UtcNow.ToString("o"),command,result});
+    void Record(string command,string result,string signer=null){
+        var line=new JavaScriptSerializer().Serialize(new{utc=DateTime.UtcNow.ToString("o"),command,result,signer});
         File.AppendAllText(Path.Combine(state.root,"owner-audit.jsonl"),line+"\n",new UTF8Encoding(false));
     }
     internal Func<bool> reviewOpen=()=>false;
@@ -167,16 +197,42 @@ internal sealed class OwnerCommands {
         var fields=payload.Split('|');long ticks;
         if(fields.Length!=7||!long.TryParse(fields[5],out ticks)||ticks<DateTime.UtcNow.AddMinutes(-5).Ticks||
             ticks>DateTime.UtcNow.Ticks||Plan(fields[6],ticks)!=payload)return "stale";
-        if(!state.valid||state.Stopped||reviewOpen()||state.pending!=""||state.waiting.Count!=0||state.Reviews.Any()||
+        var row=HeldRow(fields[6]);
+        if(!state.valid||reviewOpen()||state.pending!=""||state.waiting.Count!=0||state.Reviews.Any()||
             state.seat!=null||state.contenders.Count!=0||state.jobs.Values.Any(j=>j.active)||state.Peer!=""||
-            File.Exists(Path.Combine(state.root,"pending-stop"))||File.Exists(Path.Combine(state.root,"hold")))return "busy";
+            File.Exists(Path.Combine(state.root,"pending-stop"))||File.Exists(Path.Combine(state.root,"recovery.blocked")))return "busy";
+        bool persisted=File.Exists(Path.Combine(state.root,"hold"));
+        if(row!=null){
+            if(persisted!=(state.hold!="")||state.Now-state.stoppedAt<900)return "busy";
+            string signer;
+            using(var hash=SHA256.Create())
+                signer=BitConverter.ToString(hash.ComputeHash(key.ExportCspBlob(false))).Replace("-","");
+            epoch=Guid.NewGuid().ToString("N");
+            // Persist authorization before touching the latch. A failed log write
+            // must never silently release a route.
+            Record(payload,"authorized",signer);
+            var released=state.ResumeUnit(row.key,"Signed owner resume",true);
+            if(released=="ok")released="applied";
+            Record(payload,released,signer);
+            return released;
+        }
+        if(state.Stopped||persisted)return "busy";
         epoch=Guid.NewGuid().ToString("N");
         Record(payload,"authorized");
         var result=Execute(fields[6],fields[4]);
         Record(payload,result);
         return result;
     }
-    object View(string scope,bool signerConfigured){
+    object View(string scope,string signerPolicy){
+        bool signerConfigured=signerPolicy!=null;
+        if(scope=="holds"){
+            if(!state.valid)return new{result="policy_unavailable"};
+            return new{result="ok",signerConfigured,signerPolicy,holdsPresent=state.Stopped,globalStop=state.hold!="",
+                gate=state.scoped.all,globalOrigin=state.scoped.global,
+                pendingStop=File.Exists(Path.Combine(state.root,"pending-stop")),
+                rows=state.scoped.parked.Select(row=>new{agent=Sources.Get(row.source).name,row.source,row.client,row.thread,
+                    surface=ControlState.Family(row.route),row.ended,row.origin,command=row.ResumeCommand}).ToArray()};
+        }
         var p=(scope??"").Split(' ');
         if(p.Length!=2||!ValidCommand(p[0]+" "+p[1]+" copilot"))return new{result="invalid_scope"};
         string session=p[0]=="session"?p[1]:null;
@@ -257,8 +313,9 @@ internal sealed class OwnerCommands {
     internal object Dispatch(ControlRequest request){
         applied=false;
         try{
-            using(var key=Verifier()){
-                if(request.op=="owner_show")return View(request.command,key!=null);
+            string signerPolicy;
+            using(var key=Verifier(request,out signerPolicy)){
+                if(request.op=="owner_show")return View(request.command,signerPolicy);
                 if(request.op=="owner_set"){
                     var result=Set(request.command,key);
                     applied=result=="applied";
@@ -266,7 +323,7 @@ internal sealed class OwnerCommands {
                 }
                 if(request.op=="owner_plan"){
                     var payload=Plan(request.command,DateTime.UtcNow.Ticks);
-                    return new{result=payload==null?"invalid_command":"preview",payload,signerConfigured=key!=null};
+                    return new{result=payload==null?"invalid_command":"preview",payload,signerConfigured=key!=null,signerPolicy};
                 }
                 if(request.op=="owner_apply"){
                     var result=Apply(request.command,request.signature,key);

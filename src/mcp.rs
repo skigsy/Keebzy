@@ -249,6 +249,9 @@ pub fn tools(routes: &[String]) -> Vec<Value> {
 fn browser_tools(desktop: bool) -> Vec<Value> {
     let page = json!({"type": "integer", "minimum": 1, "description": "pageId from list_pages or new_page"});
     let url = json!({"type": "string", "pattern": "^https?://", "maxLength": 4096});
+    let at_load = json!({"type":"boolean","description":"Read at load completion without waiting for DOM quiet. Use wait_for for later content."});
+    let after_text = json!({"type":"string","minLength":1,"maxLength":500,"description":"An ordinary click can return after sooner if this new visible text appears. Verify the snapshot. Never replay on a miss."});
+    let control_query = json!({"type":"string","minLength":1,"maxLength":300,"description":"Read one visible control by case-insensitive name fragment, without page text or pagination. Immediate after load. Check match (unique, missing, ambiguous, incomplete) before using controls."});
     let uid = json!({"type": "string", "pattern": "^[a-z0-9]{1,12}-[0-9]{1,6}$", "description": "uid from the latest observation of this page, including after"});
     let project = json!({"type":"string","minLength":1,"maxLength":64});
     let ids = json!({"type":"array","items":page,"maxItems":32});
@@ -259,23 +262,23 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
         json!({"name": "list_pages", "description": "List regular tabs. openedHere marks this connection's tabs. Skip inUseByAnotherAgent tabs. Use query to search title, URL or group. An exact observeTitle includes a fresh snapshot for one ready, unambiguous match.",
             "inputSchema": object(json!({"query": {"type": "string", "maxLength": 200},"observeTitle":{"type":"string","minLength":1,"maxLength":300},"windowId":page}), &[])}),
         json!({"name": "new_page", "description": "Open a URL in a new background tab, grouped under project or the agent name. visualWindow opens a separate unfocused window for visual work. Returns its pageId and the loaded page in `after` (same shape as take_snapshot), so no separate snapshot is needed.",
-            "inputSchema": object(json!({"url": url,"project":project,"visualWindow":{"type":"boolean"}}), &["url"])}),
+            "inputSchema": object(json!({"url": url,"project":project,"controlQuery":control_query,"atLoad":at_load,"visualWindow":{"type":"boolean"}}), &["url"])}),
         json!({"name": "navigate_page", "description": "Load a URL in an existing tab and return the loaded page in `after`. Take a fresh snapshot first if this connection did not open the tab.",
-            "inputSchema": object(json!({"pageId": page, "url": url}), &["pageId", "url"])}),
+            "inputSchema": object(json!({"pageId": page, "url": url, "controlQuery":control_query, "atLoad":at_load}), &["pageId", "url"])}),
         json!({"name": "take_snapshot", "description": "Reuse a fresh after first. Read missing or changed tab content: visible text plus its controls, each with a uid for click and fill. Password and payment values are hidden. Use offset/limit and textOffset/textLimit to page through large pages.",
-            "inputSchema": object(json!({"pageId": page,
+            "inputSchema": object(json!({"pageId": page, "controlQuery":control_query,
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 300},
                 "textOffset": {"type": "integer", "minimum": 0},
                 "textLimit": {"type": "integer", "minimum": 100, "maximum": 20000}}), &["pageId"])}),
         json!({"name": "click", "description": "For predictable changing dialogs prefer run_verified. Activate one observed control by uid. Only for a known trusted-only control, explicitly set trusted=true for a scoped browser debugger click. Never retry uncertain input. Returns the page afterwards in `after`; verify from it. For a named batch of deletes, exports, sends or archive moves supply task with the exact requested items on the first click. Use task.preflight for read-only resolution. Check the returned counts, destination and next dialog.",
-            "inputSchema": object(json!({"pageId": page, "uid": uid, "trusted":{"type":"boolean"},"task":object(json!({"operation":{"type":"string","enum":["delete","archive","export","send"]},"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":300}},"destination":{"type":"string","minLength":1,"maxLength":2048},"collection":{"type":"string","maxLength":256},"preflight":{"type":"boolean"}}),&["operation","items"])}), &["pageId", "uid"])}),
+            "inputSchema": object(json!({"pageId": page, "uid": uid, "trusted":{"type":"boolean"},"afterText":after_text,"task":object(json!({"operation":{"type":"string","enum":["delete","archive","export","send"]},"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":300}},"destination":{"type":"string","minLength":1,"maxLength":2048},"collection":{"type":"string","maxLength":256},"preflight":{"type":"boolean"}}),&["operation","items"])}), &["pageId", "uid"])}),
         json!({"name": "fill", "description": "Replace ordinary text or select by exact label or value, and return the page afterwards in `after`. For several fields use fill_form. In Copilot, payment fields require review. Have the owner enter passwords, codes and secrets directly.",
             "inputSchema": object(json!({"pageId": page, "uid": uid, "value": {"type": "string", "maxLength": 10000}}), &["pageId", "uid", "value"])}),
         json!({"name": "fill_form", "description": "Fill several fields in order in one call, then optionally click submit (a button uid). Returns what was filled and the page afterwards in `after`. Stops at the first field that fails and says which fields were already filled; never refill those. Copilot reviews payment fields.",
             "inputSchema": object(json!({"pageId": page,
                 "fields": {"type": "array", "minItems": 1, "maxItems": 30, "items": object(json!({"uid": uid, "value": {"type": "string", "maxLength": 10000}}), &["uid", "value"])},
-                "submit": uid}), &["pageId", "fields"])}),
+                "submit": uid, "afterText":after_text}), &["pageId", "fields"])}),
         json!({"name": "close_page", "description": "Close a tab opened by this connection (or an orphaned tab after observing it). Other tabs are never closed.",
             "inputSchema": object(json!({"pageId": page}), &["pageId"])}),
         json!({"name": "hover", "description": "Move the pointer over one observed control to reveal hover menus or tooltips. Verify with a new snapshot.",
@@ -288,7 +291,7 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
         json!({"name": "go_back", "description": "Go back one entry in the tab's history.",
             "inputSchema": object(json!({"pageId": page}), &["pageId"])}),
         json!({"name": "reload_page", "description": "Reload the tab.",
-            "inputSchema": object(json!({"pageId": page}), &["pageId"])}),
+            "inputSchema": object(json!({"pageId": page, "atLoad":at_load}), &["pageId"])}),
     ];
     let mut shot = json!({"pageId":page,"allowDebugger":{"type":"boolean"}});
     let mut keys = json!({"pageId":page,"key":key_field(),"trusted":{"type":"boolean"}});
@@ -584,6 +587,18 @@ impl Server {
         };
         if let Err(detail) = validate_args(args, &definition["inputSchema"]) {
             return Err(format!("invalid_arguments: {detail}. Nothing sent."));
+        }
+        if args["controlQuery"].as_str().is_some_and(|query| {
+            // JavaScript trim also treats a byte order mark as whitespace.
+            query.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+                || ["offset", "limit", "textOffset", "textLimit"]
+                    .iter()
+                    .any(|key| args.get(key).is_some())
+        }) {
+            return Err(
+                "invalid_arguments: use a nonblank controlQuery without pagination. Nothing sent."
+                    .into(),
+            );
         }
         if name == "desktop_action"
             && args["deadlineMs"]

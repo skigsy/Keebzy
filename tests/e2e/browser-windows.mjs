@@ -298,6 +298,7 @@ try {
     const before=a.context.pages().length;
     if(controller)await agent.ok('list_pages');
     await agent.refused('new_page',{url:site+'/form?denied'},/site_permission_required|No site access/);
+    await agent.refused('new_page',{url:site+'/form?denied',controlQuery:'Name'},/site_permission_required|No site access/);
     assert.equal(a.context.pages().length,before);
     const popup=await a.popup();
     await popup.locator('#access summary').click();
@@ -318,7 +319,98 @@ try {
     console.log('remaining cases use a pre-granted, disposable fixture manifest');
   });
 
-  async function redirectGuard(destination){
+  await step('compact observations return just one fresh control and never search private values',async()=>{
+    await agent.ok('list_pages');
+    const opened=await agent.ok('new_page',{url:site+'/form?compact',controlQuery:'nam'});
+    const {pageId,after}=opened;
+    assert.equal(after.match,'unique');
+    assert.deepEqual(after.controls.map(c=>c.name),['Name']);
+    assert.ok(!('text' in after));
+    const query=controlQuery=>agent.ok('take_snapshot',{pageId,controlQuery});
+    const save=await query('Save');
+    assert.equal(save.controls[0].name,'Save');
+    await agent.refused('fill',{pageId,uid:after.controls[0].uid,value:'stale'},/stale_uid|fresh snapshot/i);
+    const tab=await a.tab('/form?compact');
+    await tab.evaluate(()=>{
+      document.body.insertAdjacentHTML('beforeend','<input aria-label="Code" autocomplete="one-time-code" value="fixture-private-code"><button>Save as</button><button hidden>Code</button>');
+    });
+    const code=await query('Code');
+    assert.equal(code.controls[0].value,'(hidden)');
+    assert.ok(!JSON.stringify(code).includes('fixture-private-code'));
+    for(const [needle,reason] of [['Save','ambiguous'],['fixture-private-code','missing']]){
+      const view=await query(needle);
+      assert.equal(view.match,reason);
+      assert.deepEqual(view.controls,[]);
+    }
+    await agent.refused('click',{pageId,uid:save.controls[0].uid},/stale_uid|fresh snapshot/i);
+    await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button>Row</button>'.repeat(310)+'<button>Last row</button><button>Name</button>'));
+    assert.equal((await query('Last row')).match,'unique');
+    assert.equal((await query('Name')).match,'ambiguous');
+    await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<span></span>'.repeat(4001)));
+    const limited=await query('Last row');
+    assert.equal(limited.match,'incomplete');
+    assert.deepEqual(limited.controls,[]);
+    await agent.refused('take_snapshot',{pageId,controlQuery:'Code',offset:1},/invalid_arguments/);
+    await agent.refused('navigate_page',{pageId,url:site+'/pay',controlQuery:'   '},/invalid_arguments/);
+    await agent.refused('navigate_page',{pageId,url:site+'/pay',controlQuery:'\ufeff'},/invalid_arguments/);
+    assert.equal(tab.url(),site+'/form?compact');
+    const nav=await agent.ok('navigate_page',{pageId,url:site+'/form?next',controlQuery:'Name'});
+    assert.equal(nav.after.match,'unique');
+    const filled=await agent.ok('fill',{pageId,uid:nav.after.controls[0].uid,value:'Ada'});
+    assert.equal(filled.value,'Ada');
+    assert.equal((await query('Name')).controls[0].value,'Ada');
+    await agent.ok('close_page',{pageId});
+  });
+
+  await step('load observations use the new document and early readback waits for a new result',async()=>{
+    const {pageId,after}=await agent.ok('new_page',{url:site+'/long',atLoad:true});
+    assert.equal(after.controls.length,150);
+    assert.equal(after.controlsTruncated,true);
+    const nav=await agent.ok('navigate_page',{pageId,url:site+'/multi?load',atLoad:true});
+    const uid=(view,name)=>view.controls.find(c=>c.name===name).uid;
+    const stale=uid(nav.after,'Apply');
+    const fresh=await agent.ok('reload_page',{pageId,atLoad:true});
+    const submit=uid(fresh.after,'Apply');
+    assert.notEqual(submit,stale);
+    await agent.refused('click',{pageId,uid:stale,afterText:'Applied'},/stale_uid|fresh snapshot/i);
+    const tab=await a.tab('/multi?load');
+    await tab.evaluate(()=>{
+      window.hits=0;
+      document.querySelector('#go').addEventListener('click',()=>window.hits++);
+    });
+    // Observe the motion timers directly. Wall-clock thresholds flake under load.
+    assert.equal(fresh.after.active,false);
+    await a.worker.evaluate(()=>{
+      const schedule=globalThis.setTimeout;
+      const delays=[];
+      globalThis.setTimeout=(fn,ms,...args)=>{
+        if(ms===60 || ms===160) delays.push(ms);
+        return schedule(fn,ms,...args);
+      };
+      globalThis.restoreTimers=()=>{
+        globalThis.setTimeout=schedule;
+        delete globalThis.restoreTimers;
+        return delays;
+      };
+    });
+    const result=await agent.ok('fill_form',{pageId,submit,afterText:'Applied Ada',
+      fields:[{uid:uid(fresh.after,'First'),value:'Ada'}]});
+    assert.deepEqual(await a.worker.evaluate(()=>globalThis.restoreTimers()),[]);
+    assert.match(result.after.text,/Applied Ada/);
+    assert.equal(await tab.evaluate(()=>window.hits),1);
+    await tab.evaluate(()=>{
+      document.querySelector('#go').onclick=()=>setTimeout(()=>document.querySelector('#out').textContent='Second result',100);
+    });
+    // Text that was already there cannot short-circuit the normal quiet period.
+    const again=await agent.ok('click',{pageId,uid:submit,afterText:'Applied Ada'});
+    assert.match(again.after.text,/Second result/);
+    const missing=await agent.ok('click',{pageId,uid:submit,afterText:'Never appears'});
+    assert.match(missing.after.text,/Second result/);
+    assert.equal(await tab.evaluate(()=>window.hits),3);
+    await agent.ok('close_page',{pageId});
+  });
+
+  async function redirectGuard(destination,controlQuery){
       // Change origin after the final tab lookup, before injecting the first snapshot.
       await a.worker.evaluate(url=>{
         const execute=chrome.scripting.executeScript.bind(chrome.scripting);
@@ -337,18 +429,25 @@ try {
           return execute(options);
         };
       },destination+'/late');
-      const changed=await agent.call('new_page',{url:site+'/form?late'});
+      const changed=await agent.call('new_page',{url:site+'/form?late',controlQuery,atLoad:!controlQuery});
       assert.ok(changed.error&&!changed.text.includes('BLOCKED_SENTINEL'),changed.text);
       assert.match(changed.text,/target_changed|blocked_target|changed/);
       const hidden=await agent.ok('list_pages');
       assert.ok(!hidden.pages.some(p=>p.url.includes(destination)));
   }
-  if(controller){
+  if(process.env.KEEBZY_OVERLAY_STRESS==='1'){
+    assert.ok(!controller && !both,'use a standalone browser fixture');
+    const {checkContention}=await import('./overlay-contention.mjs');
+    await step('ten clients retain a visible controller under contention',()=>
+      checkContention({Agent,agent,root,work,state,site,browser:a,control,until}));
+    await a.close();
+  }else if(controller){
     await step('managed native host checks the same lease as the controller and honors Stop',async()=>{
       await agent.ok('list_pages');
       await agent.refused('new_page',{url:'http://127.0.0.1:9/blocked'},/blocked_target/);
       assert.equal(a.context.pages().some(p=>p.url().includes(':9/blocked')),false);
       await redirectGuard(deniedSite);
+      await redirectGuard(deniedSite,'Name');
       const {pageId}=await agent.ok('new_page',{url:site+'/form?controller'});
       const listing = await agent.ok('list_pages');
       assert.ok(listing.pages.some(p=>p.pageId===pageId));
@@ -369,7 +468,14 @@ try {
       const popup=await a.popup();
       await tap(popup,'#stop');
       await until('shared Stop file',()=>existsSync(join(controller,'desk','hold')));
+      const inventory=cli(['holds','--root',root,'--json']);
+      assert.equal(inventory.globalStop,true);
+      assert.equal(inventory.globalOrigin.app,'Chrome');
+      assert.equal(inventory.globalOrigin.control,'Popup Stop');
+      assert.ok(Date.parse(inventory.globalOrigin.utc));
       await agent.refused('list_pages',{},/stopped/i);
+      await agent.refused('take_snapshot',{pageId,controlQuery:'Name'},/stopped/i);
+      await agent.refused('reload_page',{pageId,atLoad:true},/stopped/i);
       // A stale first frame can still show Stop before the popup has ever
       // rendered the fixture hold. Observe both edges, not the initial state.
       await until('extension observes managed Stop',async()=>await popup.locator('#stop').isHidden());
@@ -945,6 +1051,8 @@ try {
     await twin.refused('navigate_page', { pageId, url: site + '/pay' }, /tab_busy/);
     await twin.refused('close_page', { pageId }, /tab_busy|not_owned/);
     await twin.refused('take_snapshot', { pageId }, /tab_busy/);
+    await twin.refused('take_snapshot', { pageId, controlQuery:'Name' }, /tab_busy/);
+    await twin.refused('reload_page', { pageId, atLoad:true }, /tab_busy/);
     const mine = await twin.ok('new_page', { url: site + '/form?twin' });
     assert.notEqual(mine.group, other.group);
     assert.equal(await currentUrl(mine.pageId), site + '/form?twin');

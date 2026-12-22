@@ -56,6 +56,12 @@ sealed class ControllerChecks {
                     Assert(Sources.Client(stream.SafePipeHandle.DangerousGetHandle(),out pid,out image),"unknown browser peer");
                     var request=json.Deserialize<ControlRequest>(new StreamReader(stream).ReadLine());
                     request.caller=pid;
+                    if(!native&&request.op=="owner_show"&&request.command=="holds"){
+                        var inventory=new OwnerCommands(state).Dispatch(request);
+                        var bytes=Encoding.UTF8.GetBytes(json.Serialize(inventory)+"\n");
+                        stream.Write(bytes,0,bytes.Length);
+                        continue;
+                    }
                     Assert(request.route==(native?"Cua":"Chrome"),"unexpected route");
                     if(native&&request.op=="enter"){
                         if(request.action=="get_window_state"||request.action=="run_steps"){
@@ -298,6 +304,116 @@ sealed class ControllerChecks {
             Assert(!queue.Decide("deny:"+id(6)),"no second decision");
         }
     }
+    static void HoldChecks(string root,Source fixture){
+        var dir=Path.Combine(root,"managed-holds");
+        var state=new ControlState(dir);
+        var first=Enter("workstation","list_windows",true);
+        var other=Enter("second","list_windows",true);
+        other.thread="11111111-1111-4111-8111-111111111111";
+        Assert(state.Handle(first,fixture)=="ok"&&state.Handle(other,fixture)=="ok","two routes");
+        state.Hold("stopped");
+        state=new ControlState(dir);
+        var owner=new OwnerCommands(state);
+        var query=new ControlRequest{op="owner_show",command="holds"};
+        var json=new JavaScriptSerializer();
+        string listing=json.Serialize(owner.Dispatch(query));
+        Assert(listing.Contains("workstation")&&listing.Contains("Desktop")&&listing.Contains("utc"),"owner can inspect persisted Stop rows");
+        const string command="resume client:workstation Desktop";
+        Func<string,string> plan=c=>owner.Plan(c,DateTime.UtcNow.Ticks);
+        using(var signer=new System.Security.Cryptography.RSACryptoServiceProvider(2048)){
+            signer.PersistKeyInCsp=false;
+            Func<string,string> sign=p=>Convert.ToBase64String(signer.SignData(Encoding.UTF8.GetBytes(p),"SHA256"));
+            var payload=plan(command);
+            Assert(payload!=null&&plan("resume client:workstation Chrome")==null&&plan("resume all Desktop")==null,"plan exact held row only");
+            Assert(owner.Set(command,null)!="applied"&&owner.Apply(payload,"fake",signer)=="unauthorized"&&owner.Apply(payload,sign(payload),null)=="unauthorized","no direct, forged or unenrolled release");
+            owner.reviewOpen=()=>true;
+            Assert(owner.Apply(payload,sign(payload),signer)=="busy"&&state.Stopped,"review blocks release");
+            owner.reviewOpen=()=>false;
+            File.WriteAllText(Path.Combine(dir,"pending-stop"),"stopped");
+            Assert(owner.Apply(payload,sign(payload),signer)!="applied"&&state.Stopped,"pending Stop wins");
+            state.Handle(first,fixture);
+            Assert(owner.Apply(payload,sign(payload),signer)=="stale","new Stop invalidates plan");
+            payload=plan(command);
+            var audit=Path.Combine(dir,"owner-audit.jsonl");
+            using(var locked=new FileStream(audit,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
+                try{owner.Apply(payload,sign(payload),signer);Assert(false,"audit write should fail");}
+                catch(IOException){Assert(state.IsStopped("workstation","Desktop"),"failed audit blocks release");}
+            }
+            payload=plan(command);
+            Assert(owner.Apply(payload,sign(payload),signer)=="applied","signed single-row release");
+            Assert(owner.Apply(payload,sign(payload),signer)=="stale"&&plan(command)==null,"no replay");
+            state=new ControlState(dir);
+            Assert(!state.IsStopped("workstation","Desktop")&&state.IsStopped("second","Desktop")&&state.IsStopped("new","Desktop"),"other rows and new arrivals stay gated");
+            owner=new OwnerCommands(state);
+            string single=plan("resume thread:"+other.thread+" Desktop");
+            Assert(single!=null&&owner.Apply(single,sign(single),signer)=="applied","release remaining exact thread");
+            Assert(state.IsStopped("new","Desktop")&&!state.IsStopped("second","Desktop"),"last signed release preserves new-arrival gate");
+            Assert(state.Handle(Enter("workstation","click"),fixture)=="observe_first","release still requires observation");
+            Assert(state.Handle(first,fixture)=="ok","fresh observation allowed");
+            Assert(File.ReadAllLines(Path.Combine(dir,"owner-audit.jsonl")).Any(l=>l.Contains("workstation")&&l.Contains("applied")&&l.Contains("signer")&&l.Contains("utc")),"release audit binds signer and row");
+        }
+    }
+    static void Provenance(string root,Source fixture){
+        var dir=Path.Combine(root,"causes");
+        var state=new ControlState(dir);
+        var row=Enter("demo","list_windows",true);
+        Assert(state.Handle(row,fixture)=="ok","provenance setup");
+        row.op="pause_control";
+        Assert(state.Handle(row,fixture)=="stopped","chat pause");
+        var origin=state.scoped.parked.Single().origin;
+        Assert(origin.control=="Chat Pause"&&origin.app==fixture.name,"attributed chat");
+        Assert(state.EndAgent(DeskProjection.Agents(state).Single()),"end paused session");
+        state=new ControlState(dir);
+        Assert(!DeskProjection.Agents(state).Any()&&DeskProjection.ActivityRows(state).Single().Detail.Contains("Session ended"),"ended hold remains discoverable");
+        Assert(state.scoped.parked.Single().origin.utc==origin.utc&&state.IsStopped("demo","Cua"),"original time and hold survive end and restart");
+        state.Resume();
+        state.Hold("stopped","Escape");
+        var late=Enter("later","list_windows",true);
+        Assert(state.Handle(late,fixture)=="stopped","late arrival");
+        state=new ControlState(dir);
+        Assert(state.scoped.global.control=="Escape"&&state.scoped.parked.Single().origin.utc==state.scoped.global.utc,"arrival inherits original Escape");
+        state.Resume();
+        File.WriteAllText(Path.Combine(dir,"sessions.json"),"{\"clients\":[\"older\"],\"parked\":[{\"key\":\"older\",\"client\":\"older\",\"route\":\"Desktop\"}]}");
+        state=new ControlState(dir);
+        Assert(state.valid&&state.IsStopped("older","Desktop")&&DeskProjection.ActivityRows(state).Single().Detail.Contains("unknown"),"legacy holds keep unknown provenance");
+    }
+    static void ResumePolicy(string root,Source fixture){
+        var state=new ControlState(Path.Combine(root,"resume-policy"));
+        var req=Enter("demo","list_windows",true);
+        Assert(state.Handle(req,fixture)=="ok","policy hold setup");
+        state.StopSession(req.client,req.route);
+        state=new ControlState(state.root);
+        using(var resume=new System.Security.Cryptography.RSACryptoServiceProvider(2048))
+        using(var full=new System.Security.Cryptography.RSACryptoServiceProvider(2048)){
+            resume.PersistKeyInCsp=full.PersistKeyInCsp=false;
+            object limited=resume.ExportCspBlob(false),general=null;
+            var client=new OwnerCommands(state,name=>name=="ResumePublicKey"?limited:general);
+            Func<string,string,string,dynamic> call=(op,command,sig)=>client.Dispatch(new ControlRequest{op="owner_"+op,command=command,signature=sig});
+            Func<System.Security.Cryptography.RSACryptoServiceProvider,string,string> sign=(key,preview)=>
+                Convert.ToBase64String(key.SignData(Encoding.UTF8.GetBytes(preview),"SHA256"));
+            const string change="resume client:demo Desktop";
+            Assert(call("show","holds",null).signerConfigured&&!call("show","default -",null).signerConfigured,"resume-only policy advertised separately");
+            Assert(call("set","setting minimal true",null).result=="applied"&&state.settings.minimal&&state.Stopped,"ordinary setting remains direct");
+            Assert(call("set","default - copilot",null).result=="applied"&&state.Stopped,"ordinary mode remains direct");
+            Assert(call("set",change,null).result!="applied"&&state.Stopped,"direct release forbidden");
+            string payload=call("plan",change,null).payload;
+            general=full.ExportCspBlob(false);
+            Assert(call("set","setting minimal false",null).result=="signature_required","full policy still locks settings");
+            Assert(call("apply",payload,sign(full,payload)).result=="unauthorized"&&state.Stopped,"dedicated signer takes precedence");
+            limited=new byte[0];
+            Assert(call("apply",payload,sign(full,payload)).result!="applied"&&state.Stopped,"bad resume key cannot fall back");
+            limited=resume.ExportCspBlob(false);
+            Assert(call("apply",payload,sign(resume,payload)).result=="applied"&&!state.Stopped,"dedicated release");
+            string setting=call("plan","setting minimal false",null).payload;
+            Assert(call("apply",setting,sign(resume,setting)).result=="unauthorized"&&state.settings.minimal,"resume key cannot authorize settings");
+            Assert(call("apply",setting,sign(full,setting)).result=="applied"&&!state.settings.minimal,"full signer retains settings");
+            limited=null;
+            state.StopSession(req.client,req.route);
+            state.stoppedAt=-1000;
+            payload=call("plan",change,null).payload;
+            Assert(call("apply",payload,sign(full,payload)).result=="applied"&&!state.Stopped,"legacy single key remains compatible");
+        }
+    }
     static void OwnerChecks(string root){
         var state=new ControlState(Path.Combine(root,"owner"));
         // Windows may ignore IAsyncInfo.Cancel until the owner closes the dialog.
@@ -409,15 +525,43 @@ sealed class ControllerChecks {
             }finally{Sources.All=saved;}
         }
     }
+    // Test executable only. Accept a disposable public key on stdin. No machine
+    // policy, installed controller, live pipe or input driver is involved.
+    static void OwnerPipe(){
+        var publicKey=Convert.FromBase64String(Console.ReadLine());
+        string root=Path.Combine(Path.GetTempPath(),"keebzy-owner-"+Guid.NewGuid().ToString("N"));
+        var dir=Path.Combine(root,"desk");
+        var desk=new ControlState(dir);
+        desk.StopSession("demo","Desktop");desk.StopSession("other","Desktop");
+        var owner=new OwnerCommands(new ControlState(dir),name=>name=="ResumePublicKey"?publicKey:null);
+        string nameOfPipe="T3Presence-"+Guid.NewGuid().ToString("N");
+        File.WriteAllText(Path.Combine(dir,"pipe"),nameOfPipe);
+        var json=new JavaScriptSerializer();
+        using(var timeout=new System.Threading.Timer(_=>Environment.Exit(2),null,30000,System.Threading.Timeout.Infinite)){
+            for(int i=0;i<7;i++){
+                using(var pipe=new NamedPipeServerStream(nameOfPipe,PipeDirection.InOut,1)){
+                    if(i==0){Console.WriteLine(root);Console.Out.Flush();}
+                    pipe.WaitForConnection();
+                    var request=json.Deserialize<ControlRequest>(new StreamReader(pipe).ReadLine());
+                    var bytes=Encoding.UTF8.GetBytes(json.Serialize(owner.Dispatch(request))+"\n");
+                    pipe.Write(bytes,0,bytes.Length);pipe.Flush();
+                }
+            }
+        }
+        var saved=new ControlState(dir);
+        Assert(saved.settings.minimal&&!saved.IsStopped("demo","Desktop")&&saved.IsStopped("other","Desktop"),"persisted signed release");
+        Assert(saved.Handle(Enter("demo","click"),Sources.LocalTest)=="observe_first","fresh observation on resumed pipe");
+    }
     static int Main(string[] args){
         try{
+            if(args.Length==1&&args[0]=="owner-pipe"){OwnerPipe();return 0;}
             if(args.Length==1&&(args[0]=="browser"||args[0]=="background")){FixtureDesk(args[0]=="background");return 0;}
             if(args.Length==1){CheckAdapter(args[0]);return 0;}
             string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"synthetic-"+Guid.NewGuid().ToString("N"));
             var s=new ControlState(root);
             var fixture=Sources.LocalTest;
             Assert(fixture!=Sources.Unknown,"Invalid fallback");
-            OwnerChecks(root);Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
+            ResumePolicy(root,fixture);HoldChecks(root,fixture);Provenance(root,fixture);OwnerChecks(root);Lifecycle(root,fixture);ModesAndQueue(root,fixture);ApprovalBindings(root,fixture);ScopedEpochs(root,fixture);FileQueue(root);
             Assert(Sources.Channels.Count==0,"A public build cannot carry local channels");
             Assert(!OwnerInput.Hardware(),"No message must not confer approval");
             var sites=new ControlState(Path.Combine(root,"sites"));

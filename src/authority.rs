@@ -106,10 +106,12 @@ impl Desk {
         if msg.to_string().len() >= 4095 {
             return Err("Owner command request is too large.".into());
         }
+        // The managed controller may retain up to 512 paused rows.
+        let limit = if command == "holds" { 524288 } else { 65536 };
         let desk = self.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let _ = tx.send(desk.transact_bounded(&msg, 65536, || {}));
+            let _ = tx.send(desk.transact_bounded(&msg, limit, || {}));
         });
         rx.recv_timeout(Duration::from_secs(5))
             .ok()
@@ -159,9 +161,12 @@ impl Desk {
             _ => Err(OFFLINE.into()),
         }
     }
-    pub fn stop(&self) -> io::Result<()> {
+    pub fn stop(&self, via: &str) -> io::Result<()> {
         // The marker is shared with Cua and survives an unavailable desk.
-        state::write_atomic(&self.0.join("pending-stop"), b"stopped")?;
+        state::write_atomic(
+            &self.0.join("pending-stop"),
+            format!("chrome:{via}").as_bytes(),
+        )?;
         let _ = self.signal("keebzy-host", "stop", None);
         Ok(())
     }

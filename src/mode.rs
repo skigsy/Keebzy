@@ -103,6 +103,60 @@ fn resolve_scope(
     }
 }
 
+pub fn holds(root: Option<PathBuf>) -> Result<Value, String> {
+    let Target::Managed(desk) = resolve_target(root)? else {
+        return Err("Per-route holds require a managed controller.".into());
+    };
+    let view = desk.owner_exchange("owner_show", "holds")?;
+    if view["result"] != "ok" || !view["rows"].is_array() || !view["holdsPresent"].is_boolean() {
+        return Err("Cannot read holds. Check the managed controller and its version.".into());
+    }
+    Ok(view)
+}
+
+pub fn describe_holds(view: &Value) -> String {
+    let origin = |o: &Value| {
+        format!(
+            "{} · {} · {}",
+            o["app"].as_str().unwrap_or("Unknown app"),
+            o["control"].as_str().unwrap_or("Unknown control"),
+            o["utc"].as_str().unwrap_or("Unknown time")
+        )
+    };
+    let mut lines = Vec::new();
+    if view["pendingStop"] == true {
+        lines.push("Stop pending".to_owned());
+    }
+    if view["globalStop"] == true || view["gate"] == true {
+        let scope = if view["globalStop"] == true {
+            "Everyone paused"
+        } else {
+            "New arrivals paused"
+        };
+        lines.push(format!("{scope} · {}", origin(&view["globalOrigin"])));
+    }
+    for row in view["rows"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "{} · {} · Paused · {}\n  Owner plan: {}",
+            row["agent"].as_str().unwrap_or("Unknown"),
+            row["surface"].as_str().unwrap_or("Unknown"),
+            origin(&row["origin"]),
+            row["command"].as_str().unwrap_or("Unavailable")
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(if view["holdsPresent"] == true {
+            "A hold exists without a listed route. Check Settings.".into()
+        } else {
+            "No managed holds.".into()
+        });
+    }
+    if view["signerConfigured"] != true {
+        lines.push("Remote release unavailable. No owner signing key enrolled.".into());
+    }
+    lines.join("\n")
+}
+
 fn local_settings_view(dir: &Path) -> Value {
     json!({
         "minimal": dir.join("minimal-badges").exists(),
@@ -685,12 +739,13 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
 
-        // Serve 5 sequential pipe calls:
+        // Serve 6 sequential pipe calls:
         // 1: owner_set session autopilot
         // 2: owner_show session
         // 3: owner_set permission with spaces
         // 4: owner_show default -
         // 5: owner_set returning signature_required
+        // 6: read-only hold inventory
         let server = thread::spawn(move || {
             let mut seen = Vec::new();
             let replies = [
@@ -699,6 +754,7 @@ mod tests {
                 r#"{"result":"applied"}"#,
                 r#"{"result":"ok","scope":"default -","mode":"autopilot","source":"default","settings":{"ask":false},"permissions":{"C:\\Program Files\\Demo App\\demo.exe":"allow"}}"#,
                 r#"{"result":"signature_required"}"#,
+                r#"{"result":"ok","holdsPresent":true,"rows":[{"agent":"Demo","surface":"Desktop","command":"resume client:demo Desktop"}]}"#,
             ];
             for reply in replies {
                 unsafe {
@@ -771,7 +827,13 @@ mod tests {
         );
         assert!(locked.unwrap_err().contains("signature_required"));
 
+        let listed = describe_holds(&holds(Some(root.clone())).unwrap());
+        assert!(listed.contains("Demo · Desktop · Paused"));
+        assert!(listed.contains("Unknown time"));
+        assert!(listed.contains("resume client:demo Desktop"));
         let seen = server.join().unwrap();
+        assert_eq!(seen[5]["op"], "owner_show");
+        assert_eq!(seen[5]["command"], "holds");
         assert_eq!(seen[0]["op"], "owner_set");
         assert_eq!(seen[0]["command"], format!("session t3:{tid} autopilot"));
         assert_eq!(seen[2]["op"], "owner_set");

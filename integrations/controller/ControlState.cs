@@ -1,7 +1,7 @@
 // Owner decisions live here. No page text, clipboard contents, key names or screenshots enter this protocol.
 // There is no pause state. Stop and Esc are the only owner holds. The owner clears them with Resume
 // (one unit or all) by hardware input at the desk, or an agent clears its own unit after the owner
-// directs it in chat. Stopped units stay listed, persisted, so the owner can always find Resume.
+// directs it in chat. A signed owner command may also release one parked row. Stopped units stay listed, persisted, so the owner can always find Resume.
 using System;
 using System.IO;
 using System.Collections.Generic;
@@ -66,7 +66,17 @@ internal sealed class Preferences {
 }
 // A stopped unit the owner can resume: one agent thread on one route family, or one
 // thread-less client. Kept for display so Resume stays reachable after work expires.
+internal sealed class HoldOrigin {
+    public string utc,control,app;
+    public HoldOrigin(){}
+    internal HoldOrigin(string control,string app){
+        utc=DateTime.UtcNow.ToString("o");this.control=control;this.app=app;
+    }
+}
 internal sealed class Parked {
+    public HoldOrigin origin;
+    public bool ended;
+    internal string ResumeCommand {get{return "resume "+(ControlState.Unit(key)?"thread:"+key.Split('|')[0]:"client:"+client)+" "+ControlState.Family(route);}}
     public string key, client, source, thread, route, last;
     public long seq;
 }
@@ -77,10 +87,11 @@ internal sealed class SessionHolds {
     public List<string> clients=new List<string>(), sources=new List<string>(), allowed=new List<string>(), units=new List<string>();
     public List<Parked> parked=new List<Parked>();
     public bool all;
+    public HoldOrigin global;
     internal bool Empty {get{return clients.Count==0&&sources.Count==0&&units.Count==0&&!all;}}
     internal SessionHolds Copy(){
-        return new SessionHolds{clients=new List<string>(clients),sources=new List<string>(sources),allowed=new List<string>(allowed),
-            units=new List<string>(units),parked=parked.Select(p=>new Parked{key=p.key,client=p.client,source=p.source,thread=p.thread,route=p.route,last=p.last,seq=p.seq}).ToList(),all=all};
+        return new SessionHolds{global=global,clients=new List<string>(clients),sources=new List<string>(sources),allowed=new List<string>(allowed),
+            units=new List<string>(units),parked=parked.Select(p=>new Parked{ended=p.ended,origin=p.origin,key=p.key,client=p.client,source=p.source,thread=p.thread,route=p.route,last=p.last,seq=p.seq}).ToList(),all=all};
     }
 }
 internal sealed class ThreadMeta {
@@ -129,6 +140,7 @@ internal sealed class ControlState {
     internal readonly Dictionary<string,Work> contenders=new Dictionary<string,Work>();
     internal readonly HashSet<string> observeFirst=new HashSet<string>();
     internal readonly HashSet<string> released=new HashSet<string>();
+    internal readonly Dictionary<string,string> runningSince=new Dictionary<string,string>();
     readonly Dictionary<string,long> firstSeen=new Dictionary<string,long>();
     readonly Dictionary<string,Source> clientSource=new Dictionary<string,Source>();
     // Launcher-provided thread per client and display facts per thread.
@@ -216,19 +228,36 @@ internal sealed class ControlState {
     bool ReconcileStop(){
         string marker=FileName("pending-stop");
         if(!File.Exists(marker))return false;
-        Hold("stopped");
+        string control="Pending Stop",app="Unknown";
+        try{
+            string markerText=File.ReadAllText(marker);
+            if(new[]{"chrome:popup","chrome:page","chrome:esc","chrome:owner"}.Contains(markerText)){
+                app="Chrome";control=markerText=="chrome:esc"?"Escape":markerText=="chrome:popup"?"Popup Stop":markerText=="chrome:page"?"Page Stop":"Stop";
+            }
+        }catch{} // Unreadable provenance must not delay Stop.
+        Hold("stopped",control,app);
         try{if(valid&&File.Exists(FileName("hold")))File.Delete(marker);}catch{valid=false;}
         return true;
     }
-    internal void Hold(string why){
+    void AuditHold(string action,string row,HoldOrigin origin){
+        try{
+            var line=new JavaScriptSerializer().Serialize(new{utc=DateTime.UtcNow.ToString("o"),action,row,origin});
+            File.AppendAllText(FileName("owner-audit.jsonl"),line+"\n",new UTF8Encoding(false));
+        }catch{note="Check storage · hold audit unavailable";}
+    }
+    internal void Hold(string why,string control="Stop all",string app="Keebzy"){
         NewGeneration();
-        if(why!="stopped"||hold=="stopped")return;
+        if(why!="stopped")return;
+        var origin=new HoldOrigin(control,app);
+        if(hold=="stopped"){AuditHold("stop repeated","all",origin);return;}
         try{Write("hold","stopped");Write("observe","1");}catch{valid=false;note="Storage error. Control locked.";}
         CancelReviews(null);probes.Clear();hold="stopped";note="Paused by owner";stoppedAt=Now;
         var next=scoped.Copy();
+        next.global=origin;
         foreach(var j in jobs.Values.Concat(contenders.Values).OrderBy(j=>FirstSeen(j.client)))Park(next,j.client,j.route,j.source,j.active?DeskProjection.Activity(j):"");
         foreach(var j in jobs.Values){j.active=false;j.input=false;}
-        try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));scoped=next;}catch{}
+        try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));scoped=next;}catch{valid=false;note="Storage error. Control locked.";}
+        AuditHold("stop","all",origin);
         Release();released.Clear();observeFirst.Add("*");
         Change();
         if(notify!=null)notify(note);
@@ -270,7 +299,7 @@ internal sealed class ControlState {
         Guid g;
         return r!=null&&r.client!="workstation"&&Guid.TryParseExact(r.thread??"","D",out g)?r.thread.ToLowerInvariant()+"|"+Family(r.route):"";
     }
-    void Park(SessionHolds next,string client,string route,Source source,string last=""){
+    void Park(SessionHolds next,string client,string route,Source source,string last="",HoldOrigin origin=null){
         if(String.IsNullOrEmpty(client))return;
         string unit=UnitOf(client,route),key=unit!=""?unit:client;
         var existing=next.parked.FirstOrDefault(p=>p.key==key);
@@ -284,14 +313,14 @@ internal sealed class ControlState {
             var activeJob=jobs.Values.FirstOrDefault(j=>j.client==client&&j.active);
             if(activeJob!=null)last=DeskProjection.Activity(activeJob);
         }
-        next.parked.Add(new Parked{key=key,client=client,source=(source??Sources.Unknown).id,thread=unit!=""?thread:null,route=route,last=Clean(last,120),seq=++sequence});
+        next.parked.Add(new Parked{origin=origin??next.global,key=key,client=client,source=(source??Sources.Unknown).id,thread=unit!=""?thread:null,route=route,last=Clean(last,120),seq=++sequence});
     }
     // Pause every route of one agent (one thread across Chrome+Windows, or one thread-less client).
     internal void PauseAgent(AgentRow agent){
         if(agent==null||agent.routes.Count==0)return;
-        foreach(var r in agent.routes)if(!r.stopped)StopSession(r.client,r.route);
+        foreach(var r in agent.routes)if(!r.stopped)StopSession(r.client,r.route,"Roster Pause");
     }
-    // End a paused agent: drop its parked entries, scoped holds and expired jobs.
+    // End removes jobs from the roster but keeps their holds available for recovery.
     // Returns true if anything was removed.
     internal bool EndAgent(AgentRow agent){
         if(agent==null||!agent.AllStopped||!valid||pending!="")return false;
@@ -300,7 +329,10 @@ internal sealed class ControlState {
         string thread=agent.thread;
         var next=scoped.Copy();
         bool changed=false;
-        changed|=next.parked.RemoveAll(p=>keys.Contains(p.key)||clients.Contains(p.client)||(!String.IsNullOrEmpty(thread)&&String.Equals(p.thread,thread,StringComparison.OrdinalIgnoreCase)))>0;
+        foreach(var p in next.parked.Where(p=>keys.Contains(p.key)||clients.Contains(p.client)||
+            (!String.IsNullOrEmpty(thread)&&String.Equals(p.thread,thread,StringComparison.OrdinalIgnoreCase)))){
+            p.ended=true;p.last="";changed=true;
+        }
         // Ending a roster entry never authorizes this or another agent to resume.
         foreach(var k in jobs.Where(x=>clients.Contains(x.Value.client)||(!String.IsNullOrEmpty(thread)&&String.Equals(ThreadOf(x.Value.client),thread,StringComparison.OrdinalIgnoreCase))).Select(x=>x.Key).ToList()){
             jobs.Remove(k);changed=true;
@@ -320,7 +352,7 @@ internal sealed class ControlState {
     }
     // Owner Stop on one listed route.
     internal void StopSession(string client){StopSession(client,null);}
-    internal void StopSession(string client,string route){
+    internal void StopSession(string client,string route,string control="Activity Pause",string app="Keebzy"){
         if(String.IsNullOrEmpty(client))return;
         var source=SourceOf(client);
         if(route==null)route=jobs.Values.Concat(contenders.Values).Where(j=>j.client==client).Select(j=>j.route).FirstOrDefault()??"Desktop";
@@ -335,10 +367,12 @@ internal sealed class ControlState {
             foreach(var other in clientSource.Where(x=>x.Value==source&&x.Key!=client&&!next.allowed.Contains(x.Key)))next.allowed.Add(other.Key);
         }
         next.allowed.Remove(client);
-        Park(next,client,route,source);
+        var origin=new HoldOrigin(control,app);
+        Park(next,client,route,source,"",origin);
         try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));Write("observe","1");}
-        catch{Hold("stopped");return;}
+        catch{Hold("stopped","Pause storage failure");return;}
         scoped=next;stoppedAt=Now;
+        AuditHold("pause",unit!=""?unit:client,origin);
         authorizationEpochs[unit!=""?unit:client]=Guid.NewGuid().ToString("N");
         probes.Clear();
         // One thread can hold several transport connections in this family.
@@ -368,7 +402,7 @@ internal sealed class ControlState {
     // Resume one stopped unit, by owner hardware input or by the stopped agent after the
     // owner directs it in chat. A global Stop All becomes a gate so every other stopped
     // unit, and anything new, stays stopped. When nothing remains stopped, all clears.
-    internal string ResumeUnit(string key,string reason){
+    internal string ResumeUnit(string key,string reason,bool preserveGate=false){
         if(ReconcileStop())return "stopped";
         if(hold!="")NewGeneration();
         if(!valid||pending!="")return "approval_pending";
@@ -399,7 +433,8 @@ internal sealed class ControlState {
             if(!next.parked.Any(p=>p.source==source.id&&!Unit(p.key)))next.sources.Remove(source.id);
             if((next.all||next.sources.Contains(source.id))&&!next.allowed.Contains(client))next.allowed.Add(client);
         }
-        bool done=next.clients.Count==0&&next.units.Count==0&&next.sources.Count==0&&next.parked.Count==0;
+        // A signature for one route never authorizes opening the gate to future clients.
+        bool done=!(preserveGate&&next.all)&&next.clients.Count==0&&next.units.Count==0&&next.sources.Count==0&&next.parked.Count==0;
         try{
             Write("observe","1");
             if(done){if(File.Exists(FileName("sessions.json")))File.Delete(FileName("sessions.json"));}
@@ -412,6 +447,8 @@ internal sealed class ControlState {
         if(Unit(key))foreach(var c in clientThread.Where(x=>x.Value==key.Split('|')[0]).Select(x=>x.Key)){
             released.Remove(c);observeFirst.Add(c);
         }
+        if(firstSeen.ContainsKey(client))runningSince[client]=DateTime.UtcNow.ToString("o");
+        AuditHold(reason,key,parked==null?null:parked.origin);
         note=reason;Change();
         return "ok";
     }
@@ -436,7 +473,8 @@ internal sealed class ControlState {
         NewGeneration();
         if(!valid||pending!="")return;
         Write("observe","1");File.Delete(FileName("hold"));File.Delete(FileName("sessions.json"));
-        CancelReviews(null);scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();
+        AuditHold(reason,"all",scoped.global);
+        CancelReviews(null);scoped=new SessionHolds();Release();probes.Clear();clientThread.Clear();runningSince.Clear();
         released.Clear();observeFirst.Add("*");hold="";jobs.Clear();firstSeen.Clear();note=reason;Change();
     }
     // Explicit terminal results are distinct from retirement of stale
@@ -484,7 +522,7 @@ internal sealed class ControlState {
             note="Pause could not be verified";Change(false);return false;
         }
         if(!ConfirmedStop()){
-            if(hold=="")Hold("stopped");
+            if(hold=="")Hold("stopped","Stop and close");
             if(!ConfirmedStop()){note="Stop could not be verified";Change(false);return false;}
         }
         return true;
@@ -537,11 +575,12 @@ internal sealed class ControlState {
         if(dirty){Forget();if(hold=="")note="Activity expired";Change(invalidate);}
     }
     void Forget(){
-        foreach(var c in firstSeen.Keys.Where(c=>!jobs.Values.Any(j=>j.client==c)&&!contenders.Values.Any(j=>j.client==c)).ToList())firstSeen.Remove(c);
+        foreach(var c in firstSeen.Keys.Where(c=>!jobs.Values.Any(j=>j.client==c)&&!contenders.Values.Any(j=>j.client==c)).ToList()){firstSeen.Remove(c);runningSince.Remove(c);}
     }
     internal long FirstSeen(string client){long n;return firstSeen.TryGetValue(client,out n)?n:long.MaxValue;}
     void Seen(string client,Source source){
         if(!firstSeen.ContainsKey(client))firstSeen[client]=++sequence;
+        if(!runningSince.ContainsKey(client))runningSince[client]=DateTime.UtcNow.ToString("o");
         clientSource[client]=source;
     }
     void Bind(ControlRequest r){
@@ -830,7 +869,8 @@ internal sealed class ControlState {
             if(unit!=""){if(!next.units.Contains(unit))next.units.Add(unit);}
             else if(!next.clients.Contains(r.client))next.clients.Add(r.client);
         }
-        Park(next,r.client,r.route,source);
+        var parent=next.parked.FirstOrDefault(p=>p.source==source.id&&!Unit(p.key));
+        Park(next,r.client,r.route,source,"",next.global??(parent==null?null:parent.origin));
         try{Write("sessions.json",new JavaScriptSerializer().Serialize(next));scoped=next;Change();}catch{}
     }
     // A browser grants liveness only. The Cua request still needs its own
@@ -896,7 +936,7 @@ internal sealed class ControlState {
         r.policy=policy;
         // A native witness has no launcher thread. Use the enrollment bound at enter.
         string unit=UnitOf(r.client,r.route);
-        if(r.op=="stop"){Hold("stopped");return hold;}
+        if(r.op=="stop"){Hold("stopped","Adapter Stop",source.name);return hold;}
         if(r.op=="withdraw")return Transfer(r,source,item);
         if(r.op=="enter"&&r.route=="Chrome"&&r.action=="desktop_handoff"&&String.IsNullOrEmpty(ThreadOf(r.client)))return "unattributed_source";
         if(source!=Sources.Unknown&&(r.op=="failed"||r.op=="cancel"||r.op=="finish"))
@@ -925,7 +965,7 @@ internal sealed class ControlState {
         // Chat pause_control: twin of resume_control. Scope "all" pauses everyone; default pauses own agent.
         if(r.op=="pause_control"){
             if(r.scope=="all"){
-                Hold("stopped");
+                Hold("stopped","Chat Pause all",source.name);
                 note=(source!=Sources.Unknown?source.name:"Chat")+" paused everyone";
                 Change();
                 return "stopped";
@@ -936,10 +976,10 @@ internal sealed class ControlState {
             if(!String.IsNullOrEmpty(thread)){
                 var matching=jobs.Values.Concat(contenders.Values).Where(j=>String.Equals(ThreadOf(j.client),thread,StringComparison.OrdinalIgnoreCase)).Select(j=>new{j.client,j.route}).Distinct().ToList();
                 if(matching.Count>0){
-                    foreach(var m in matching)StopSession(m.client,m.route);
-                    if(!matching.Any(m=>Family(m.route)==Family(r.route)))StopSession(r.client,r.route);
-                }else StopSession(r.client,r.route);
-            }else StopSession(r.client,r.route);
+                    foreach(var m in matching)StopSession(m.client,m.route,"Chat Pause",source.name);
+                    if(!matching.Any(m=>Family(m.route)==Family(r.route)))StopSession(r.client,r.route,"Chat Pause",source.name);
+                }else StopSession(r.client,r.route,"Chat Pause",source.name);
+            }else StopSession(r.client,r.route,"Chat Pause",source.name);
             return "stopped";
         }
         // An agent resumes only its own unit, after the owner directs it in chat.
@@ -1026,6 +1066,7 @@ internal sealed class ControlState {
             if(item.transfer!=null&&item.action=="end session")offers.Remove(item.transfer);
             if((r.op=="failed"||item.lost)&&item.outcome=="")item.outcome=item.input?"Check result":"Failed";
             item.active=false;item.input=false;item.until=Now+20000;
+            if(!jobs.Values.Any(j=>j.client==r.client&&j.active))runningSince[r.client]=DateTime.UtcNow.ToString("o");
             if(r.op=="failed"||item.lost){item.activity=-Math.Abs(item.activity);item.until=Now+2500;}
             // The adapter withholds the response until the final desk check.
             if(r.op=="leave"&&item.fullDisplay&&privateDesktop()){
@@ -1137,6 +1178,7 @@ internal sealed class ControlState {
             seat=key;contenders.Remove(key);
         }
         Seen(r.client,source);
+        if(!jobs.Values.Any(j=>j.client==r.client&&j.active))runningSince[r.client]=DateTime.UtcNow.ToString("o");
         foreach(string k in jobs.Where(x=>x.Value.client==r.client&&!x.Value.active).Select(x=>x.Key).ToList())jobs.Remove(k);
         item.active=true;item.input=r.input;item.until=Now+Math.Max(8000,r.route=="Desktop"?125000:8000);
         item.seq=FirstSeen(r.client);

@@ -85,14 +85,7 @@ pub fn overlay(root: &Root) -> Value {
         .unwrap_or_default()
 }
 
-#[cfg(windows)]
 pub fn visible(root: &Root) -> bool {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-        },
-    };
     // Sharing contention can make the path briefly inaccessible. Retry a
     // missing heartbeat only, never a stale or explicitly hidden surface.
     let mut v = overlay(root);
@@ -103,11 +96,25 @@ pub fn visible(root: &Root) -> bool {
         thread::sleep(Duration::from_millis(8));
         v = overlay(root);
     }
-    if v["visible"] != true
-        || state::now_ms().abs_diff(v["heartbeat_ms"].as_u64().unwrap_or_default()) > 4000
-    {
-        return false;
-    }
+    current_report(&v, None, state::now_ms()) && visible_window(root, &v)
+}
+
+fn current_report(report: &Value, key: Option<&str>, now: u64) -> bool {
+    report["visible"] == true
+        && report["heartbeat_ms"]
+            .as_u64()
+            .is_some_and(|stamp| now.abs_diff(stamp) <= 4000)
+        && key.is_none_or(|id| report["colors"][id].is_number())
+}
+
+#[cfg(windows)]
+fn visible_window(root: &Root, v: &Value) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
     let Some(pid) = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
         return false;
     };
@@ -144,7 +151,7 @@ pub fn visible(root: &Root) -> bool {
         .is_ok_and(|p| fs::canonicalize(root.file(HELPER)).is_ok_and(|expected| expected == p))
 }
 #[cfg(not(windows))]
-pub fn visible(_: &Root) -> bool {
+fn visible_window(_: &Root, _: &Value) -> bool {
     false
 }
 
@@ -165,7 +172,8 @@ pub fn ready_for(root: &Root, key: &str) -> bool {
     let end = Instant::now() + Duration::from_secs(3);
     loop {
         let report = overlay(root);
-        if report["visible"] == true && report["colors"][key].is_number() && visible(root) {
+        // Never combine a retired lane with a different, newer heartbeat.
+        if current_report(&report, Some(key), state::now_ms()) && visible_window(root, &report) {
             return true;
         }
         if Instant::now() >= end {
@@ -173,6 +181,25 @@ pub fn ready_for(root: &Root, key: &str) -> bool {
         }
         thread::sleep(Duration::from_millis(15));
     }
+}
+
+#[test]
+fn owner_report_requires_one_fresh_visible_snapshot_with_the_requested_lane() {
+    let lane = Some("client");
+    let mut report = json!({"visible":true,"heartbeat_ms":5000,"colors":{"client":0}});
+    assert!(current_report(&report, lane, 9000));
+    assert!(!current_report(&report, lane, 9001));
+    assert!(!current_report(&report, lane, 999));
+    assert!(!current_report(&report, Some("other"), 5000));
+    report["visible"] = json!(false);
+    assert!(!current_report(&report, lane, 5000));
+    assert!(!current_report(&report, None, 5000));
+    report["visible"] = json!(true);
+    report["colors"] = json!({});
+    assert!(!current_report(&report, lane, 5000));
+    assert!(current_report(&report, None, 5000));
+    report["heartbeat_ms"] = Value::Null;
+    assert!(!current_report(&report, None, 5000));
 }
 
 fn cursor_title(root: &Root, key: &Value) -> String {

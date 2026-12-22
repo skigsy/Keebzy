@@ -10,6 +10,10 @@ internal sealed class SessionRow {
     internal long activitySeq;
     internal System.Drawing.Color ink;
     internal long seq;
+    internal string since="",cause="";
+    internal string Status {get{return stopped?"Paused":active?"Running":waiting?"Waiting":"Idle";}}
+    internal string StatusLine {get{return label+" · "+surface+" · "+Status+since;}}
+    internal string Detail {get{return stopped?cause:activity+(String.IsNullOrEmpty(title)?"":" · "+title);}}
     internal string Accessible {get {return label+", "+surface+", "+activity+(pointer?", has the mouse":"");}}
 }
 // One listed route of an agent: Chrome or Windows. key is what Pause and Play act on.
@@ -105,7 +109,7 @@ internal static class DeskProjection {
     }
     static string Capital(string s){return String.IsNullOrEmpty(s)?s:Char.ToUpperInvariant(s[0])+s.Substring(1);}
     // One row per client connection, in first-seen order. Same-source rows get stable ordinals.
-    internal static List<SessionRow> Rows(ControlState s){
+    internal static List<SessionRow> Rows(ControlState s,bool includeEnded=false){
         var rows=new List<SessionRow>();
         foreach(var group in s.jobs.Values.Concat(s.contenders.Values).Concat(s.waiting.Values).GroupBy(j=>j.client)){
             var job=group.Where(j=>!j.contender).OrderByDescending(j=>j.active).ThenByDescending(j=>j.activity).FirstOrDefault()??group.First();
@@ -131,7 +135,7 @@ internal static class DeskProjection {
         }
         // Paused units whose work expired stay listed so Play and End are always reachable.
         foreach(var p in s.scoped.parked){
-            if(rows.Any(r=>r.key==p.key))continue;
+            if((p.ended&&!includeEnded)||rows.Any(r=>r.key==p.key))continue;
             rows.Add(new SessionRow{source=Sources.Get(p.source),client=p.client,surface=Surface(p.route),route=p.route,key=p.key,
                 activity="Paused",lastActivity=String.IsNullOrEmpty(p.last)?"Paused":Capital(p.last),chrome=p.route=="Chrome",stopped=true,seq=long.MaxValue/2+p.seq});
         }
@@ -141,6 +145,38 @@ internal static class DeskProjection {
             foreach(var row in same)row.label=many?row.source.name+" "+(++n):row.source.name;
         }
         return rows;
+    }
+    internal static string Since(string utc){
+        DateTimeOffset at;
+        return DateTimeOffset.TryParse(utc,System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.RoundtripKind,out at)?" since "+at.ToLocalTime().ToString("MMM d HH:mm"):"";
+    }
+    // Keep the roster's arrival order independent from Settings and the tray.
+    internal static List<SessionRow> ActivityRows(ControlState state){
+        var rows=Rows(state,true).GroupBy(r=>r.key).Select(g=>g.OrderByDescending(r=>r.active).First()).OrderByDescending(r=>r.stopped).ToList();
+        foreach(var row in rows){
+            var held=state.scoped.parked.FirstOrDefault(p=>p.key==row.key);
+            var origin=held==null?state.scoped.global:held.origin;
+            if(row.stopped){
+                row.since=origin==null?"":Since(origin.utc);
+                row.cause=(held!=null&&held.ended?"Session ended · ":"")+
+                    (origin==null?"Time and cause unknown":origin.app+" · "+origin.control);
+            }else{
+                string utc;
+                if(state.runningSince.TryGetValue(row.client,out utc))row.since=Since(utc);
+            }
+        }
+        return rows;
+    }
+    internal static string PauseSummary(ControlState state,List<SessionRow> rows){
+        if(!state.valid)return "Control locked · Check storage";
+        if(state.hold!=""){
+            var origin=state.scoped.global;
+            return origin==null?"Everyone paused · Cause unknown":"Everyone paused · "+origin.control+Since(origin.utc);
+        }
+        int count=rows.Count(r=>r.stopped);
+        if(count==0&&state.scoped.all)return "New arrivals paused";
+        return (count==0?"Pause active":count+" paused")+(state.scoped.all?" · New arrivals paused":"");
     }
     static readonly HashSet<string> Observing=new HashSet<string>(StringComparer.OrdinalIgnoreCase){
         "Reading page","Reading screen","Finding windows","Reading window","Checking display","Checking desktop","Waiting","Opening page","get browser state","list pages","take snapshot","list apps"};

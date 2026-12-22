@@ -156,9 +156,19 @@ sealed class Overlay : PresenceWindow {
                     };
                     tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)overlay.ShowRoster();};
                     tray.Visible=true;
+                    // All clients publish before signaling. Queue at most one refresh,
+                    // otherwise bursts of BeginInvoke callbacks can starve the UI timer.
+                    int queued=0;
                     var wakeListener=ThreadPool.RegisterWaitForSingleObject(wake,(s,e)=>{
-                        try{overlay.BeginInvoke((Action)(()=>{overlay.nextPoll=0;overlay.UpdateDesk();}));}
-                        catch(InvalidOperationException){}
+                        if(Interlocked.Increment(ref queued)!=1)return;
+                        try{overlay.BeginInvoke((Action)(()=>{
+                            try{overlay.nextPoll=0;overlay.UpdateDesk();}
+                            finally{
+                                // Catch publications arriving during the poll on the next UI tick.
+                                if(Interlocked.Exchange(ref queued,0)>1)overlay.nextPoll=0;
+                            }
+                        }));}
+                        catch(InvalidOperationException){Interlocked.Exchange(ref queued,0);}
                     },null,Timeout.Infinite,false);
                     try{Application.Run();}finally{wakeListener.Unregister(null);tray.Visible=false;}
                 }
@@ -195,9 +205,29 @@ sealed class Overlay : PresenceWindow {
         rotateAt=7000;tick.Interval=35;tick.Start();
         UpdateDesk();
     }
-    static bool Running(int pid,string name){
-        try{using(var p=Process.GetProcessById(pid))return !p.HasExited&&String.Equals(p.ProcessName,name,StringComparison.OrdinalIgnoreCase);}
-        catch{return false;}
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr process);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr process,uint ms);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr process,int flags,System.Text.StringBuilder path,ref int size);
+    // Avoid .NET Framework process enumeration on the UI thread. Check identity,
+    // lifetime and PID reuse on the same handle, even during a burst of new clients.
+    [ThreadStatic] static System.Text.StringBuilder imagePath;
+    static bool Running(int pid,string name,long published=long.MaxValue){
+        const uint QueryLimitedInformation=0x1000, Synchronize=0x100000, WaitTimeout=258;
+        var process=OpenProcess(QueryLimitedInformation|Synchronize,false,pid);
+        if(process==IntPtr.Zero)return false;
+        try{
+            long created,exited,kernel,user;
+            if(!GetProcessTimes(process,out created,out exited,out kernel,out user)||
+               DateTimeOffset.FromFileTime(created).ToUnixTimeMilliseconds()>published)return false;
+            var path=imagePath??(imagePath=new System.Text.StringBuilder(32768));
+            int size=path.Capacity;
+            return QueryFullProcessImageName(process,0,path,ref size)&&
+                String.Equals(Path.GetFileName(path.ToString()),name+".exe",StringComparison.OrdinalIgnoreCase)&&
+                WaitForSingleObject(process,0)==WaitTimeout;
+        }finally{CloseHandle(process);}
     }
     void UpdateDesk(){
         long ms=clock.ElapsedMilliseconds;
@@ -293,13 +323,12 @@ sealed class Overlay : PresenceWindow {
         var active=new List<Agent>();
         if(Directory.Exists(activity))foreach(var file in Directory.EnumerateFiles(activity,"*.json")){
             int pid;
-            if(!int.TryParse(Path.GetFileNameWithoutExtension(file),out pid)||!Running(pid,"keebzy"))continue;
+            if(!int.TryParse(Path.GetFileNameWithoutExtension(file),out pid))continue;
             try{
                 var doc=json.Deserialize<Map>(Read(file));
                 if(Convert.ToInt32(doc["pid"])!=pid)continue;
                 // A stale file left after a crash does not belong to a reused PID.
-                using(var process=Process.GetProcessById(pid))
-                    if(new DateTimeOffset(process.StartTime).ToUnixTimeMilliseconds()>Convert.ToInt64(doc["started_ms"])+100)continue;
+                if(!Running(pid,"keebzy",checked(Convert.ToInt64(doc["started_ms"])+100)))continue;
                 object values;
                 if(doc.TryGetValue("retired",out values)&&values is Map)
                     foreach(var pair in (Map)values)ended[pair.Key]=pair.Value as string;
@@ -322,7 +351,8 @@ sealed class Overlay : PresenceWindow {
                 }
             }catch{
                 // A concurrent atomic replacement is not a task boundary.
-                active.AddRange(previous.Where(a=>a.pid==pid&&active.All(b=>b.session!=a.session)));
+                if(Running(pid,"keebzy"))
+                    active.AddRange(previous.Where(a=>a.pid==pid&&active.All(b=>b.session!=a.session)));
             }
         }
         bool wasStopped=stopped;

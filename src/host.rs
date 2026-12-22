@@ -559,7 +559,7 @@ impl Host {
                 let via = via.unwrap_or("owner");
                 if let Some(desk) = &self.desk {
                     self.last_check = None;
-                    desk.stop()?;
+                    desk.stop(via)?;
                 } else {
                     self.root.set_control(true, via)?;
                 }

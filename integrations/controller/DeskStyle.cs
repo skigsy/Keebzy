@@ -737,10 +737,14 @@ internal sealed class SessionList : Panel {
     internal string Selected;
     string signature="";
     internal SessionList(){BackColor=DeskStyle.SurfaceBottom;AutoScroll=true;DoubleBuffered=true;AccessibleName="Sessions";}
+    internal void Reveal(string key){
+        var view=Controls.OfType<SessionRowView>().FirstOrDefault(v=>v.Name==key);
+        if(view!=null){ScrollControlIntoView(view);view.Selected=true;}
+    }
     internal void Display(List<SessionRow> rows,string[] feed,bool enabled){
-        int rowHeight=(int)Math.Round(48*Height/100f),button=(int)Math.Round(26*Height/100f);
+        int rowHeight=(int)Math.Round(48*Height/100f),button=(int)Math.Round(78*Height/100f);
         int width=Width-((rows.Count+feed.Length)>2?SystemInformation.VerticalScrollBarWidth:0);
-        string next=Height+"#"+width+"#"+enabled+"#"+string.Join("|",rows.ConvertAll(r=>r.client+"/"+r.ink.ToArgb()+"/"+r.label+"/"+r.surface+"/"+r.activity+"/"+r.pointer+"/"+r.stopped).ToArray())+"#"+string.Join("|",feed);
+        string next=Height+"#"+width+"#"+enabled+"#"+string.Join("|",rows.ConvertAll(r=>r.key+"/"+r.client+"/"+r.ink.ToArgb()+"/"+r.StatusLine+"/"+r.Detail+"/"+r.pointer).ToArray())+"#"+string.Join("|",feed);
         if(next==signature)return;
         signature=next;SuspendLayout();
         foreach(Control old in Controls.Cast<Control>().ToList()){Controls.Remove(old);old.Dispose();}
@@ -749,17 +753,17 @@ internal sealed class SessionList : Panel {
             Controls.Add(new SessionRowView(null,"No active sessions","","",false,false){Left=0,Top=0,Width=width,Height=rowHeight});
         }
         foreach(var row in rows){
-            var view=new SessionRowView(row.source,String.IsNullOrEmpty(row.title)?row.activity:row.title,row.surface,row.label+" · "+row.activity,row.pointer,row.stopped,row.colorKey,row.ink){Left=0,Top=y,Width=width,Height=rowHeight,
-                AccessibleName=row.Accessible,Selected=Selected!=null&&row.client==Selected};
+            var view=new SessionRowView(row.source,row.StatusLine,row.surface,row.Detail,row.pointer,row.stopped,row.colorKey,row.ink){Name=row.key,Left=0,Top=y,Width=width,Height=rowHeight,
+                AccessibleName=row.StatusLine+" · "+row.Detail,Selected=Selected!=null&&row.client==Selected};
             string client=row.client;var bound=row;
             view.Click+=(o,e)=>{Selected=client;foreach(var v in Controls.OfType<SessionRowView>())v.Selected=v==o;};
             Controls.Add(view);
             if(row.stopped){
-                var resume=new DeskButton{Text="Resume",Tag="circle",Left=width-button-rowHeight/4,Top=y+(rowHeight-button)/2,Width=button,Height=button,AccessibleName="Resume "+row.label+" "+row.surface};
+                var resume=new DeskButton{Text="Resume",Left=width-button-rowHeight/4,Top=y+rowHeight/6,Width=button,Height=rowHeight*2/3,AccessibleName="Resume "+row.label+" "+row.surface};
                 resume.Click+=(o,e)=>{if(Resume!=null)Resume(bound);};
                 Controls.Add(resume);resume.BringToFront();
             }else if(enabled){
-                var stop=new DeskButton{Text="Pause",Tag="circle",Left=width-button-rowHeight/4,Top=y+(rowHeight-button)/2,Width=button,Height=button,AccessibleName="Pause "+row.label+" "+row.surface};
+                var stop=new DeskButton{Text="Pause",Left=width-button-rowHeight/4,Top=y+rowHeight/6,Width=button,Height=rowHeight*2/3,AccessibleName="Pause "+row.label+" "+row.surface};
                 stop.Click+=(o,e)=>{if(Stop!=null)Stop(bound);};
                 Controls.Add(stop);stop.BringToFront();
             }
@@ -805,23 +809,13 @@ internal sealed class SessionRowView : Control {
         }
         Drift.Face(g,24,24,26,tint,stopped?"paused":"working",pointer?"pointer":"",0,0,true);
         float tx=42f;
-        float right=w-48f;
+        float right=w-(source==null?12f:98f);
         using(var nameFont=DeskStyle.UiFont(12.5f,FontStyle.Bold))
-        using(var subFont=DeskStyle.UiFont(11.5f))
-        using(var stateFont=DeskStyle.UiFont(11f,FontStyle.Bold)){
-            string stateText=stopped?"Paused":pointer?"Mouse":activity=="Waiting"?"Waiting":surface=="Windows"?"Desktop":surface;
-            float stateW=Math.Max(46f,DeskStyle.TextWidth(g,stateText,stateFont));
-            DeskStyle.Write(g,stateText,stateFont,DeskStyle.StateInk(stateText),new RectangleF(right-stateW,0,stateW,48));
-            right-=stateW+8f;
-            if(!String.IsNullOrEmpty(surface)){
-                right-=14f;
-                DeskStyle.DrawSurfaceGlyph(g,surface,right,18f,12f,Color.FromArgb(145,152,161));
-                right-=8f;
-            }
+        using(var subFont=DeskStyle.UiFont(11.5f)){
             float room=Math.Max(28f,right-tx);
-            Color nameInk=stopped?DeskStyle.Muted:DeskStyle.Text;
+            Color nameInk=stopped?DeskStyle.GoldTop:DeskStyle.Text;
             DeskStyle.Write(g,label,nameFont,nameInk,new RectangleF(tx,6f,room,18f));
-            DeskStyle.Write(g,activity,subFont,stopped?DeskStyle.Faint:DeskStyle.Muted,new RectangleF(tx,24f,room,17f));
+            DeskStyle.Write(g,activity,subFont,DeskStyle.Muted,new RectangleF(tx,24f,room,17f));
         }
     }
 }

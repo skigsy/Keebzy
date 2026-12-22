@@ -784,7 +784,9 @@ async function act(pageId, call, action, glide = 160) {
     const point = await page(pageId, { kind: 'point', uid: action.uid });
     if (point.error) throw fail(point.error, point.message);
     if (action.expectedName) action.box=point.box;
-    if (point.animate) await sleep(glide);
+    // A background document can report itself visible. Only wait for motion
+    // in a selected tab or a visible split pane. Keep every dispatch check.
+    if (point.animate && (tab.active || tab.splitViewId >= 0)) await sleep(glide);
   }
   current(call);
   if (link.checkPeer) await recheck(call);
@@ -822,6 +824,10 @@ async function act(pageId, call, action, glide = 160) {
   }
   if (result.error) throw fail(result.error, result.message);
   if (action.trusted) return scopedFallback(tab,call,action,result.intent);
+  if (result.watchText) {
+    call.afterText = action.afterText;
+    delete result.watchText;
+  }
   return result;
 }
 
@@ -830,12 +836,21 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Return the page as the action left it, so the agent needs no extra round
 // trip to verify. Wait for navigation or for the DOM to go quiet first.
 const AFTER = { limit: 150, textLimit: 4000 };
-async function after(pageId, call, result) {
+async function after(pageId, call, result, {controlQuery, atLoad} = {}) {
   try {
     current(call);
+    // Navigation already awaited Chrome's completion. Retain normal snapshot limits.
+    if (controlQuery || atLoad) {
+      const view = await methods.snapshot({pageId, ...AFTER, controlQuery, atLoad:true}, call);
+      if (view.url !== result.url || view.windowId !== result.windowId) {
+        call.session.snapshots.delete(pageId);
+        throw fail('target_changed');
+      }
+      return { ...result, after: view };
+    }
     const tab = await chrome.tabs.get(pageId);
     if (tab.status === 'loading' || tab.pendingUrl) await waitLoad(pageId, 10000);
-    else await page(pageId, { kind: 'settle', quiet: 200, max: 2500 }).catch(() => sleep(250));
+    else await page(pageId, { kind: 'settle', quiet: 200, max: 2500, afterText:call.afterText }).catch(() => sleep(250));
     const now = await chrome.tabs.get(pageId);
     if (now.status === 'loading') await waitLoad(pageId, 10000);
     current(call);
@@ -843,6 +858,26 @@ async function after(pageId, call, result) {
   } catch (error) {
     if (link.managed || ['stopped','target_changed','site_blocked','site_permission_required'].includes(error?.code)) throw error;
     return { ...result, after: null, note: 'The page could not be read after this action. Take a snapshot before continuing.' };
+  }
+}
+
+// A tab may still report "complete" for the old document when reload resolves.
+// Subscribe before dispatch and require a new loading → complete sequence.
+async function reloadAndWait(pageId) {
+  let loading = false, finish, timer;
+  const done = new Promise(resolve => { finish = resolve; timer = setTimeout(() => resolve(false), 8000); });
+  const updated = (id, change) => {
+    if (id !== pageId) return;
+    if (change.status === 'loading') loading = true;
+    if (loading && change.status === 'complete') finish(true);
+  };
+  chrome.tabs.onUpdated.addListener(updated);
+  try {
+    await chrome.tabs.reload(pageId);
+    if (!await done) throw fail('reload_timeout','Reload sent. Check the tab before continuing. Never repeat automatically.');
+  } finally {
+    clearTimeout(timer);
+    chrome.tabs.onUpdated.removeListener(updated);
   }
 }
 
@@ -1037,7 +1072,7 @@ const methods = {
       return {ok:false,closed,collapsed,reason:e.code||'interrupted',uncertain:true,next:'Stop. Verify prior effects. Never replay.'};
     }
   },
-  async open({url,project,visualWindow=false},call){
+  async open({url,project,visualWindow=false,controlQuery,atLoad},call){
     const title=projectName(project,call);
     const href = web(url);
     await requireSite(href);
@@ -1061,10 +1096,10 @@ const methods = {
     current(call);
     await target(id,call);
     await group(id, call,title);
-    await notice(id, call);
-    return after(id, call, await info(await target(id,call), call.session));
+    if (!controlQuery && !atLoad) await notice(id, call); // Immediate snapshots show their own notice.
+    return after(id, call, await info(await target(id,call), call.session), {controlQuery, atLoad});
   },
-  async navigate({ pageId, url }, call) {
+  async navigate({ pageId, url, controlQuery, atLoad }, call) {
     const href = web(url);
     await requireSite(href);
     current(call);
@@ -1080,22 +1115,31 @@ const methods = {
     current(call);
     await load(() => chrome.tabs.update(pageId, { url: href }));
     await target(pageId,call);
-    await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId,call), call.session));
+    if (!controlQuery && !atLoad) await notice(pageId, call);
+    return after(pageId, call, await info(await target(pageId,call), call.session), {controlQuery, atLoad});
   },
-  async snapshot({ pageId, offset, limit, textOffset, textLimit }, call) {
+  async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, atLoad }, call) {
     const tab = await target(pageId,call);
     await notice(pageId, call);
-    const snapshot = await page(pageId, { kind: 'snapshot', offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
+    const snapshot = await page(pageId, { kind: 'snapshot', controlQuery, offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
     current(call);
+    if (controlQuery || atLoad || call.afterText) {
+      const now = await target(pageId,call);
+      current(call);
+      if (tab.status !== 'complete' || now.status !== 'complete' || now.windowId !== tab.windowId ||
+          now.url !== tab.url || snapshot.route !== tab.url) throw fail('target_changed');
+    }
+    // Neither a filtered list nor an early read proves an action or a missing item.
+    if (atLoad || call.afterText) snapshot.partial = true;
     catalogView(snapshot,call.session,pageId);
-    await reconcile(call,pageId);
-    call.session.snapshots.set(pageId, remember(snapshot));
+    if (!controlQuery && !atLoad && !call.afterText) await reconcile(call,pageId);
+    if (controlQuery && snapshot.match !== 'unique') call.session.snapshots.delete(pageId);
+    else call.session.snapshots.set(pageId, remember(snapshot));
     return { ...(await info(tab, call.session)), ...snapshot };
   },
-  async click({ pageId, uid, trusted, task }, call) {
+  async click({ pageId, uid, trusted, task, afterText }, call) {
     call.task=task;
-    const result=await act(pageId,call,{kind:'click',uid:String(uid),trusted:trusted===true});
+    const result=await act(pageId,call,{kind:'click',uid:String(uid),trusted:trusted===true,afterText:task?undefined:afterText});
     if (result.preflight) return result;
     return after(pageId,call,result);
   },
@@ -1104,7 +1148,7 @@ const methods = {
   },
   // Fields in order, each with the same checks as fill. Never replay: on a
   // failure, say exactly what already happened and stop.
-  async fill_form({ pageId, fields, submit }, call) {
+  async fill_form({ pageId, fields, submit, afterText }, call) {
     const filled = [];
     const list = Array.isArray(fields) ? fields : [];
     for (const [i, f] of list.entries()) {
@@ -1119,7 +1163,7 @@ const methods = {
     let submitted = false;
     if (submit != null) {
       try {
-        await act(pageId, call, { kind: 'click', uid: String(submit) }, 60);
+        await act(pageId, call, { kind: 'click', uid: String(submit), afterText }, 60);
         submitted = true;
       } catch (error) {
         throw fail(error.code || 'failed', `All ${filled.length} fields were filled, but submit (${submit}) failed: ${error.message || error.code}. Observe the page before continuing.`);
@@ -1154,7 +1198,7 @@ const methods = {
     await notice(pageId, call);
     return after(pageId, call, await info(await target(pageId,call), call.session));
   },
-  async reload({ pageId }, call) {
+  async reload({ pageId, atLoad }, call) {
     const tab = await target(pageId,call);
     if (link.checkPeer) await recheck(call);
     current(call);
@@ -1163,12 +1207,11 @@ const methods = {
     }
     invalidateOthers(pageId, call.session);
     call.session.snapshots.delete(pageId);
-    await chrome.tabs.reload(pageId);
-    await sleep(80);
-    await waitLoad(pageId, 8000);
+    await reloadAndWait(pageId);
+    current(call);
     await target(pageId,call);
-    await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId,call), call.session));
+    if (!atLoad) await notice(pageId, call);
+    return after(pageId, call, await info(await target(pageId,call), call.session), {atLoad});
   },
   async screenshot({ pageId, allowDebugger }, call) {
     const tab = await target(pageId,call);
@@ -1991,7 +2034,7 @@ function pageAction(a) {
     for (let i = 0; i < scopes.length && scopes.length < 200; i++) {
       const scope = scopes[i];
       let nodes = [];
-      try { nodes = scope.querySelectorAll('*'); } catch {}
+      try { nodes = scope.querySelectorAll('*'); } catch { incomplete = true; }
       if (nodes.length > 4000) {incomplete=true;continue;}
       for (const node of nodes) {
         if (node.shadowRoot && node.localName !== 'keebzy-cursor') scopes.push(node.shadowRoot);
@@ -2003,12 +2046,18 @@ function pageAction(a) {
     const offset = Math.max(0, Number(a.offset) || 0);
     const limit = Math.max(1, Math.min(300, Number(a.limit) || 300));
     const controls = [], inventory=[];
-    let index = 0, more = false;
+    const query = a.controlQuery?.trim().toLowerCase();
+    let index = 0, more = false, inspected = 0;
     outer: for (const scope of scopes) {
       let matches = [];
-      try { matches = scope.querySelectorAll(selector); } catch { continue; }
+      try { matches = scope.querySelectorAll(selector); } catch { incomplete = true; continue; }
       for (const el of matches) {
+        if (query && ++inspected > 4000) { incomplete = true; break outer; }
         if (!visible(el)) continue;
+        if (query) {
+          if (!label(el).toLowerCase().includes(query)) continue;
+          if (controls.length) { more = true; break outer; }
+        }
         if (index >= offset && controls.length >= limit) { more = true; break outer; }
         if (index >= offset) {
           let uid = S.uids.get(el);
@@ -2037,6 +2086,13 @@ function pageAction(a) {
         }
         index++;
       }
+    }
+    if (query) {
+      const match = more ? 'ambiguous' : incomplete || scopes.length >= 200 ? 'incomplete' :
+        controls.length ? 'unique' : 'missing';
+      const unique = match === 'unique';
+      return { match, controls: unique ? controls : [], inventory: unique ? inventory : [],
+        partial: true, route: location.href, context: contextFor(document.body || document.documentElement) };
     }
     const textOffset = Math.max(0, Number(a.textOffset) || 0);
     const textLimit = Math.max(100, Math.min(20000, Number(a.textLimit) || 6000));
@@ -2089,24 +2145,29 @@ function pageAction(a) {
     let animate = true;
     try { animate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch {}
     const {x,y,width,height}=el.getBoundingClientRect();
-    return { ok: true, animate, box:[x,y,width,height] };
+    return { ok: true, animate: animate && !document.hidden, box:[x,y,width,height] };
   }
 
+  // A hint only wakes the ordinary readback. Never treat page text as an action receipt.
+  const hasResultText = () => safeText(document.body,4001).replace(/\s+/g,' ').trim().slice(0,4000).includes(a.afterText);
   if (a.kind === 'settle') {
     // Resolve once the page has been quiet for `quiet` ms, or after `max` ms.
     // Keebzy's own notice and pointer do not count as page changes.
     return new Promise((resolve) => {
       const started = Date.now();
-      let timer = 0, finished = false;
-      const done = () => { if (finished) return; finished = true; clearTimeout(timer); observer.disconnect(); resolve({ ok: true, ms: Date.now() - started }); };
+      let timer = 0, deadline, finished = false, checks = 0;
+      const done = () => { if (finished) return; finished = true; clearTimeout(timer); clearTimeout(deadline); observer.disconnect(); resolve({ ok: true, ms: Date.now() - started }); };
+      const ready = () => a.afterText && checks++ < 16 && hasResultText();
       const observer = new MutationObserver((records) => {
         if (records.every(r => r.target === S.host || r.target?.localName === 'keebzy-cursor')) return;
+        if (ready()) return done();
         clearTimeout(timer);
         timer = setTimeout(done, a.quiet || 200);
       });
       observer.observe(document.documentElement || document, { subtree: true, childList: true, characterData: true, attributes: true });
       timer = setTimeout(done, a.quiet || 200);
-      setTimeout(done, a.max || 2500);
+      deadline = setTimeout(done, a.max || 2500);
+      if (ready()) done();
     });
   }
 
@@ -2186,8 +2247,9 @@ function pageAction(a) {
       const hit=document.elementFromPoint(pt.x,pt.y);
       if (hit && (hit===el || el.contains(hit))) ripple(pt);
     }
+    const watchText = !checkout && !submit && !a.approved && a.afterText?.trim() && !hasResultText();
     el.click();
-    return { ok: true };
+    return watchText ? { ok: true, watchText:true } : { ok: true };
   }
 
   if (a.kind === 'fill') {
