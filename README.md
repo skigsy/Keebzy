@@ -135,7 +135,7 @@ For a list of named items, **Allow once** covers one item and its confirmation. 
 
 ## Install in one prompt
 
-**Change modes from a terminal.** The current source build includes `KeebzyMode.exe` beside the installer. Ask an agent to run `KeebzyMode check copilot default` to test availability without opening a prompt. Use `request` for a specific change and confirm it through Windows on the computer running Keebzy. [Session controls and Windows verification](docs/reference.md#native-mode-requests).
+**Change modes and settings from an agent or terminal.** The distribution includes `KeebzyMode.exe` beside the installer. Run `KeebzyMode show` to inspect effective modes, settings and permissions, or `KeebzyMode set autopilot` / `KeebzyMode setting ask false` / `KeebzyMode permission https://example.com allow` to update Keebzy directly without opening the UI. [CLI mode and settings reference](docs/reference.md#native-mode-and-settings-cli).
 
 On Windows x64, open **KeebzySetup.exe** from a verified build. Choose browser, desktop or both. Select **Install Keebzy** to confirm. The installer walks you through pairing and checks the installed tools. Browser control requires Chrome 116+ and a separate extension pairing step. Desktop control requires an interactive, non-elevated Windows session. Use an AI app with local MCP support.
 

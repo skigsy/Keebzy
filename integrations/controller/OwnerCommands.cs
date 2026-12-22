@@ -1,9 +1,13 @@
-// The pipe is a transport. Only a signature under the machine policy key can
-// authorize one exact change. No message metadata or caller identity grants it.
+// Local management commands for Keebzy modes, settings, badges and target permissions.
+// Direct commands work by default for the local Windows account without UI clicks.
+// When an administrator enrolls HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey, direct
+// writes return signature_required and require a signed owner_apply payload.
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Web.Script.Serialization;
@@ -41,9 +45,32 @@ internal sealed class OwnerCommands {
         if(!Integration(parts[0])||!Guid.TryParseExact(parts[1],"D",out id)||id.ToString()!=parts[1])return null;
         return parts[0];
     }
-    bool Valid(string[] p){
+    bool ParsePermission(string command,out string target,out string action){
+        target=null;action=null;
+        if(String.IsNullOrEmpty(command)||!command.StartsWith("permission ",StringComparison.Ordinal))return false;
+        int split=command.LastIndexOf(' ');
+        if(split<=11||split>=command.Length-1)return false;
+        target=command.Substring(11,split-11);
+        action=command.Substring(split+1);
+        if(action!="allow"&&action!="block"&&action!="forget")return false;
+        if(target.Length==0||target.Length>512||target!=target.Trim()||target.Contains("|")||target.Any(Char.IsControl))return false;
+        if(action=="forget"&&state.settings.permissions.ContainsKey(target))return true;
+        Uri url;
+        if(Uri.TryCreate(target,UriKind.Absolute,out url)&&(url.Scheme=="http"||url.Scheme=="https")&&url.UserInfo=="")
+            return target==url.GetLeftPart(UriPartial.Authority);
+        if(Path.IsPathRooted(target)&&target.IndexOfAny(Path.GetInvalidPathChars())<0)return true;
+        return Regex.IsMatch(target,@"\A(Chrome|Cua|Desktop) / [A-Za-z0-9 _.-]{1,80}\z");
+    }
+    bool ValidCommand(string command){
+        if(String.IsNullOrEmpty(command)||command.Length>600||command.Any(Char.IsControl)||command.Contains("|"))return false;
+        if(command.StartsWith("permission ",StringComparison.Ordinal)){
+            string target,action;
+            return ParsePermission(command,out target,out action);
+        }
+        var p=command.Split(' ');
         if(p.Length!=3||p.Any(String.IsNullOrEmpty))return false;
         var key=p[1];var value=p[2];
+        if(p[0]=="shuffle")return key=="-"&&value=="colors";
         if(p[0]=="setting"){
             switch(key){
                 case "minimal":case "randomize":case "bottom":case "reducedMotion":
@@ -59,7 +86,7 @@ internal sealed class OwnerCommands {
             p[0]=="integration"&&Integration(key)||p[0]=="session"&&IntegrationFor(key)!=null;
     }
     internal string Plan(string command,long ticks){
-        if(String.IsNullOrEmpty(command)||command.Length>256||command.Any(Char.IsControl)||!Valid(command.Split(' ')))return null;
+        if(!ValidCommand(command))return null;
         var mode=ModePolicy.Read(state.ModeFile,null,null);
         if(!state.valid||!mode.valid)return null;
         return String.Join("|","keebzy-owner-v1",epoch,state.generation,state.revision.ToString(CultureInfo.InvariantCulture),
@@ -70,32 +97,38 @@ internal sealed class OwnerCommands {
         File.AppendAllText(Path.Combine(state.root,"owner-audit.jsonl"),line+"\n",new UTF8Encoding(false));
     }
     internal Func<bool> reviewOpen=()=>false;
-    internal string Apply(string payload,string signature,RSACryptoServiceProvider key){
-        if(key==null||String.IsNullOrEmpty(payload)||String.IsNullOrEmpty(signature))return "unauthorized";
-        try{
-            if(!key.VerifyData(Encoding.UTF8.GetBytes(payload),"SHA256",Convert.FromBase64String(signature)))return "unauthorized";
-        }catch{return "unauthorized";}
-        var fields=payload.Split('|');long ticks;
-        if(fields.Length!=7||!long.TryParse(fields[5],out ticks)||ticks<DateTime.UtcNow.AddMinutes(-5).Ticks||
-            ticks>DateTime.UtcNow.Ticks||Plan(fields[6],ticks)!=payload)return "stale";
-        if(!state.valid||state.Stopped||reviewOpen()||state.pending!=""||state.waiting.Count!=0||state.Reviews.Any()||
-            state.seat!=null||state.contenders.Count!=0||state.jobs.Values.Any(j=>j.active)||state.Peer!=""||
-            File.Exists(Path.Combine(state.root,"pending-stop"))||File.Exists(Path.Combine(state.root,"hold")))return "busy";
-        var p=fields[6].Split(' ');
-        epoch=Guid.NewGuid().ToString("N");
-        Record(payload,"authorized");
-        var result="applied";
+    string Execute(string command,string expectedModeRevision){
+        if(command.StartsWith("permission ",StringComparison.Ordinal)){
+            string target,action;
+            if(!ParsePermission(command,out target,out action))return "invalid_command";
+            var old=state.settings;
+            var json=new JavaScriptSerializer();
+            var next=json.Deserialize<Preferences>(json.Serialize(old));
+            next.permissions=new Dictionary<string,string>(old.permissions,StringComparer.OrdinalIgnoreCase);
+            if(action=="forget")next.permissions.Remove(target);
+            else next.permissions[target]=action;
+            state.settings=next;
+            try{state.Save();}catch{state.settings=old;throw;}
+            state.PolicyChanged();
+            return "applied";
+        }
+        var p=command.Split(' ');
+        if(p[0]=="shuffle"){
+            Crew.Shuffle();
+            state.Change(false);
+            return "applied";
+        }
         if(p[0]=="setting"||p[0]=="badge"){
             var old=state.settings;
             var json=new JavaScriptSerializer();
             var next=json.Deserialize<Preferences>(json.Serialize(old));
-            next.permissions=old.permissions;
+            next.permissions=new Dictionary<string,string>(old.permissions,StringComparer.OrdinalIgnoreCase);
             var yes=p[2]=="true";
             if(p[0]=="badge"){
                 if(p[2]=="inherit")next.sessionColors.Remove(p[1]);else next.sessionColors[p[1]]=p[2];
             }else switch(p[1]){
                 case "minimal":next.minimal=yes;break;
-                case "randomize":next.randomize=yes;break;
+                case "randomize":next.randomize=yes;if(yes)Crew.Shuffle();break;
                 case "reducedMotion":next.reducedMotion=yes;break;
                 case "bottom":next.bottom=yes;break;
                 case "ask":next.ask=yes;break;
@@ -107,16 +140,45 @@ internal sealed class OwnerCommands {
             state.settings=next;
             try{state.Save();}catch{state.settings=old;throw;}
             if(p[1]=="ask"||p[1]=="transfers")state.PolicyChanged();
-        }else{
-            if(!ModePolicy.Set(state.ModeFile,p[0]=="default"?"default":p[0]+"s",p[1],p[2]=="inherit"?null:p[2],fields[4]))result="conflict";
-            else state.CheckModes();
+            return "applied";
         }
+        if(!ModePolicy.Set(state.ModeFile,p[0]=="default"?"default":p[0]+"s",p[1],p[2]=="inherit"?null:p[2],expectedModeRevision))
+            return "conflict";
+        state.CheckModes();
+        return "applied";
+    }
+    // Direct local setting/mode update. Preserves all Stop holds and pending reviews.
+    // Refuses only when an admin-enrolled machine policy key locks direct writes.
+    internal string Set(string command,RSACryptoServiceProvider policyKey){
+        if(policyKey!=null)return "signature_required";
+        if(!ValidCommand(command))return "invalid_command";
+        var mode=ModePolicy.Read(state.ModeFile,null,null);
+        if(!state.valid||!mode.valid)return "policy_unavailable";
+        epoch=Guid.NewGuid().ToString("N");
+        var result=Execute(command,mode.revision);
+        Record(command,result=="applied"?"direct_applied":result);
+        return result;
+    }
+    internal string Apply(string payload,string signature,RSACryptoServiceProvider key){
+        if(key==null||String.IsNullOrEmpty(payload)||String.IsNullOrEmpty(signature))return "unauthorized";
+        try{
+            if(!key.VerifyData(Encoding.UTF8.GetBytes(payload),"SHA256",Convert.FromBase64String(signature)))return "unauthorized";
+        }catch{return "unauthorized";}
+        var fields=payload.Split('|');long ticks;
+        if(fields.Length!=7||!long.TryParse(fields[5],out ticks)||ticks<DateTime.UtcNow.AddMinutes(-5).Ticks||
+            ticks>DateTime.UtcNow.Ticks||Plan(fields[6],ticks)!=payload)return "stale";
+        if(!state.valid||state.Stopped||reviewOpen()||state.pending!=""||state.waiting.Count!=0||state.Reviews.Any()||
+            state.seat!=null||state.contenders.Count!=0||state.jobs.Values.Any(j=>j.active)||state.Peer!=""||
+            File.Exists(Path.Combine(state.root,"pending-stop"))||File.Exists(Path.Combine(state.root,"hold")))return "busy";
+        epoch=Guid.NewGuid().ToString("N");
+        Record(payload,"authorized");
+        var result=Execute(fields[6],fields[4]);
         Record(payload,result);
         return result;
     }
-    object View(string scope){
+    object View(string scope,bool signerConfigured){
         var p=(scope??"").Split(' ');
-        if(p.Length!=2||!Valid(new[]{p[0],p[1],"copilot"}))return new{result="invalid_scope"};
+        if(p.Length!=2||!ValidCommand(p[0]+" "+p[1]+" copilot"))return new{result="invalid_scope"};
         string session=p[0]=="session"?p[1]:null;
         string integration=session!=null?IntegrationFor(session):p[0]=="integration"?p[1]:null;
         var chosen=ModePolicy.Read(state.ModeFile,session,integration);
@@ -127,9 +189,10 @@ internal sealed class OwnerCommands {
         var s=state.settings;
         return new{result="ok",scope,session,integration,chosen.mode,chosen.source,chosen.revision,
             defaultMode=baseline.mode,integrationMode=parent.source=="integration"?parent.mode:"inherit",
-            sessionMode=chosen.source=="session"?chosen.mode:"inherit",holdsPresent=state.Stopped,
+            sessionMode=chosen.source=="session"?chosen.mode:"inherit",holdsPresent=state.Stopped,signerConfigured,
             settings=new{s.minimal,s.randomize,s.reducedMotion,s.bottom,s.ask,s.transfers,s.color,s.monitor,
                 badge=session!=null&&s.sessionColors.ContainsKey(session)?s.sessionColors[session]:"inherit"},
+            permissions=s.permissions,
             integrations=Sources.All.Where(x=>Integration(x.id)).Select(x=>x.id).ToArray(),
             sessions=state.jobs.Values.Where(j=>j.modeKey!=null&&Integration(j.modeIntegration)).Select(j=>j.modeKey).Distinct().Take(128).ToArray()};
     }
@@ -139,7 +202,7 @@ internal sealed class OwnerCommands {
     internal string NativeGate(string command){
         var p=(command??"").Split(' ');
         if(p.Length!=3||(p[0]!="default"&&p[0]!="session"&&p[0]!="integration")||
-            command.Length>160||command.Any(Char.IsControl)||!Valid(p))return "invalid_command";
+            command.Length>160||command.Any(Char.IsControl)||!ValidCommand(command))return "invalid_command";
         if(!state.valid||state.hold!=""||File.Exists(Path.Combine(state.root,"pending-stop"))||
             File.Exists(Path.Combine(state.root,"hold"))||File.Exists(Path.Combine(state.root,"recovery.blocked")))return "stopped";
         if(state.Stopped){
@@ -194,8 +257,13 @@ internal sealed class OwnerCommands {
     internal object Dispatch(ControlRequest request){
         applied=false;
         try{
-            if(request.op=="owner_show")return View(request.command);
             using(var key=Verifier()){
+                if(request.op=="owner_show")return View(request.command,key!=null);
+                if(request.op=="owner_set"){
+                    var result=Set(request.command,key);
+                    applied=result=="applied";
+                    return new{result,command=request.command};
+                }
                 if(request.op=="owner_plan"){
                     var payload=Plan(request.command,DateTime.UtcNow.Ticks);
                     return new{result=payload==null?"invalid_command":"preview",payload,signerConfigured=key!=null};

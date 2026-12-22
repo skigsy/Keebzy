@@ -380,6 +380,32 @@ sealed class ControllerChecks {
                 state.Hold("stopped");
                 var held=plan("default - copilot");
                 Assert(owner.Apply(held,sign(held),signer)=="busy"&&state.Stopped,"hold preserved");
+                // Direct agent-modifiable controls work without UI clicks or Windows Hello,
+                // preserve all holds and pending reviews, and defer to signature_required when a policy key is enrolled.
+                Assert(owner.Set("default - autopilot",signer)=="signature_required","enrolled policy key locks direct writes");
+                Assert(owner.Set("default - autopilot",null)=="applied"&&state.Stopped,"direct default mode change preserves global hold");
+                Assert(ModePolicy.Read(path,null,null).mode=="autopilot","direct default persisted");
+                Assert(owner.Set("integration t3 copilot",null)=="applied","direct integration mode");
+                Assert(ModePolicy.Read(path,session,"t3").mode=="copilot"&&ModePolicy.Read(path,session,"t3").source=="integration","integration override");
+                Assert(owner.Set("session "+session+" autopilot",null)=="applied","direct session mode");
+                Assert(ModePolicy.Read(path,session,"t3").mode=="autopilot"&&ModePolicy.Read(path,session,"t3").source=="session","session override");
+                Assert(owner.Set("session "+session+" inherit",null)=="applied"&&ModePolicy.Read(path,session,"t3").mode=="copilot","direct inherit");
+                Assert(owner.Set("setting ask true",null)=="applied"&&state.settings.ask,"direct ask setting");
+                Assert(owner.Set("setting transfers false",null)=="applied"&&!state.settings.transfers,"direct transfers setting");
+                Assert(owner.Set("setting color Blue",null)=="applied"&&state.settings.color=="Blue","direct color setting");
+                Assert(owner.Set("setting bottom true",null)=="applied"&&state.settings.bottom,"direct bottom setting");
+                Assert(owner.Set("setting reducedMotion true",null)=="applied"&&state.settings.reducedMotion,"direct reducedMotion setting");
+                Assert(owner.Set("setting randomize true",null)=="applied"&&state.settings.randomize,"direct randomize setting");
+                Assert(owner.Set("shuffle - colors",null)=="applied","direct color shuffle");
+                Assert(owner.Set("badge "+session+" cyan",null)=="applied"&&state.settings.sessionColors[session]=="cyan","direct badge color");
+                Assert(owner.Set("badge "+session+" inherit",null)=="applied"&&!state.settings.sessionColors.ContainsKey(session),"direct badge inherit");
+                Assert(owner.Set("permission https://example.com allow",null)=="applied"&&state.settings.permissions["https://example.com"]=="allow","direct site allow");
+                Assert(owner.Set("permission C:\\Program Files\\Demo App\\demo.exe block",null)=="applied"&&state.settings.permissions["C:\\Program Files\\Demo App\\demo.exe"]=="block","direct path with spaces block");
+                Assert(owner.Set("permission https://example.com forget",null)=="applied"&&!state.settings.permissions.ContainsKey("https://example.com"),"direct permission forget");
+                Assert(owner.Set("permission https://example.com/path allow",null)=="invalid_command","reject non-origin URL permission");
+                Assert(state.Stopped,"holds intact after all direct changes");
+                var directView=new JavaScriptSerializer().Serialize(owner.Dispatch(new ControlRequest{op="owner_show",command="session "+session}));
+                Assert(directView.Contains("\"permissions\"")&&directView.Contains("demo.exe")&&directView.Contains("\"signerConfigured\":false"),"owner_show returns permissions and signer state");
             }finally{Sources.All=saved;}
         }
     }

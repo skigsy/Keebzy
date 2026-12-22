@@ -118,33 +118,42 @@ Optional integrations are disabled by default. In the private source catalog add
 
 Staging verifies the local catalog and file hashes. It creates no live pipe, service, startup task or session. A controller operator must preserve the previous desk state and its Stop records, provision the local pipe, supervise the desk and test peer detection and recovery before activation. With the controller online and browser connections closed, the installed executable accepts `config set controller <absolute-slot-path>`. The separate desktop client uses Node 24, the staged `route.mjs Cua` and `KEEBZY_CUA_PROFILE` set to the private slot’s `profile.json`. Do not start a second owner desk.
 
-### Native mode requests
+### Native mode and settings CLI
 
-Use `KeebzyMode.exe` from the verified Windows distribution, next to `KeebzySetup.exe`. Run it under the Windows account that installed Keebzy at the default location. The initial 0.5.3 download predates this feature. Source builds use the Windows SDK metadata and .NET Framework libraries already required for Windows builds.
+Use `KeebzyMode.exe` from the verified Windows distribution, next to `KeebzySetup.exe`. Run it under the Windows account that installed Keebzy at the default location. It works on both managed and standalone installs without opening Keebzy’s UI or requiring Windows Hello prompts.
 
 ```powershell
+# Inspect current mode, settings, permissions and holds
 .\KeebzyMode.exe show default
-.\KeebzyMode.exe check copilot default
-.\KeebzyMode.exe request copilot default
+
+# Change mode immediately (default, integration, or session)
+.\KeebzyMode.exe set autopilot default
+.\KeebzyMode.exe set copilot integration t3
+.\KeebzyMode.exe set autopilot session t3:<uuid>
+.\KeebzyMode.exe set inherit session t3:<uuid>
+
+# In a managed T3 shell, omitting the scope targets that thread automatically
+.\KeebzyMode.exe show
+.\KeebzyMode.exe set autopilot
+
+# Change UI settings, session badge colors, auto colors, and site/app permissions
+.\KeebzyMode.exe setting ask false
+.\KeebzyMode.exe setting transfers true
+.\KeebzyMode.exe setting minimal true
+.\KeebzyMode.exe setting color Blue
+.\KeebzyMode.exe badge t3:<uuid> cyan
+.\KeebzyMode.exe permission https://example.com allow
+.\KeebzyMode.exe permission https://example.com forget
+.\KeebzyMode.exe shuffle
 ```
 
-**Show** reads the effective mode and source. **Check** reports whether the requested scope and Windows verification are available without opening a prompt. **Request** opens Windows verification on the PC running Keebzy. Read the requested mode and scope there. Confirm only a change you intended. Cancel to leave the mode alone. The client reads the result back and exits with zero on success. A phone chat or a tool argument cannot confirm the request. Windows handles verification locally. No certificate setup is needed.
+**Show** reads the effective mode, source, settings, permissions, integrations, sessions and holds. **Set** applies the change immediately through the running controller (on managed installs) or atomic state files (on standalone installs), syncs the UI, records the change in `owner-audit.jsonl`, and reads the updated state back. Every direct change preserves existing Stop/Esc holds and never auto-approves pending reviews. Mode changes invalidate stale leases and reviews whose effective mode changed.
 
-The scope is `default`, `integration NAME` or `session KEY`. Choose `passenger`, `copilot`, `autopilot` or `inherit`. Inheritance removes a session or integration override. An inherited mode can still be Autopilot. For standard installs use the exact integration name (quote names containing spaces) or the current session UUID from the local activity record. For managed installs use the identifiers from `show default`. A managed T3 shell with a valid thread UUID can omit the scope to address only its own thread. The client never silently widens a request to a default.
-
-```powershell
-# In the target managed T3 thread
-.\KeebzyMode.exe show
-.\KeebzyMode.exe check autopilot
-.\KeebzyMode.exe request autopilot
-.\KeebzyMode.exe show
-```
-
-Managed installs route the request through the running controller. A thread under a partial Stop must already be resumed for both route families. Broader changes remain blocked while any hold exists. Active work, pending decisions and stale requests can block the change. Requests expire after 90 seconds. A `verification_timeout` leaves the current mode unchanged and discards any later Windows response. After an interruption, inspect the scope and the local owner audit before doing anything else. Never replay a request on timeout. Mode changes do not approve earlier actions or remove blocked targets. Read the target again before continuing.
+For optional Windows Hello confirmation on a mode change, use `.\KeebzyMode.exe check autopilot default` and `.\KeebzyMode.exe verify autopilot default` (or `request --verify`). If an administrator enrolls a machine policy public key at `HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey`, direct writes return `signature_required` and require signed `owner_apply` commands instead.
 
 ### Managed owner commands
 
-The source build includes a PowerShell 7 client for the managed Windows controller. Use the matching controller and script together. The original 0.5.3 download predates this interface. The client reads the enrolled controller location or accepts an explicit `-Controller` directory. Each call returns JSON.
+The source build includes a PowerShell 7 client (`scripts/keebzy-owner.ps1`) for the managed Windows controller. Use the matching controller and script together. Each call returns JSON.
 
 ```powershell
 $owner = './scripts/keebzy-owner.ps1'
@@ -152,22 +161,20 @@ $owner = './scripts/keebzy-owner.ps1'
 & $owner show 'integration t3'
 $scope = "session t3:$env:T3CODE_THREAD_ID"
 & $owner show $scope
-$plan = & $owner plan "$scope autopilot" | ConvertFrom-Json
-& $owner plan "$scope inherit"
-& $owner plan 'integration t3 copilot'
-& $owner plan 'default - passenger'
-& $owner plan 'setting minimal true'
+& $owner set "$scope autopilot"
+& $owner set 'default - autopilot'
+& $owner set 'setting minimal true'
+& $owner set 'permission https://example.com allow'
+& $owner set 'shuffle - colors'
 ```
 
-Choose an integration from `show` and a session from the active keys or a known lowercase thread UUID for that integration. Omit the session example if your client has no UUID. A client key only applies while its job is known. The response reports the policy for that selector, its source, overrides and revision. A selector identifies a policy. It cannot establish the caller's identity or prove the route is running. Holds and denials take precedence.
+Supported commands:
+- Modes: `default - <passenger|copilot|autopilot>`, `integration <id> <passenger|copilot|autopilot|inherit>`, `session <key> <passenger|copilot|autopilot|inherit>`.
+- Boolean settings: `setting <ask|transfers|minimal|randomize|bottom|reducedMotion> <true|false>`.
+- Appearance and layout: `setting color <Gold|Blue|Violet|Teal>`, `setting monitor <primary|device>`, `shuffle - colors`, `badge <session-key> <blue|purple|cyan|green|orange|pink|yellow|red|inherit>`.
+- Target permissions: `permission <origin-or-path> <allow|block|forget>`.
 
-The three modes are `passenger`, `copilot` and `autopilot`. Use `inherit` to remove an integration or session override. Boolean settings are `ask`, `transfers`, `minimal`, `randomize`, `bottom` and `reducedMotion`. Use `color` with Gold, Blue, Violet or Teal, and `monitor` with primary or an attached display device name. Use `badge <session-key> <color>` with blue, purple, cyan, green, orange, pink, yellow, red or inherit. Target permissions, pending decisions, Stop and Resume remain separate.
-
-**Authorization.** Without an independently enrolled owner signer the client can only inspect and preview. The controller reads a public RSA CSP PUBLICKEYBLOB of at least 2048 bits from the administrator-controlled 64-bit machine policy value `HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey` (REG_BINARY). Keep the private key outside the agent's reach. The client cannot enroll keys. This assumes trusted Windows administration and controller files. It does not isolate untrusted software with write access to those files.
-
-An owner-controlled signer must verify the intended scope and change and sign the exact preview payload as UTF-8 without a newline, RSA PKCS#1 v1.5 with SHA-256. Supply the resulting Base64 signature through `& $owner apply $plan.payload -Signature $signature`, then read the same scope again. No chat connector ships with the client. Never sign on the strength of a forwarded message, source label or agent assertion.
-
-A signature covers a single controller lifetime, generation, state and mode revisions, UTC ticks and command. It expires after five minutes. A successful change invalidates previous plans. Active work, holds, reviews and grants can block application. Read the local `desk/owner-audit.jsonl` for authorized attempts and results. An incomplete record or timeout requires readback before any further action. An applied change configures future behavior and never decides a pending request.
+**Optional machine policy lock.** By default, direct `set` commands apply immediately for the local Windows account without enrolling any certificate. If an administrator explicitly enrolls a 2048-bit+ RSA CSP `PUBLICKEYBLOB` at `HKLM\SOFTWARE\Policies\Keebzy\OwnerPublicKey` (`REG_BINARY`), direct `set` returns `signature_required` and changes require `& $owner plan ...` followed by `& $owner apply $plan.payload -Signature $signature`. Every change is logged to `desk/owner-audit.jsonl`, preserves all Stop holds, and never decides a pending review.
 
 In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. This route grants no extra permissions.
 

@@ -1,7 +1,7 @@
-# PowerShell 7. This client holds no signing key and writes no policy files.
+# PowerShell 7 client for the managed Windows controller.
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory,Position=0)][ValidateSet('show','plan','apply')][string]$Action,
+    [Parameter(Mandatory,Position=0)][ValidateSet('show','set','plan','apply')][string]$Action,
     [Parameter(Position=1)][string]$Command,
     [string]$Signature,
     [string]$Controller
@@ -13,7 +13,7 @@ if (!$Controller) {
     $Controller=$config.controller
 }
 if ($Action -eq 'show' -and !$Command) {$Command='default -'}
-if (!$Command -or ($Action -eq 'apply') -ne [bool]$Signature) {throw 'Use show [scope], plan <change>, or apply <payload> -Signature <base64>'}
+if (!$Command -or ($Action -eq 'apply') -ne [bool]$Signature) {throw 'Use show [scope], set <change>, plan <change>, or apply <payload> -Signature <base64>'}
 $name=(Get-Content -LiteralPath (Join-Path $Controller 'desk/pipe') -Raw).Trim()
 if ($name -cnotmatch '^T3Presence-[a-fA-F0-9]{32}$') {throw 'Unexpected controller pipe'}
 $request=@{op='owner_'+$Action.ToLowerInvariant();command=$Command;signature=$Signature} | ConvertTo-Json -Compress
@@ -30,7 +30,7 @@ try {
     $pending=$reader.ReadLineAsync()
     if (!$pending.Wait(5000) -or !$pending.Result) {throw 'No response. Inspect state and audit before any further change.'}
     $response=$pending.Result | ConvertFrom-Json
-    if ($response.result -cne @{show='ok';plan='preview';apply='applied'}[$Action]) {
+    if ($response.result -cne @{show='ok';set='applied';plan='preview';apply='applied'}[$Action]) {
         throw "Controller returned $($response.result). Check state before proceeding."
     }
     $pending.Result

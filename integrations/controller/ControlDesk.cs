@@ -1190,12 +1190,12 @@ internal sealed partial class ControlDesk : ApplicationContext {
             while(true){
                 string result=null;
                 reply=(string)dispatcher.Invoke(new Func<string>(()=>{
-                    if(request!=null&&(request.op=="owner_show"||request.op=="owner_plan"||request.op=="owner_apply")){
+                    if(request!=null&&(request.op=="owner_show"||request.op=="owner_plan"||request.op=="owner_apply"||request.op=="owner_set")){
                         var response=ownerCommands.Dispatch(request);
-                        if(request.op=="owner_apply"&&ownerCommands.applied){
+                        if((request.op=="owner_apply"||request.op=="owner_set")&&ownerCommands.applied){
                             syncingSettings=true;
                             try{syncSettings();}finally{syncingSettings=false;}
-                            CheckPolicy();Refresh();
+                            CheckPolicy();ModeHint();Refresh();
                         }
                         return new JavaScriptSerializer().Serialize(response);
                     }
