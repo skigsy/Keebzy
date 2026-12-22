@@ -33,6 +33,8 @@ const checks = new Map();
 const agentInk = { blue:'#5ca1ff', purple:'#b689ff', cyan:'#2bd8ee', green:'#3fe0a3', orange:'#ff9855', pink:'#ff78bb', yellow:'#ffd25c', red:'#ff6c72' };
 const GROUP_COLORS = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
 const capturing = new Set();
+const CAPTURE_TIMEOUT_MS = 4000;
+const MAX_NATIVE_BYTES = 4 * 1024 * 1024;
 const colors = new Map();
 const colorRequests = new Map();
 const colorKey = (name) => String(name ?? '').trim().toLowerCase();
@@ -139,6 +141,10 @@ function purgeOwners() {
 
 function forgetTab(id) {
   const call = busy.get(id);
+  if (call?.session.method === 'screenshot') {
+    call.peerError = 'target_changed';
+    call.cancelCheck?.();
+  }
   if (call && call.session.method !== 'close') {
     for (const [key, entry] of approvals) {
       if (entry.session === call.session) settleApproval(key, 'approval_dismissed');
@@ -535,6 +541,10 @@ async function handle(peer, data) {
       if (!link.peerBlock && revision === link.peerRevision) session.refresh = false;
       else { session.snapshots.clear(); session.refresh = true; }
     }
+    // Avoid disconnecting the entire native host over one oversized PNG.
+    if (data.method === 'screenshot' && new TextEncoder().encode(
+      JSON.stringify({peer,data:{id:data.id,result}})).length > MAX_NATIVE_BYTES)
+      throw fail('capture_too_large','Frame exceeds the native message limit. Use take_snapshot. No input sent.');
     reply({ result });
   } catch (error) {
     session.outcome=error.code==='uncertain_input'?'Check result':'Interrupted';
@@ -680,6 +690,27 @@ function invalidateOthers(pageId, session) {
   for (const other of peers.values()) if (other !== session) other.snapshots.delete(pageId);
 }
 
+// Chrome can leave a frame request pending while the display is asleep or
+// the window is occluded. Only race pixel reads, never input. A late frame
+// has no continuation that can publish it or release another call's lock.
+async function readFrame(call, capture) {
+  current(call);
+  let timer;
+  try {
+    const cancelled = new Promise((_, reject) => {
+      call.cancelCheck = () => reject(fail(call.peerError || 'stopped'));
+      timer = setTimeout(() => reject(fail('capture_timeout',
+        'Chrome did not paint a frame. No input sent. Use take_snapshot for page content.')), CAPTURE_TIMEOUT_MS);
+    });
+    const frame = await Promise.race([capture(), cancelled]);
+    current(call);
+    return frame;
+  } finally {
+    clearTimeout(timer);
+    delete call.cancelCheck;
+  }
+}
+
 // A fallback owns one explicitly observed tab for one operation. No raw CDP interface.
 async function scopedFallback(tab, call, action, expected) {
   const tabId = tab.id;
@@ -707,8 +738,8 @@ async function scopedFallback(tab, call, action, expected) {
       throw fail('site_permission_required');
     current(call);
     if (capture) {
-      const {data} = await chrome.debugger.sendCommand(scope, 'Page.captureScreenshot',
-        {format:'png',fromSurface:true,captureBeyondViewport:false});
+      const {data} = await readFrame(call, () => chrome.debugger.sendCommand(scope, 'Page.captureScreenshot',
+        {format:'png',fromSurface:true,captureBeyondViewport:false}));
       await guard();
       const after = await page(tabId, action);
       if (after.documentId !== seen.documentId || after.error ||
@@ -1165,7 +1196,7 @@ const methods = {
     try {
       await verify();
       current(call);
-      const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      const data = await readFrame(call, () => chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }));
       await verify();
       if (changed) throw fail('target_changed');
       return { pageId, url: tab.url, title: tab.title, image: data.slice(data.indexOf(',') + 1) };

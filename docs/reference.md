@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.2. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.3. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -133,7 +133,8 @@ In enrolled browser mode the desk checks browser requests and receives Stop from
 - `fill_form` fills up to 30 fields in order and can click a submit control in the same call. Each field gets the same checks as `fill`, including payment review. If a field fails, the call stops, nothing further is sent, and the error lists the fields already filled so the agent never fills them twice.
 
 - `take_snapshot` reads visible text and controls from the main document, open shadow roots and same-origin frames. Use `offset`/`limit` (up to 300 controls per page) and `textOffset`/`textLimit` (up to 20,000 characters) for large pages. Password and payment values are hidden.
-- `take_screenshot` and the browser route of `screenshot` require the all-sites grant. Normal capture reads the visible tab without changing focus. For an exact tab, take a fresh snapshot and explicitly set `allowDebugger: true`. The same site and capture rules apply.
+- `take_screenshot` and the browser route of `screenshot` require the all-sites grant. Normal capture reads the visible tab without changing focus. For an exact tab, take a fresh snapshot and explicitly set `allowDebugger: true`. The same site and capture rules apply. If Chrome fails to paint within four seconds, Keebzy drops the frame and releases the tab. Use `take_snapshot` for page content after `capture_timeout`. If the encoded reply exceeds 4 MiB, Keebzy returns `capture_too_large` and keeps the browser connected. A missing frame says nothing about the outcome of an earlier action. Never repeat input based on a missing screenshot.
+- In Copilot and Autopilot, opening a visual window, requesting a browser screenshot or starting a Windows handoff asks Windows to reset its display idle timer once. Background tab lists and DOM reads leave the timer alone. Keebzy does not unlock the desktop or change the power plan.
 - For a known trusted-only control, use `click` with its current uid and `trusted: true`. For a named navigation key, check `focused` on a top-level control before using `press_key` with `trusted: true`. Modifier combinations and form submission via trusted Enter are refused. Verify the effect before continuing. No automatic fallback, arbitrary commands or replay are available.
 - `press_key` accepts a key or combination such as `Enter`, `Tab`, `Escape`, `ArrowDown` or `Ctrl+A`.
 - Optional `blocked-sites` in [configuration](#commands) excludes matching host names (and subdomains) from listing and refuses actions on them.

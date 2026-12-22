@@ -432,7 +432,56 @@ async function display() {
   await q.waitForFunction(()=>!document.querySelector('keebzy-cursor:popover-open'));
   console.log('private task display, duplicate titles, failed and successful finish, fallback and disconnect');
 }
+async function captureRecovery() {
+  const p=await fixture(23,1);
+  const get=chrome.tabs.get;
+  chrome.tabs.get=async id=>({...await get(id),active:true});
+  let listeners=0,attached=0;
+  const events={addListener(){listeners++},removeListener(){listeners--}};
+  chrome.tabs.onActivated=chrome.tabs.onUpdated=events;
+  chrome.debugger={attach:async()=>{attached++},detach:async()=>{attached--}};
+  // Shorten only the worker's capture deadline. The fixture's watchdog is independent.
+  env.setTimeout=(fn,ms,...args)=>setTimeout(fn,ms===4000?150:ms,...args);
+  for (const allowDebugger of [false,true]) {
+    for (const cause of ['timeout','disconnect','permission','close']) {
+      assert.ok((await tool(23,'snapshot')).result);
+      let started,release;
+      const entered=new Promise(r=>started=r);
+      chrome.tabs.captureVisibleTab=chrome.debugger.sendCommand=()=>new Promise(r=>{release=r;started()});
+      const pending=tool(23,'screenshot',{allowDebugger});
+      const watchdog=wait(1200,undefined,{ref:false}).then(()=>{throw Error('capture stuck: '+cause)});
+      await Promise.race([entered,pending.then(r=>assert.fail(JSON.stringify(r.error))),watchdog]);
+      assert.equal((await tool(23,'snapshot',{},'copilot','other')).error.code,'tab_busy');
+      if(cause==='disconnect') env.revoke('p23',true);
+      if(cause==='permission') chrome.revoke();
+      if(cause==='close') env.forgetTab(23);
+      const response=await Promise.race([pending,watchdog]);
+      assert.equal(response.error.code,({timeout:'capture_timeout',disconnect:'stopped',
+        permission:'site_permission_required',close:'target_changed'})[cause]);
+      assert.equal(listeners+attached,0);
+      assert.equal(vm.runInContext('busy.size+capturing.size',env),0);
+      assert.ok((await tool(23,'snapshot')).result);
+      const count=sent.filter(x=>x.data?.id===response.id).length;
+      release(allowDebugger?{data:'old'}:'data:image/png;base64,old');
+      await wait(10);
+      assert.equal(sent.filter(x=>x.data?.id===response.id).length,count);
+      chrome.tabs.captureVisibleTab=async()=>'data:image/png;base64,new';
+      chrome.debugger.sendCommand=async()=>({data:'new'});
+      assert.equal((await tool(23,'screenshot',{allowDebugger})).result.image,'new');
+    }
+  }
+  chrome.tabs.captureVisibleTab=async()=>'data:image/png;base64,'+'A'.repeat(4*1024*1024);
+  assert.equal((await tool(23,'screenshot')).error.code,'capture_too_large');
+  assert.ok((await tool(23,'snapshot')).result);
+  env.setTimeout=setTimeout;
+  chrome.tabs.get=get;
+  chrome.tabs.onUpdated=event;
+  env.revoke('p23',true);
+  assert.deepEqual(await p.evaluate(()=>writes),[]);
+  console.log('visible and debugger captures: timeout, disconnect, permission, close, late frame and fresh read');
+}
 try {
+  await captureRecovery();
   await display();
   await races();
   await proof();

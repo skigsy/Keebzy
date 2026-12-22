@@ -17,6 +17,7 @@ use std::{
 };
 
 const MAX_LINE: u64 = 256 * 1024;
+const MAX_NATIVE_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_PEERS: usize = 16;
 /// External color edits (the desktop overlay writes records directly) are
 /// scanned at most this often. Direct owner changes through the host are
@@ -72,7 +73,7 @@ fn read_native(input: &mut impl Read) -> io::Result<Option<Value>> {
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(size) as usize;
-    if len > 4 * 1024 * 1024 {
+    if len > MAX_NATIVE_MESSAGE {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut body = vec![0; len];
@@ -89,8 +90,18 @@ fn write_native(body: &Value) -> io::Result<()> {
 }
 
 pub fn read_line(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
+    read_bounded_line(reader, MAX_LINE)
+}
+
+// Only authenticated host replies can carry frames. Keep the smaller limit
+// for the handshake and all incoming commands. Include the line terminator.
+pub fn read_reply(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
+    read_bounded_line(reader, MAX_NATIVE_MESSAGE as u64 + 1)
+}
+
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, limit: u64) -> io::Result<String> {
     let mut line = String::new();
-    reader.take(MAX_LINE).read_line(&mut line)?;
+    reader.take(limit).read_line(&mut line)?;
     if !line.ends_with('\n') {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -737,10 +748,36 @@ impl Host {
                     .or_else(||msg["taskTitle"].as_str().and_then(state::task_title)),
                 "params": msg["params"], "client": client,
                 "reset_observations": changed || msg["reset_observations"] == true});
+            // Only after identity, controller and mode checks. Background
+            // inventory and DOM reads must not keep the display awake.
+            if subject["mode"] != "passenger" && needs_display(method, &msg["params"]) {
+                request_display();
+            }
             self.subjects.insert(id.to_owned(), subject);
             write_native(&json!({"peer": id, "data": data}))?;
         }
         Ok(())
+    }
+}
+
+fn needs_display(method: &str, params: &Value) -> bool {
+    matches!(method, "screenshot" | "handoff")
+        || (method == "open" && params["visualWindow"] == true)
+}
+
+fn request_display() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        // A one-shot display idle timer reset. No continuous power request,
+        // synthetic input, unlock or changes to the user's power plan.
+        const ES_DISPLAY_REQUIRED: u32 = 2;
+        unsafe {
+            SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+        }
     }
 }
 
@@ -867,6 +904,18 @@ pub fn run(origin: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visual_browser_operations_request_display() {
+        let visual = json!({"visualWindow":true});
+        for method in ["pages", "snapshot", "wait", "click", "finish"] {
+            assert!(!needs_display(method, &visual));
+        }
+        assert!(!needs_display("open", &json!({})));
+        assert!(needs_display("open", &visual));
+        assert!(needs_display("screenshot", &Value::Null));
+        assert!(needs_display("handoff", &Value::Null));
+    }
 
     #[test]
     fn only_the_paired_profile_with_a_hello_may_receive_color_records() {

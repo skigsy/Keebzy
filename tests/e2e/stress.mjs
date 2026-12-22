@@ -13,7 +13,7 @@ function crashHost(root, pid) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-export async function stress({ Agent, a, agent, site, state, step, until, root }) {
+export async function stress({ Agent, a, agent, site, state, step, until, root, showReview, dismissReview }) {
   const rounds = Number(process.env.KEEBZY_STRESS);
   assert.ok(Number.isInteger(rounds) && rounds > 0 && rounds <= 100);
   const hostPid = () => JSON.parse(state('bridge.json') || '{}').pid;
@@ -28,15 +28,15 @@ export async function stress({ Agent, a, agent, site, state, step, until, root }
     const tab = await a.tab('/pay?crash');
     const { controls } = await c.ok('take_snapshot', { pageId });
     const uid = controls.find(t => t.sensitive).uid;
-    const prompt = a.context.waitForEvent('page', { predicate: p => p.url().includes('/approve.html'), timeout: 10000 });
-    const pending = c.call('fill', { pageId, uid, value: '123' });
+    const prompt = showReview();
+    const pending = c.call('fill', { pageId, uid, value: '123' }).catch(error=>({error:true,text:error.message}));
     const approval = await prompt;
-    await approval.locator('#allow').waitFor();
+    await approval.locator('.request .destination').first().waitFor();
     const old = hostPid();
     crashHost(root, old);
     const started = Date.now();
     assert.equal((await pending).error, true);
-    await until('closed prompt', () => approval.isClosed(), 4000);
+    await dismissReview(approval);
     // The next observation waits for Chrome to relaunch the native host.
     await c.ok('list_pages');
     const recoverMs = Date.now() - started;

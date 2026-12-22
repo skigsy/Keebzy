@@ -8,7 +8,7 @@
 
 <a href="#install-in-one-prompt"><img src="docs/media/keebzy-install.png" width="272" alt="Install in one prompt"></a>
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.2
+Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.3
 
 [**Try the demo**](https://skigsy.github.io/Keebzy/#try) · [Compare](#compare) · [How it works](#how-it-works) · [Speed](#speed) · [Controls](#controls) · [Questions](#questions) · [Manual](docs/reference.md)
 

@@ -292,7 +292,7 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
     ];
     let mut shot = json!({"pageId":page,"allowDebugger":{"type":"boolean"}});
     let mut keys = json!({"pageId":page,"key":key_field(),"trusted":{"type":"boolean"}});
-    let capture = "Capture a visible tab without switching focus. All-sites grant required. Only for exact-tab fallback after a fresh snapshot, set allowDebugger=true for one scoped debugger capture.";
+    let capture = "Capture a visible tab without switching focus. All-sites grant required. Only for exact-tab fallback after a fresh snapshot, set allowDebugger=true for one scoped debugger capture. On capture_timeout use take_snapshot for page content.";
     result.push(json!({"name":"take_screenshot","description":capture,"inputSchema":object(shot.clone(),&["pageId"])}));
     if desktop {
         let window = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
@@ -401,7 +401,7 @@ impl Bridge {
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
-            while let Ok(line) = host::read_line(&mut reader) {
+            while let Ok(line) = host::read_reply(&mut reader) {
                 let Ok(v) = serde_json::from_str(&line) else {
                     break;
                 };
@@ -939,6 +939,11 @@ impl Server {
             if matches!(&result, Err(e) if e == UNCERTAIN || e == STOPPED_DURING || e == OFFLINE) {
                 self.bridge = None;
                 self.fresh_browser = true;
+            }
+            // A lost frame is not uncertain input. A new peer has no
+            // observation authorizing a debugger capture. Never replay it.
+            if method == "screenshot" && matches!(&result, Err(e) if e == UNCERTAIN) {
+                return Err("capture_unavailable: Browser connection lost. No input sent. Take a fresh snapshot.".into());
             }
             if self.closed.load(Ordering::Acquire) || !matches!(&result, Err(e) if e == UNCERTAIN) {
                 break;
@@ -1545,11 +1550,22 @@ mod bridge_tests {
             let proof = state::hmac_hex(&key, &["host:", prove["nonce"].as_str().unwrap()]);
             writeln!(stream, "{}\naccepted", json!({"proof":proof})).unwrap();
             host::read_line(&mut reader).unwrap();
+            let frame = json!({"id":"frame","result":{"image":"A".repeat(512 * 1024)}});
+            if writeln!(stream, "{frame}").is_err() || host::read_line(&mut reader).is_err() {
+                return;
+            }
             thread::sleep(Duration::from_millis(5350));
             let _ = writeln!(stream, "{}", json!({"id":"slow","result":"done"}));
         });
         let mut bridge = Bridge::connect_once(&root).unwrap();
         let never = AtomicBool::new(false);
+        let frame = bridge.call(
+            &json!({"id":"frame","method":"screenshot"}),
+            Duration::from_secs(3),
+            &never,
+            &never,
+        );
+        assert_eq!(frame.unwrap()["image"].as_str().unwrap().len(), 512 * 1024);
         let result = bridge.call(
             &json!({"id":"slow"}),
             Duration::from_secs(9),

@@ -719,10 +719,48 @@ try {
     await agent.ok('take_snapshot',{pageId});
     for(const key of ['Enter','Space'])await agent.refused('press_key',{pageId,key,trusted:true},/use_click|unsafe_key/);
     assert.deepEqual(await tab.evaluate(()=>window.events),[['click',false],['click',true],['keydown',true]]);
+    // Simulate an occluded renderer in the disposable extension. Keep the
+    // actual debugger, native bridge, MCP timeouts and tab locks in the path.
+    await tab.bringToFront();
+    for (const allowDebugger of [false,true]) {
+      await a.worker.evaluate(debuggerShot=>{
+        const api=debuggerShot?chrome.debugger:chrome.tabs;
+        const key=debuggerShot?'sendCommand':'captureVisibleTab';
+        const original=api[key];
+        api[key]=function(...args){
+          if(debuggerShot && args[1]!=='Page.captureScreenshot') return original.apply(api,args);
+          api[key]=original;
+          return new Promise(resolve=>{globalThis.deliverLateFrame=()=>resolve(debuggerShot?{data:'old'}:'data:image/png;base64,old')});
+        };
+      },allowDebugger);
+      const start=Date.now();
+      await agent.refused('take_screenshot',{pageId,allowDebugger},/capture_timeout/);
+      assert.ok(Date.now()-start<10000,'capture must finish before the native read deadline');
+      await agent.ok('take_snapshot',{pageId});
+      await a.worker.evaluate(()=>{globalThis.deliverLateFrame();delete globalThis.deliverLateFrame});
+      assert.deepEqual(await tab.evaluate(()=>window.events),[['click',false],['click',true],['keydown',true]]);
+    }
+    // A text-only fixture compresses below the old 256 KiB command limit.
+    await tab.evaluate(()=>{
+      const canvas=document.createElement('canvas');
+      canvas.width=canvas.height=400;
+      canvas.style.cssText='position:fixed;left:0;top:0';
+      const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(400,400);
+      for(let i=0;i<pixels.data.length;i+=1600) crypto.getRandomValues(pixels.data.subarray(i,i+1600));
+      for(let i=3;i<pixels.data.length;i+=4) pixels.data[i]=255;
+      ctx.putImageData(pixels,0,0);
+      document.body.append(canvas);
+    });
     const shot=await agent.call('take_screenshot',{pageId,allowDebugger:true});
     assert.equal(shot.error,false,shot.text);
+    assert.ok(shot.content[1].data.length>256*1024,'large image reaches the agent');
+    await agent.ok('take_snapshot',{pageId});
+    const visible=await agent.call('take_screenshot',{pageId});
+    assert.equal(visible.error,false,visible.text);
+    assert.ok(visible.content[1].data.length>256*1024);
+    await agent.ok('take_snapshot',{pageId});
     assert.ok(shot.content[1].data.startsWith('iVBORw0KGgo'));
-    assert.deepEqual(await attachments(),Array(3).fill([['attach',pageId],['detach',pageId]]).flat());
+    assert.deepEqual(await attachments(),Array(4).fill([['attach',pageId],['detach',pageId]]).flat());
     await agent.ok('close_page',{pageId});
   });
 
@@ -1190,7 +1228,7 @@ try {
 
   if (process.env.KEEBZY_STRESS) {
     const { stress } = await import('./stress.mjs');
-    await stress({ Agent, a, agent, site, state, step, until, root });
+    await stress({ Agent, a, agent, site, state, step, until, root, showReview, dismissReview });
   }
 
   await step('a second profile cannot take over until the owner switches it', async () => {
