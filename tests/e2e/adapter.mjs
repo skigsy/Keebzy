@@ -70,7 +70,16 @@ assert.throws(()=>bind({elements:[button,{...button,label:'Other'}]}),/Ambiguous
 save({version:'0.82.1'});
 assert.equal((await dispatch({op:'enter'})).result,'stale_adapter');
 save({});
-const {permitted,driverCommand,publicTools}=await load('driver');
+const {permitted,driverCommand,publicTools,matchingWindows}=await load('driver');
+{
+  const a={pid:7,window_id:4,title:'Report'},b={...a,window_id:5};
+  const windows=[a,b,{...a,pid:8,window_id:6},{...a,title:'Other',window_id:9}];
+  assert.deepEqual(matchingWindows(windows,'Report',7),[a,b]);
+  assert.deepEqual(matchingWindows(windows,'Report',7,5),[b]);
+  assert.deepEqual(matchingWindows(windows,'Report',8,5),[]);
+  assert.deepEqual(matchingWindows(windows,'Report',7,9),[]);
+  assert.throws(()=>matchingWindows(windows,'Report',undefined,4));
+}
 assert.throws(()=>driverCommand({...profile,version:'0.82.1'}),/Unqualified/);
 assert.throws(()=>bindThread(randomUUID()),/mismatch/);
 bindThread(process.env.T3CODE_THREAD_ID);
@@ -93,6 +102,7 @@ const {handoff}=await load('handoff');
 const session='tc-'+randomUUID().replaceAll('-','');
 assert.ok(handoff('list_windows',{session}));
 assert.throws(()=>handoff('list_windows',{session,observe_title:'other'}));
+assert.throws(()=>handoff('list_windows',{session,observe_window_id:7}));
 assert.throws(()=>handoff('clipboard_write',{session}));
 assert.throws(()=>handoff('run_verified',{session}));
 assert.throws(()=>handoff('click',{session:'tc-'}));

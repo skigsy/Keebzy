@@ -7,6 +7,12 @@ export const pinned = Object.freeze({
   '0.73.7':'343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042',
   '0.82.1':'ce5be93497ad92237f498353d86e055f5b4ffe8e19e0f61d85c25346d644b743'
 });
+// Keep all matches for disambiguation, but never echo an unfiltered driver list.
+export function matchingWindows(windows,title,pid,id){
+  if(id!==undefined&&(!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(pid)||pid<=0))
+    throw Error('Use the observed PID and window ID together.');
+  return windows.filter(w=>w.title===title&&(pid==null||w.pid===pid)&&(id===undefined||w.window_id===id));
+}
 export function checkedDriver(path,version) {
   const digest=createHash('sha256').update(readFileSync(path)).digest('hex');
   if(digest!==pinned[version])throw Error('Unrecognized driver build. No session started.');

@@ -7,7 +7,7 @@ export function handoff(name,args) {
   if(args.session==null)return false;
   if(typeof args.session!=='string')throw Error('Invalid session.');
   if(!args.session.startsWith('tc-'))return false;
-  if(!/^tc-[a-f0-9]{32}$/.test(args.session)||!allowed.has(name)||args.observe_title!==undefined)
+  if(!/^tc-[a-f0-9]{32}$/.test(args.session)||!allowed.has(name)||args.observe_title!==undefined||args.observe_window_id!==undefined)
     throw Error('Invalid handoff operation. Stop. No action sent.');
   return true;
 }

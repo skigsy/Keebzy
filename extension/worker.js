@@ -836,12 +836,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Return the page as the action left it, so the agent needs no extra round
 // trip to verify. Wait for navigation or for the DOM to go quiet first.
 const AFTER = { limit: 150, textLimit: 4000 };
-async function after(pageId, call, result, {controlQuery, atLoad} = {}) {
+async function after(pageId, call, result, {controlQuery, controlExact, controlRole, atLoad} = {}) {
   try {
     current(call);
     // Navigation already awaited Chrome's completion. Retain normal snapshot limits.
     if (controlQuery || atLoad) {
-      const view = await methods.snapshot({pageId, ...AFTER, controlQuery, atLoad:true}, call);
+      const view = await methods.snapshot({pageId, ...AFTER, controlQuery, controlExact, controlRole, atLoad:true}, call);
       if (view.url !== result.url || view.windowId !== result.windowId) {
         call.session.snapshots.delete(pageId);
         throw fail('target_changed');
@@ -1072,7 +1072,7 @@ const methods = {
       return {ok:false,closed,collapsed,reason:e.code||'interrupted',uncertain:true,next:'Stop. Verify prior effects. Never replay.'};
     }
   },
-  async open({url,project,visualWindow=false,controlQuery,atLoad},call){
+  async open({url,project,visualWindow=false,controlQuery,controlExact,controlRole,atLoad},call){
     const title=projectName(project,call);
     const href = web(url);
     await requireSite(href);
@@ -1097,9 +1097,9 @@ const methods = {
     await target(id,call);
     await group(id, call,title);
     if (!controlQuery && !atLoad) await notice(id, call); // Immediate snapshots show their own notice.
-    return after(id, call, await info(await target(id,call), call.session), {controlQuery, atLoad});
+    return after(id, call, await info(await target(id,call), call.session), {controlQuery, controlExact, controlRole, atLoad});
   },
-  async navigate({ pageId, url, controlQuery, atLoad }, call) {
+  async navigate({ pageId, url, controlQuery, controlExact, controlRole, atLoad }, call) {
     const href = web(url);
     await requireSite(href);
     current(call);
@@ -1116,12 +1116,12 @@ const methods = {
     await load(() => chrome.tabs.update(pageId, { url: href }));
     await target(pageId,call);
     if (!controlQuery && !atLoad) await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId,call), call.session), {controlQuery, atLoad});
+    return after(pageId, call, await info(await target(pageId,call), call.session), {controlQuery, controlExact, controlRole, atLoad});
   },
-  async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, atLoad }, call) {
+  async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, controlExact, controlRole, atLoad }, call) {
     const tab = await target(pageId,call);
     await notice(pageId, call);
-    const snapshot = await page(pageId, { kind: 'snapshot', controlQuery, offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
+    const snapshot = await page(pageId, { kind: 'snapshot', controlQuery, controlExact, controlRole, offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
     current(call);
     if (controlQuery || atLoad || call.afterText) {
       const now = await target(pageId,call);
@@ -2047,6 +2047,7 @@ function pageAction(a) {
     const limit = Math.max(1, Math.min(300, Number(a.limit) || 300));
     const controls = [], inventory=[];
     const query = a.controlQuery?.trim().toLowerCase();
+    const requiredRole = a.controlRole?.trim().toLowerCase();
     let index = 0, more = false, inspected = 0;
     outer: for (const scope of scopes) {
       let matches = [];
@@ -2055,7 +2056,9 @@ function pageAction(a) {
         if (query && ++inspected > 4000) { incomplete = true; break outer; }
         if (!visible(el)) continue;
         if (query) {
-          if (!label(el).toLowerCase().includes(query)) continue;
+          if (requiredRole && role(el).toLowerCase() !== requiredRole) continue;
+          const name = label(el).toLowerCase();
+          if (a.controlExact ? name !== query : !name.includes(query)) continue;
           if (controls.length) { more = true; break outer; }
         }
         if (index >= offset && controls.length >= limit) { more = true; break outer; }

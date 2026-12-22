@@ -1,6 +1,6 @@
 // Transparent newline JSON-RPC transport. Only the tool kind, origin, and optional target identity go to the desk.
 import {handoff} from './handoff.mjs';
-import {driverCommand,permitted,publicTools} from './driver.mjs';
+import {driverCommand,permitted,publicTools,matchingWindows} from './driver.mjs';
 import {desktopTool,valid,executeVerified,signature} from './verified.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {spawn} from 'node:child_process';
@@ -182,14 +182,14 @@ async function desktopSequence(msg,work,observe=false,epoch){
  }catch(e){witness=undefined;error(msg.id,e.message)}
  finally{clearTimeout(timeout);plan=undefined}
 }
-async function observeWindow(msg,{observe_title:title,...params}){
+async function observeWindow(msg,{observe_title:title,observe_window_id:id,...params}){
  if(typeof title!=='string'||!title.trim()||title.length>300||
     (params.session!==undefined&&(typeof params.session!=='string'||params.session.startsWith('tc-'))))
   return error(msg.id,'Use ordinary list_windows for handoff or unknown titles.');
  return desktopSequence(msg,async call=>{
   const list=await call('list_windows',params);
-  const windows=list.windows.filter(w=>w.title===title);
-  const result={...list,windows};
+  const windows=matchingWindows(list.windows,title,params.pid,id);
+  const result={windows};
   if(windows.length!==1)return result;
   const [{pid,window_id}]=windows;
   if(!Number.isSafeInteger(pid)||pid<=0||!Number.isSafeInteger(window_id)||window_id<=0)return result;
@@ -254,7 +254,7 @@ async function request(msg,owner){
  if(route==='Cua'&&name==='list_windows'){
   try{bindThread(params.t3ThreadId)}catch(e){return error(msg.id,e.message)}
   delete params.t3ThreadId;
-  if(!owner&&Object.hasOwn(params,'observe_title'))return observeWindow(msg,params);
+  if(!owner&&(Object.hasOwn(params,'observe_title')||Object.hasOwn(params,'observe_window_id')))return observeWindow(msg,params);
  }
  activity.start();outstanding.set(msg.id,c);
  try{
@@ -446,6 +446,8 @@ downstream.on('line',async line=>{
     if(state)state.description='Always pass both pid and window_id from the same verified window. For a known title outside browser handoff, list_windows with observe_title can already return this state. Reuse a current, complete observation. '+state.description;
    listing.inputSchema.properties.t3ThreadId=threadField;
    listing.description='If you know the exact title and need the window contents, pass observe_title with the title and pid if known. A single match returns observation with fresh elements. Verify title, PID and window_id. Reuse that observation if complete and current. Omit observe_title for browser handoff. '+listing.description+' For multiple authorized edits on a stable form with unique labels, prefer run_verified with that snapshot_id. It checks each value before continuing. Inspect incomplete or ambiguous results separately.';
+   listing.inputSchema.properties.observe_window_id={type:'integer',minimum:1,
+    description:'For duplicate titles, pass the observed window_id together with pid and observe_title. Never guess an ID.'};
    listing.inputSchema.properties.observe_title={type:'string',minLength:1,maxLength:300,
     description:'Filter by exact title. One match includes observation from get_window_state (elements, no screenshot). Check title, PID and window_id before use. Not for browser handoff.'};
    if(!msg.result.tools.some(t=>t.name===desktopTool.name))msg.result.tools.push(desktopTool);

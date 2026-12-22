@@ -251,6 +251,8 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
     let url = json!({"type": "string", "pattern": "^https?://", "maxLength": 4096});
     let at_load = json!({"type":"boolean","description":"Read at load completion without waiting for DOM quiet. Use wait_for for later content."});
     let after_text = json!({"type":"string","minLength":1,"maxLength":500,"description":"An ordinary click can return after sooner if this new visible text appears. Verify the snapshot. Never replay on a miss."});
+    let control_exact = json!({"type":"boolean","description":"With controlQuery, match the complete control name, ignoring case."});
+    let control_role = json!({"type":"string","minLength":1,"maxLength":64,"description":"With controlQuery, require this role, such as button or textbox."});
     let control_query = json!({"type":"string","minLength":1,"maxLength":300,"description":"Read one visible control by case-insensitive name fragment, without page text or pagination. Immediate after load. Check match (unique, missing, ambiguous, incomplete) before using controls."});
     let uid = json!({"type": "string", "pattern": "^[a-z0-9]{1,12}-[0-9]{1,6}$", "description": "uid from the latest observation of this page, including after"});
     let project = json!({"type":"string","minLength":1,"maxLength":64});
@@ -262,11 +264,11 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
         json!({"name": "list_pages", "description": "List regular tabs. openedHere marks this connection's tabs. Skip inUseByAnotherAgent tabs. Use query to search title, URL or group. An exact observeTitle includes a fresh snapshot for one ready, unambiguous match.",
             "inputSchema": object(json!({"query": {"type": "string", "maxLength": 200},"observeTitle":{"type":"string","minLength":1,"maxLength":300},"windowId":page}), &[])}),
         json!({"name": "new_page", "description": "Open a URL in a new background tab, grouped under project or the agent name. visualWindow opens a separate unfocused window for visual work. Returns its pageId and the loaded page in `after` (same shape as take_snapshot), so no separate snapshot is needed.",
-            "inputSchema": object(json!({"url": url,"project":project,"controlQuery":control_query,"atLoad":at_load,"visualWindow":{"type":"boolean"}}), &["url"])}),
+            "inputSchema": object(json!({"url": url,"project":project,"controlQuery":control_query,"controlExact":control_exact,"controlRole":control_role,"atLoad":at_load,"visualWindow":{"type":"boolean"}}), &["url"])}),
         json!({"name": "navigate_page", "description": "Load a URL in an existing tab and return the loaded page in `after`. Take a fresh snapshot first if this connection did not open the tab.",
-            "inputSchema": object(json!({"pageId": page, "url": url, "controlQuery":control_query, "atLoad":at_load}), &["pageId", "url"])}),
+            "inputSchema": object(json!({"pageId": page, "url": url, "controlQuery":control_query,"controlExact":control_exact,"controlRole":control_role, "atLoad":at_load}), &["pageId", "url"])}),
         json!({"name": "take_snapshot", "description": "Reuse a fresh after first. Read missing or changed tab content: visible text plus its controls, each with a uid for click and fill. Password and payment values are hidden. Use offset/limit and textOffset/textLimit to page through large pages.",
-            "inputSchema": object(json!({"pageId": page, "controlQuery":control_query,
+            "inputSchema": object(json!({"pageId": page, "controlQuery":control_query,"controlExact":control_exact,"controlRole":control_role,
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 300},
                 "textOffset": {"type": "integer", "minimum": 0},
@@ -587,6 +589,16 @@ impl Server {
         };
         if let Err(detail) = validate_args(args, &definition["inputSchema"]) {
             return Err(format!("invalid_arguments: {detail}. Nothing sent."));
+        }
+        if ((args.get("controlExact").is_some() || args.get("controlRole").is_some())
+            && args.get("controlQuery").is_none())
+            || args["controlRole"]
+                .as_str()
+                .is_some_and(|role| role.chars().all(|c| c.is_whitespace() || c == '\u{feff}'))
+        {
+            return Err(
+                "invalid_arguments: filters require controlQuery and a role cannot be blank. Nothing sent.".into(),
+            );
         }
         if args["controlQuery"].as_str().is_some_and(|query| {
             // JavaScript trim also treats a byte order mark as whitespace.

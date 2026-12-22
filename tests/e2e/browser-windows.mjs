@@ -346,6 +346,15 @@ try {
     await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button>Row</button>'.repeat(310)+'<button>Last row</button><button>Name</button>'));
     assert.equal((await query('Last row')).match,'unique');
     assert.equal((await query('Name')).match,'ambiguous');
+    const compact=(controlQuery,filters)=>agent.ok('take_snapshot',{pageId,controlQuery,...filters});
+    assert.equal((await compact(' Save ',{controlExact:true})).controls[0].name,'Save');
+    assert.equal((await compact('Name',{controlExact:true})).match,'ambiguous');
+    assert.equal((await compact('NAME',{controlRole:'textbox',controlExact:true})).match,'unique');
+    assert.equal((await compact('Name',{controlRole:'link'})).match,'missing');
+    assert.equal((await compact('Row',{controlRole:'button',controlExact:true})).match,'ambiguous');
+    await agent.refused('take_snapshot',{pageId,controlRole:'button'},/invalid_arguments/);
+    await agent.refused('navigate_page',{pageId,url:site+'/pay',controlExact:true},/invalid_arguments/);
+    await agent.refused('new_page',{url:site+'/form',controlQuery:'Code',controlRole:' '},/invalid_arguments/);
     await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<span></span>'.repeat(4001)));
     const limited=await query('Last row');
     assert.equal(limited.match,'incomplete');
@@ -354,7 +363,7 @@ try {
     await agent.refused('navigate_page',{pageId,url:site+'/pay',controlQuery:'   '},/invalid_arguments/);
     await agent.refused('navigate_page',{pageId,url:site+'/pay',controlQuery:'\ufeff'},/invalid_arguments/);
     assert.equal(tab.url(),site+'/form?compact');
-    const nav=await agent.ok('navigate_page',{pageId,url:site+'/form?next',controlQuery:'Name'});
+    const nav=await agent.ok('navigate_page',{pageId,url:site+'/form?next',controlQuery:'Name',controlExact:true,controlRole:'textbox'});
     assert.equal(nav.after.match,'unique');
     const filled=await agent.ok('fill',{pageId,uid:nav.after.controls[0].uid,value:'Ada'});
     assert.equal(filled.value,'Ada');

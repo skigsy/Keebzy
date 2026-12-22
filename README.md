@@ -8,7 +8,7 @@
 
 [**Try the simulation**](https://skigsy.github.io/Keebzy/#try) · [**Windows download and permissions**](#install-on-windows) · [Manual](docs/reference.md)
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.5.6
+Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.5.7
 
 </div>
 
