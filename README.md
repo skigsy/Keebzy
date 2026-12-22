@@ -8,7 +8,7 @@
 
 [**Try the simulation**](https://skigsy.github.io/Keebzy/#try) · [**Windows download and permissions**](#install-on-windows) · [Manual](docs/reference.md)
 
-Windows x64 · Chrome 116+ for browser control · Local MCP · Development preview 0.5.6
+Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.5.6
 
 </div>
 
@@ -20,7 +20,7 @@ Claude has an invoice open in Chrome. Codex tries to navigate that tab to anothe
 
 Codex can keep working in its own tab. The shared bar shows which agent is doing what. **Stop** blocks new actions through Keebzy across connected apps. An action already sent may finish.
 
-[Inspect the two-client test](tests/e2e/browser-windows.mjs#L1042-L1065) · [See how tab ownership works](extension/worker.js#L505-L511)
+[Inspect the two-client test](https://github.com/skigsy/Keebzy/blob/0528ef66472bde579b6f3e59cff62bee193e08e9/tests/e2e/browser-windows.mjs#L1054-L1077) · [See how tab ownership works](https://github.com/skigsy/Keebzy/blob/0528ef66472bde579b6f3e59cff62bee193e08e9/extension/worker.js#L505-L511)
 
 <a href="https://skigsy.github.io/Keebzy/">
   <picture>
@@ -35,9 +35,9 @@ Codex can keep working in its own tab. The shared bar shows which agent is doing
 
 ## Install on Windows
 
-[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/download/v0.5.6/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/tag/v0.5.6) · [Build from source](docs/reference.md#start-with-an-agent)
+[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/latest/download/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/latest) · [Build from source](docs/reference.md#start-with-an-agent)
 
-The v0.5.6 installer is unsigned. Review the [source for this release](https://github.com/skigsy/Keebzy/tree/v0.5.6) and the permissions below before deciding whether to run it.
+The installer is unsigned. The download links follow the latest published release, which can lag behind this branch. Check the version and source on the release page and review the permissions below before installing.
 
 1. Choose browser control, desktop control or both. Use an AI app with local MCP support. Desktop control needs an interactive, non-elevated Windows session.
 2. For Chrome, use a profile you choose. Enable Developer Mode, load the unpacked extension and pair it. Chrome requires debugger permission at install time. Ordinary actions use extension APIs. [Read about trusted actions and screenshots](docs/reference.md).
