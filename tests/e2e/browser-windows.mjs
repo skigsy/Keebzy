@@ -939,11 +939,16 @@ try {
     const other = (await twin.ok('list_pages')).pages.find(p => p.pageId === pageId);
     assert.equal(other.openedHere, false);
     assert.equal(other.inUseByAnotherAgent, true);
+    const currentUrl = id => a.worker.evaluate(async target => (await chrome.tabs.get(target)).url, id);
+    const original = await currentUrl(pageId);
+    assert.ok(original);
     await twin.refused('navigate_page', { pageId, url: site + '/pay' }, /tab_busy/);
     await twin.refused('close_page', { pageId }, /tab_busy|not_owned/);
     await twin.refused('take_snapshot', { pageId }, /tab_busy/);
     const mine = await twin.ok('new_page', { url: site + '/form?twin' });
     assert.notEqual(mine.group, other.group);
+    assert.equal(await currentUrl(mine.pageId), site + '/form?twin');
+    assert.equal(await currentUrl(pageId), original, 'refused navigation must leave the original tab alone');
     const twinGroups=await a.worker.evaluate(()=>chrome.tabGroups.query({}));
     const colorOf=title=>twinGroups.find(g=>g.title===title).color;
     assert.equal(colorOf(mine.group),colorOf(other.group),'session suffix must not fork a shared color');

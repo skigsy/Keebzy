@@ -1,0 +1,25 @@
+# Windows verification
+
+The Windows workflow checks the exact checkout for each run. It uploads a JSON receipt with the commit, tool versions, SHA-256 digests, Windows setup signature status and browser test names. No installer, profile, host ID, screenshots or desktop logs are uploaded. A new build may produce different bytes. Compare a downloaded release with the digests for that release.
+
+## Repeat on Windows x64
+
+Use a disposable test account with the MSVC Rust toolchain, Windows SDK, .NET Framework compiler, Node 24 and PowerShell 7.3 or newer. The browser test temporarily registers a uniquely named native messaging host for that account. It uses throwaway Chromium profiles and synthetic pages. Site permission checks precede the pre-granted fixture.
+
+```powershell
+cargo fetch --locked
+$tools = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+npm install --prefix $tools --ignore-scripts playwright@1.62.1
+$env:PLAYWRIGHT_MODULE = "$tools/node_modules/playwright"
+node "$env:PLAYWRIGHT_MODULE/cli.js" install --no-shell chromium
+./scripts/check-candidate.ps1 -Output "$tools/trial" -Commit (git rev-parse HEAD)
+Get-Content "$tools/trial/verification.json"
+```
+
+The check builds from the lockfile offline, tests the controller, verifies an unpacked ZIP against the original manifest and exercises its browser executable. Two clients contend for a tab. The test checks the original URL again after the second client uses a separate tab. It also covers stale controls, Stop, observation after resume and removal.
+
+## Before distributing a release
+
+Keep the interactive desktop trial separate. Record the Windows build, exact commit, installer digest, test date, mode, expected outcome and actual result. Use a clean, non-elevated account and follow [the manual](reference.md) for installation, Chrome pairing and site permissions. Check a denied site, concurrent clients, a stopped action through a mode change, fresh observation after resume and clean removal. Run the desktop test harness only on an isolated interactive desktop. Record any skipped checks.
+
+For signed builds, sign before finalizing the manifest. Recheck all executable signatures and inventory, then repeat verification on the exact final download. Publish digests tied to those bytes. A passing build receipt alone says nothing about the identity of an older installer.

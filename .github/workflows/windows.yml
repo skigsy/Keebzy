@@ -1,0 +1,40 @@
+name: Windows verification
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: rustup component add rustfmt clippy
+      - run: cargo fetch --locked
+      - name: Install isolated browser test dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PLAYWRIGHT_MODULE = "$env:RUNNER_TEMP/pw/node_modules/playwright"
+          npm install --prefix "$env:RUNNER_TEMP/pw" --no-audit --no-fund --ignore-scripts playwright@1.62.1
+          node "$env:PLAYWRIGHT_MODULE/cli.js" install --no-shell chromium
+          "PLAYWRIGHT_MODULE=$env:PLAYWRIGHT_MODULE" >> $env:GITHUB_ENV
+      - name: Build, unpack and exercise the candidate
+        run: ./scripts/check-candidate.ps1 -Output "$env:RUNNER_TEMP/trial" -Commit $env:GITHUB_SHA
+        shell: pwsh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: verification-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 14
+          path: ${{ runner.temp }}/trial/verification.json
