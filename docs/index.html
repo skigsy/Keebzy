@@ -11,7 +11,7 @@
   <meta property="og:site_name" content="Keebzy">
   <meta property="og:url" content="https://skigsy.github.io/Keebzy/">
   <meta property="og:title" content="Keebzy — Run AI agents in parallel">
-  <meta property="og:description" content="Claude in Chrome. Codex in Excel. See both in one bar and stop new actions with a click. Try the interactive demo.">
+  <meta property="og:description" content="Run AI agents from different apps side by side in Chrome and Windows. See who owns each tab, review actions and stop new input across connected apps.">
   <meta property="og:image" content="https://skigsy.github.io/Keebzy/media/social.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
@@ -62,8 +62,8 @@
     <section id="try">
       <div class="intro">
         <h1>Run AI agents <em>in parallel.</em></h1>
-        <p>Claude Code can check an invoice in Chrome while Codex updates Excel. Keebzy gives them one set of browser and Windows controls through a local MCP server.</p>
-        <p>What if both agents try to edit the same tab?</p>
+        <p>Keebzy connects Claude Code, Codex and other AI apps through local MCP. While one agent waits for your approval, another can keep working in its own Chrome tab.</p>
+        <p>Try sending Codex to Claude’s tab, then give it a tab of its own.</p>
       </div>
       <div class="sim" hidden>
         <div class="bar">
@@ -84,28 +84,29 @@
     <section id="install">
       <div>
         <h2>Try it on <em>Windows.</em></h2>
-        <p>Pick Copilot for task reviews, Autopilot for authorized work without Keebzy prompts, or Passenger for inspection only. Stop and Esc always work.</p>
-        <p>Open KeebzySetup.exe from a verified build or use the setup prompt to build from source. Choose browser control, desktop control or both.</p>
+        <p>Choose Chrome, Windows desktop control or both. Start in Copilot to review consequential actions, use Passenger for inspection only or choose Autopilot for authorized work without Keebzy prompts.</p>
+        <p>This Windows x64 preview is unsigned. Check the release details before you run <strong>KeebzySetup.exe</strong>. Chrome requires debugger permission when you load the extension. You choose which sites to allow.</p>
         <div class="actions">
-          <button id="copy" class="gold" hidden>Copy setup prompt</button>
-          <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md">Manual setup ↗</a>
+          <a class="pill gold" href="https://github.com/skigsy/Keebzy/releases/latest">Get Keebzy for Windows x64 ↗</a>
+          <button id="copy" hidden>Copy build prompt</button>
+          <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md#setup-profiles">Manual setup ↗</a>
         </div>
         <details>
-          <summary>Read the prompt</summary>
-          <pre id="prompt">Install Keebzy on this Windows PC from https://github.com/skigsy/Keebzy.
+          <summary>Read the build prompt</summary>
+          <pre id="prompt">Install Keebzy from source on this Windows PC using https://github.com/skigsy/Keebzy.
 Read AGENTS.md and docs/reference.md first. Check the build requirements
-and tell me what's missing. Ask whether I want browser control, desktop
+and tell me what’s missing. Ask whether I want browser control, desktop
 control or both. Build it, show me the plan and install only what I choose.
-For browser control, guide me through loading the extension in the Chrome
-profile I choose and granting site access. Explain the required debugger permission and its scoped use first. With my permission, connect
-this app, run verify and
-show me Stop, Esc, Resume, approvals and removal.</pre>
+For Chrome, explain the required debugger permission and when Keebzy uses
+it before guiding me through loading the extension in my chosen profile
+and granting site access. With my permission, connect this app and run
+keebzy verify. Show me Stop, Esc, Resume, approvals and removal.</pre>
         </details>
       </div>
       <aside>
         <h3>What you’ll need</h3>
         <p>Windows x64 and an AI app with local MCP support. Source builds also use Rust (MSVC), Visual Studio C++ Build Tools, a Windows SDK and the .NET Framework compiler.</p>
-        <p>Browser control uses Chrome 116+. Choose which websites to allow in the Keebzy popup. Desktop control needs an interactive, non-elevated session.</p>
+        <p>Browser control uses Chrome 116+. Desktop control needs an interactive, non-elevated session. Stop blocks new actions through Keebzy. An action already sent can still finish.</p>
         <a href="https://github.com/skigsy/Keebzy/blob/main/docs/reference.md#access-and-local-data">What agents can access ↗</a>
       </aside>
     </section>

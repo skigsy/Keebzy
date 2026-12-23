@@ -6,21 +6,15 @@
 
 **Run Claude Code, Codex and other AI agents side by side in Chrome and Windows.**
 
-[**Try the simulation**](https://skigsy.github.io/Keebzy/#try) · [**Windows download and permissions**](#install-on-windows) · [Manual](docs/reference.md)
+[**Try the simulation**](https://skigsy.github.io/Keebzy/#try) · [**Windows download and permissions**](#install-on-windows) · [How it works](#how-it-works) · [Manual](docs/reference.md)
 
 Windows x64 · Chrome 116+ for browser control · Local MCP · Source preview 0.5.8
 
 </div>
 
-## What if both agents want the same tab?
+While one agent waits for your approval, another can keep working in its own Chrome tab. If it tries to take over the first agent’s tab, Keebzy blocks the request before the page changes.
 
-Claude has an invoice open in Chrome. Codex tries to navigate that tab to another page. Keebzy refuses the request before the page changes.
-
-> Another agent is using this tab. No action sent. Choose another tab.
-
-Codex can keep working in its own tab. The shared bar shows which agent is doing what. **Stop** blocks new actions through Keebzy across connected apps. An action already sent may finish.
-
-[Inspect the two-client test](https://github.com/skigsy/Keebzy/blob/0528ef66472bde579b6f3e59cff62bee193e08e9/tests/e2e/browser-windows.mjs#L1054-L1077) · [See how tab ownership works](https://github.com/skigsy/Keebzy/blob/0528ef66472bde579b6f3e59cff62bee193e08e9/extension/worker.js#L505-L511)
+One bar shows who’s working. Hit **Stop** to block new actions across every app connected through Keebzy. An action already sent may finish.
 
 <a href="https://skigsy.github.io/Keebzy/">
   <picture>
@@ -29,13 +23,36 @@ Codex can keep working in its own tab. The shared bar shows which agent is doing
   </picture>
 </a>
 
-*The interactive demo simulates six agents. You can try it without installing Keebzy.*
+*The animation shows six simulated agents. [Try the two-agent demo](https://skigsy.github.io/Keebzy/#try) to see what happens when both want the same tab.*
+
+## How it works
+
+<a id="running-several-agents"></a>
+<a id="windows-apps"></a>
+
+Each AI app connects to Keebzy over local MCP. The Rust server processes requests in order within each conversation. If you’re connecting several agents, run one `keebzy mcp` process per agent or [give each conversation its own ID](docs/reference.md#running-several-agents) when sharing a process.
+
+<a id="what-if-both-agents-want-the-same-tab"></a>
+
+**Chrome can work across tabs in parallel.** Keebzy tracks which connection opened each tab. A second agent that tries to navigate the first agent’s tab gets `tab_busy` before Chrome receives the action.
+
+> Another agent is using this tab. No action sent. Choose another tab.
+
+<img src="docs/media/keebzy-crew.png" width="100%" alt="Claude has the invoice tab. Codex gets a busy response and its click never goes through.">
+
+[See two clients contend for a tab](https://github.com/skigsy/Keebzy/blob/11ca6782e6f485c36c171afd178fd9f5d2a30169/tests/e2e/browser-windows.mjs#L1063-L1086) · [Inspect the tab check](https://github.com/skigsy/Keebzy/blob/11ca6782e6f485c36c171afd178fd9f5d2a30169/extension/worker.js#L504-L508) · [See work continue during a review](https://github.com/skigsy/Keebzy/blob/11ca6782e6f485c36c171afd178fd9f5d2a30169/tests/e2e/browser-windows.mjs#L1036-L1052)
+
+**Windows apps share one desktop.** Keebzy sends desktop actions one at a time through Windows UI Automation. Stop survives a restart. After you resume, the agent has to inspect the page or window again before it can act. These controls apply only to actions routed through Keebzy.
+
+**A frozen page won’t make Keebzy click twice.** After you submit a form, Chrome can freeze the page that handled the click. Keebzy [limits how long it waits for that page](https://github.com/skigsy/Keebzy/blob/11ca6782e6f485c36c171afd178fd9f5d2a30169/extension/worker.js#L847-L877), then checks the current tab without repeating the click. The [regression test](https://github.com/skigsy/Keebzy/blob/11ca6782e6f485c36c171afd178fd9f5d2a30169/tests/e2e/extension-tasks.mjs#L513-L541) deliberately stalls that wait and verifies that the form was submitted once.
+
+The same Rust executable runs the MCP server and Chrome’s [native messaging host](docs/adr/0001-architecture.md#browser-bridge). The [Windows verification job](docs/verification.md) builds the unsigned ZIP twice in separate directories on the same runner and compares the two packages byte for byte.
 
 <a id="install-in-one-prompt"></a>
 
 ## Install on Windows
 
-[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/latest/download/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/latest) · [Build from source](docs/reference.md#start-with-an-agent)
+[Download KeebzySetup.exe for Windows x64](https://github.com/skigsy/Keebzy/releases/latest/download/KeebzySetup.exe) · [ZIP and release details](https://github.com/skigsy/Keebzy/releases/latest) · [Build with an agent](docs/reference.md#start-with-an-agent) · [Build from source](docs/reference.md#setup-commands-what-the-agent-runs)
 
 The installer is unsigned. The download links follow the latest published release, which can lag behind this branch. Check the version and source on the release page and review the permissions below before installing.
 
@@ -58,22 +75,13 @@ Web pages and Keebzy’s browser actions can’t change the mode. An agent with 
 
 **Allow all pending** applies only to requests shown in that queue. Later requests stay pending. Closing the review leaves it undecided. Stop and Esc remain available in every mode. After a disconnect or a change in authority, check what happened before continuing. Never repeat an uncertain write.
 
-## How it works
+<a id="speed"></a>
 
-<a id="running-several-agents"></a>
-<a id="windows-apps"></a>
-
-Each connected app uses Keebzy’s local MCP server. Separate Chrome tabs can run in parallel. A conflicting request on a busy tab gets `tab_busy`. Windows desktop actions run one at a time through Windows UI Automation.
-
-If you already use a browser automation tool, try connecting **two separate AI apps** to the same installation. Check who owns a tab, what the other app sees when it tries to navigate there and whether Stop blocks the next action from both. Keebzy can only enforce these controls for actions routed through it.
-
-<img src="docs/media/keebzy-crew.png" width="100%" alt="Claude has the invoice tab. Codex gets a busy response and its click never goes through.">
-
-## Speed
+## Fewer round trips
 
 Use `fill_form` or `desktop_fill` for ordinary static fields. Both return an observation after the action. When a button appears only after the previous step finishes, `run_verified` can wait for the exact control and check the result locally.
 
-In [controlled Windows trials](docs/trials.md), a synthetic Chrome dialog needed one MCP call instead of five. A two-step Windows interaction used fewer calls but took longer. These measurements exclude model time.
+In [controlled trials on Windows](docs/trials.md) with Keebzy 0.5.0, a changing Chrome dialog took one MCP call instead of five. The response data dropped from 4,210 bytes to 160. A two-button Windows task also took fewer calls, but the extra checks made it slower. These synthetic tests exclude model time.
 
 ## Controls
 

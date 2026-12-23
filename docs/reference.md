@@ -11,14 +11,14 @@ This preview supports **browser**, **desktop** and **both** on Windows. Desktop 
 Paste this into an agent that can run commands on your PC. For manual setup, follow the [build and install guide](#setup-profiles).
 
 ```text
-Install Keebzy on this Windows PC from https://github.com/skigsy/Keebzy.
+Install Keebzy from source on this Windows PC using https://github.com/skigsy/Keebzy.
 Read AGENTS.md and docs/reference.md first. Check the build requirements
-and tell me what's missing. Ask whether I want browser control, desktop
+and tell me what’s missing. Ask whether I want browser control, desktop
 control or both. Build it, show me the plan and install only what I choose.
-For browser control, guide me through loading the extension in the Chrome
-profile I choose and granting site access. With my permission, connect
-this app, run verify and
-show me Stop, Esc, Resume, approvals and removal.
+For Chrome, explain the required debugger permission and when Keebzy uses
+it before guiding me through loading the extension in my chosen profile
+and granting site access. With my permission, connect this app and run
+keebzy verify. Show me Stop, Esc, Resume, approvals and removal.
 ```
 
 ## Setup profiles
