@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.8. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.9. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -196,7 +196,7 @@ Open **Settings** from the tray. Activity puts paused routes first. Check the ag
 
 From an independent command channel on the managed computer, run `keebzy holds` or `keebzy holds --json`. This works while desktop control is paused. The same inventory is available through `& $owner show holds`. It includes the global Stop, the gate for new arrivals, each paused route, its origin in UTC and the exact command to preview. Earlier holds may have no recorded cause. Check the last action before releasing anything.
 
-A remote release requires the owner's signature. Follow the [owner signing instructions](https://github.com/skigsy/Keebzy/blob/v0.5.8/docs/owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
+A remote release requires the owner's signature. Follow the [owner signing instructions](https://github.com/skigsy/Keebzy/blob/v0.5.9/docs/owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
 
 ```powershell
 # On the managed computer. Use ./keebzy-owner.ps1 in a release package.
@@ -223,7 +223,7 @@ In enrolled browser mode the desk checks browser requests and receives Stop from
 ### Browser tools
 
 - Pass `project` on `new_page` to group task tabs. For a separate unfocused window use `visualWindow: true`. Leave existing user tabs in place.
-- `list_pages` accepts `query`, `windowId` and `observeTitle`. An exact unique title can return a snapshot. Reuse its fresh controls. Use `wait_for` with either a visible text fragment or an exact enabled control name and optional role. The wait is bounded to 20 seconds.
+- `list_pages` accepts `query`, `windowId` and `observeTitle`. An exact unique title can return a snapshot. Reuse its fresh controls. Use `wait_for` with either a visible text fragment or an exact enabled control name and optional role. The wait is bounded to 20 seconds. If the page has more than 300 controls, a control wait searches the same bounded inventory as a targeted snapshot and returns only the unique match. Names and roles are case-sensitive. A duplicate or incomplete search cannot establish a match.
 - `type_text` appends to an observed ordinary text field. Use `fill` for replacement. Check the returned page before continuing.
 - `presence_finish` accepts separate arrays of IDs for retained results, owner decisions and temporary pages. Only list tabs this session opened. It closes the explicit temporary set and reports which owned groups it could collapse. Active or mixed groups stay open.
 
@@ -243,7 +243,7 @@ In enrolled browser mode the desk checks browser requests and receives Stop from
 - `press_key` accepts a key or combination such as `Enter`, `Tab`, `Escape`, `ArrowDown` or `Ctrl+A`.
 - Optional `blocked-sites` in [configuration](#commands) excludes matching host names (and subdomains) from listing and refuses actions on them.
 
-Cross-origin frames, browser chrome pages (`chrome://`), local files and file uploads are not supported. Screenshots capture the visible viewport only.
+Cross-origin frames, browser chrome pages (`chrome://`), local files and file uploads are not supported. Screenshots capture the visible viewport only. When several requests arrive together, Keebzy may wait briefly for Chrome’s capture quota. It checks the active tab again before capture and discards the result if the target changes.
 
 ### External controllers
 
@@ -262,6 +262,8 @@ For Muse, Keebzy checks the local diagnostic log for session events and verifies
 Independent apps that send no recognizable signal can go undetected. A foreground change during desktop review cancels that action. Brief sessions between checks can be missed and an action already sent may finish. Finish unsupported control sessions before sharing the desktop.
 
 ## Windows apps
+
+A `sensitive_desktop` refusal means Keebzy could not rule out a protected window in the full display. Windows credential prompts, password managers, apps you blocked and windows whose owners cannot be identified can all trigger it. Stop that capture. The refusal does not identify a specific app.
 
 - In the managed Windows adapter, `list_windows` accepts `observe_title` outside a browser handoff. If several windows have that title, use the verified `pid` and `observe_window_id` from the list along with the title. Only a unique match returns the controls. Never guess between windows.
 - Start with `list_windows`, then use `get_window_state` on a returned window. Use `desktop_action` on one fresh element, or `desktop_fill` to set several plain text fields and optionally press one button (such as Save) in a single operation. Both return the window afterwards in `after`, with fresh element tokens for the next step, so no extra read is needed. Window and element tokens belong to that conversation. Observations for up to six windows can stay current at once (each for a minute). Elevated windows, protected apps, password controls and inaccessible UI are unavailable. Password managers are protected by default; customize the list with `keebzy config set protected-apps NAME,...`.
@@ -299,6 +301,12 @@ The installation's private `state` directory stores pairing, connection and Stop
 ### Local performance records
 
 The MCP server uses the existing local SQLite audit database. Rows with process `metrics` store a known client family or "other", tool name, duration, result bytes, outcome flags, form and sequence candidates, and possible repeated observations. They share the 30-day and 10,000-event maximum. No values, page content, screenshots, raw errors, target identifiers or prompts go into those rows. They stay on this PC.
+
+Run `keebzy doctor` to see recent host failures by category. In `doctor --json`, `host_failures_7d` counts failed, refused and cancelled host calls still in the log from the last seven days. One task can make several calls. A refusal can mean a safeguard worked as intended. These counts do not affect the health checks. The field is omitted when the log is unavailable.
+
+Each failed host call adds a fixed `failure_category` to its existing selection record. For example, `timeout` covers a wait that expired, `observation` covers stale or missing controls, and `privacy` covers a protected capture or target. An unknown failure gets `other`. Earlier failures without a category appear as `uncategorized`. The category cannot tell you whether an interrupted action took effect. Check the result before you act again.
+
+The managed Windows adapter records its own categories locally in `desktop-audit.sqlite`. Join `desktop_failures.call_id` to `desktop_calls.id` when investigating a driver failure. These rows are separate from the host summary. The extra table contains only the existing call ID and a fixed category.
 
 A candidate means several ordinary fields were visible before a fill, a click led to another click or wait, or the client already batched the task. An unfiltered snapshot on the same page within 15 seconds of a fresh view may be redundant. These are diagnostic hints. Page changes, intent and actual task completion require separate checks. A successful finish event records tab cleanup only. The client does not reliably identify the underlying model or its cost.
 

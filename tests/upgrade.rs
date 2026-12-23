@@ -233,6 +233,29 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         shown["blocked_sites"],
         serde_json::json!(["example.com", "ads.example"])
     );
+    // Include older, malformed and untrusted rows. The diagnostic must not
+    // echo arbitrary database keys or mix in successful or expired calls.
+    let audit = root.join("state/audit.sqlite");
+    {
+        let db = rusqlite::Connection::open(&audit).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events(ms INTEGER NOT NULL,process TEXT NOT NULL,
+            client TEXT NOT NULL,event TEXT NOT NULL,outcome TEXT NOT NULL);",
+        )
+        .unwrap();
+        for (days, value) in [
+            (0, r#"{"success":false,"failure_category":"timeout"}"#),
+            (1, r#"{"success":false,"failure_category":"timeout"}"#),
+            (8, r#"{"success":false,"failure_category":"busy"}"#),
+            (0, r#"{"success":true,"failure_category":"busy"}"#),
+            (0, r#"{"success":false}"#),
+            (0, r#"{"success":false,"failure_category":"PRIVATE_KEY"}"#),
+            (0, "PRIVATE_INVALID_JSON"),
+        ] {
+            db.execute("INSERT INTO events VALUES((unixepoch()-?1*86400)*1000,'metrics','PRIVATE_CLIENT','selection',?2)",
+                rusqlite::params![days,value]).unwrap();
+        }
+    }
     let doctor = json({
         let mut cmd = cli();
         cmd.args(["doctor", "--root"]).arg(&root).arg("--json");
@@ -240,6 +263,11 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     });
     assert_eq!(doctor["ok"], true, "{doctor}");
     assert_eq!(doctor["state_writable"], true);
+    assert_eq!(
+        doctor["host_failures_7d"],
+        serde_json::json!({"timeout":2,"uncategorized":1})
+    );
+    assert!(!doctor.to_string().contains("PRIVATE_"));
     // Removing the installed copy still works after an in-place upgrade.
     let receipt_after_upgrade: Value =
         serde_json::from_slice(&fs::read(root.join("receipt.json")).unwrap()).unwrap();

@@ -741,6 +741,10 @@ pub fn doctor(root: Option<PathBuf>) -> Value {
     }
     report["diagnostics"] = json!(diagnostics);
     report["state_writable"] = json!(writable);
+    // History is advisory. A missing or unavailable audit must not affect health.
+    if let Ok(counts) = mcp::host_failures_7d(&state.join("audit.sqlite")) {
+        report["host_failures_7d"] = counts;
+    }
     report
 }
 
@@ -761,6 +765,15 @@ pub fn describe_doctor(report: &Value) -> String {
             if let Some(line) = hint.as_str() {
                 text.push_str(&format!("Fix: {line}\n"));
             }
+        }
+    }
+    if let Some(counts) = report["host_failures_7d"]
+        .as_object()
+        .filter(|c| !c.is_empty())
+    {
+        text.push_str("\nHost calls that failed or were refused in the last seven days\n");
+        for (category, count) in counts {
+            text.push_str(&format!("  {category}  {count}\n"));
         }
     }
     text.trim_end().to_owned()

@@ -9,11 +9,11 @@ import {CuaMotion,DesktopVisual,chromeNotice} from './cua-pointer.mjs';
 import {createInterface} from 'node:readline';
 import {profile} from './profile.mjs';
 import path from 'node:path';
-import {dispatch,currentTurn,taskScope,installed,bindThread,threadField,begin,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
+import {driverFailure,recordFailure,dispatch,currentTurn,taskScope,installed,bindThread,threadField,begin,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
 const pauseTool={name:'pause_control',description:'Pause this thread\'s desktop and Chrome control in Keebzy when the owner asks in chat to pause or stop. Pass all:true only when the owner asks to pause or stop everyone. Sets the same hold as the Keebzy desk Pause button.',inputSchema:{type:'object',properties:{all:{type:'boolean'},t3ThreadId:threadField},additionalProperties:false}};
 const resumeTool={name:'resume_control',description:'Clear an active Keebzy Pause/Stop/Esc hold ONLY when the owner explicitly directs you in a new chat message to resume or take back control. Never call on your own in the same turn as a Pause or Stop. Follow with a fresh list_windows before acting.',inputSchema:{type:'object',properties:{t3ThreadId:threadField},additionalProperties:false}};
 let audit;
-function record(c,outcome){
+function record(c,outcome,reason){
  if(route!=='Cua')return;
  if(!audit){
   audit=new DatabaseSync(path.join(profile.state,'desktop-audit.sqlite'),{timeout:3000});
@@ -23,6 +23,10 @@ function record(c,outcome){
   c.auditId=randomUUID();
   audit.prepare("INSERT INTO desktop_calls VALUES(?,datetime('now'),?,?,?)").run(c.auditId,process.env.T3CODE_THREAD_ID??null,/^[a-z_]{1,64}$/.test(c.name)?c.name:'unknown',outcome);
  }else if(c.auditId)audit.prepare("UPDATE desktop_calls SET outcome=? WHERE id=?").run(outcome,c.auditId);
+ if(outcome==='failed'||outcome==='refused'){
+  // Supplemental diagnostics must never change delivery or cancellation.
+  try{recordFailure(audit,c.auditId,reason)}catch{}
+ }
 }
 const root=profile?.controller;
 if(process.argv[2]!=='Cua')throw Error('Select Cua explicitly');
@@ -101,7 +105,7 @@ async function cancel(id,message){
  if(!c||c.cancelled)return;
  c.cancelled=true;
  invalidate();
- try{record(c,'failed')}catch{}
+ try{record(c,'failed',message)}catch{}
  c.pointer?.stop();
  activity.clear();
  const requestId=c.movement||(c.sent&&!c.returned?id:null);
@@ -228,7 +232,7 @@ async function request(msg,owner){
  const c={sent:false,name,args:params,meta:msg.params._meta};
  // A separate audit row keeps the in-flight lease and its outcome intact.
  if(route==='Cua'&&name!=='pause_control'&&(outstanding.size||plan&&owner!==plan)){
-  try{record(c,'refused')}catch{return error(msg.id,'Desktop audit unavailable. No input sent.')}
+  try{record(c,'refused','input_busy')}catch{return error(msg.id,'Desktop audit unavailable. No input sent.')}
   return error(msg.id,'Desktop operation in progress. No input sent. Wait for the current result.');
  }
  if(route==='Cua'&&name==='pause_control'){
@@ -398,7 +402,8 @@ async function response(msg){
   if(msg.result)msg.result._meta={...msg.result._meta,'keebzy.dev/mode':c.lease.options.mode,'keebzy.dev/source':c.lease.options.modeSource};
   if(!ok||c.lease.input||c.name==='end_session'||c.name==='start_session')invalidate();
   else if(['get_window_state','get_desktop_state'].includes(c.name))observations.set(c.args.session??'',performance.now());
-  record(c,ok?'ok':'failed');
+  const failure=driverFailure(msg);
+  record(c,failure===null?'ok':'failed',failure);
   outstanding.delete(msg.id);
   if(c.expanded&&Array.isArray(msg.result?.content)){
    msg.result.content.push({type:'text',text:c.finalClick?'Keebzy completed the movement path and rechecked the destination. Driver counts describe the final click.':'Keebzy interpolated '+c.expanded+' requested pointer destinations. Driver counts include intermediate moves.'});

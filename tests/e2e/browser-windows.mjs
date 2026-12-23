@@ -375,6 +375,9 @@ try {
     const {pageId,after}=await agent.ok('new_page',{url:site+'/long',atLoad:true});
     assert.equal(after.controls.length,150);
     assert.equal(after.controlsTruncated,true);
+    const late=await agent.ok('wait_for',{pageId,control:'Item 332',role:'button'});
+    assert.equal(late.match,'unique');
+    assert.deepEqual(late.controls.map(c=>c.name),['Item 332']);
     const nav=await agent.ok('navigate_page',{pageId,url:site+'/multi?load',atLoad:true});
     const uid=(view,name)=>view.controls.find(c=>c.name===name).uid;
     const stale=uid(nav.after,'Apply');

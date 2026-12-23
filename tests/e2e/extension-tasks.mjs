@@ -474,6 +474,28 @@ async function captureRecovery() {
   assert.equal((await tool(23,'screenshot')).error.code,'capture_too_large');
   assert.ok((await tool(23,'snapshot')).result);
   env.setTimeout=setTimeout;
+  // The browser shares its visible-frame quota across the whole extension.
+  chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND=2;
+  const frames=[];
+  chrome.tabs.captureVisibleTab=async()=>{
+    const now=performance.now();
+    assert.ok(frames.filter(t=>now-t<1000).length<2,'visible capture quota exceeded');
+    frames.push(now);
+    return 'data:image/png;base64,new';
+  };
+  for(let i=0;i<3;i++){
+    const shot=await tool(23,'screenshot');
+    assert.equal(shot.result?.image,'new',JSON.stringify(shot.error));
+  }
+  assert.equal(frames.length,3);
+  assert.equal((await tool(23,'screenshot')).result.image,'new');
+  const queued=tool(23,'screenshot');
+  await wait(100);
+  chrome.tabs.get=async id=>({...await get(id),active:false});
+  assert.equal((await queued).error?.code,'target_changed');
+  assert.equal(frames.length,4);
+  assert.equal(listeners+attached,0);
+  delete chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
   chrome.tabs.get=get;
   chrome.tabs.onUpdated=event;
   env.revoke('p23',true);
@@ -510,6 +532,51 @@ async function openingObservation(){
     env.revoke('p'+id,true);
   }
 }
+async function waitCoverage(){
+  const id=60,p=await fixture(id,0);
+  await p.evaluate(()=>{
+    document.body.innerHTML=Array.from({length:340},(_,i)=>'<button>Item '+i+'</button>').join('')+
+      '<button>Item 0</button><button>ITEM 332</button><button disabled>Blocked</button>';
+  });
+  const find=(control,extra={})=>tool(id,'wait',{control,role:'button',timeout:450,...extra},'autopilot');
+  const hit=await find('Item 332');
+  assert.equal(hit.result?.controls?.[0]?.name,'Item 332',JSON.stringify(hit.error));
+  assert.equal(hit.result.controls.length,1);
+  assert.equal((await find('Item 0')).error?.code,'ambiguous_target');
+  assert.equal((await find('Blocked')).error?.code,'condition_timeout');
+  assert.equal((await find('Item 332',{role:'link'})).error?.code,'condition_timeout');
+  const execute=chrome.scripting.executeScript,get=chrome.tabs.get;
+  try{
+    chrome.scripting.executeScript=async req=>{
+      const output=await execute(req);
+      if(req.args[0].waitControl)chrome.tabs.get=async tab=>({...await get(tab),windowId:2});
+      return output;
+    };
+    assert.equal((await find('Item 332')).error?.code,'target_changed');
+  }finally{chrome.scripting.executeScript=execute;chrome.tabs.get=get}
+  await p.evaluate(()=>document.body.innerHTML='<button>Start</button>'+'<i></i>'.repeat(4001));
+  assert.equal((await find('Start')).error?.code,'incomplete_observation');
+  assert.deepEqual(await p.evaluate(()=>writes),[]);
+  env.revoke('p'+id,true);
+}
+async function suspendedWake(){
+  const id=59,p=await fixture(id,0),execute=chrome.scripting.executeScript;
+  let wakes=0;
+  chrome.scripting.executeScript=async req=>{
+    if(req.args[0].kind==='wake'){wakes++;return new Promise(()=>{})}
+    return execute(req);
+  };
+  try{
+    const result=await Promise.race([tool(id,'wait',{text:'not present',timeout:650},'autopilot'),wait(2000).then(()=>null)]);
+    assert.equal(result?.error?.code,'condition_timeout','a frozen observer must not strand the tab');
+    assert.equal(wakes,1);
+    assert.ok((await tool(id,'snapshot')).result);
+    assert.deepEqual(await p.evaluate(()=>writes),[]);
+  }finally{
+    chrome.scripting.executeScript=execute;
+    env.revoke('p'+id,true);
+  }
+}
 async function suspendedReadback(){
   // A submitted document can freeze in the back/forward cache before its
   // quiet timer resolves. Hold only the passive read, never the input.
@@ -543,6 +610,8 @@ async function suspendedReadback(){
   }
 }
 try {
+  await suspendedWake();
+  await waitCoverage();
   await openingObservation();
   await suspendedReadback();
   await captureRecovery();

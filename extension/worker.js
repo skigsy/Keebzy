@@ -33,6 +33,7 @@ const checks = new Map();
 const agentInk = { blue:'#5ca1ff', purple:'#b689ff', cyan:'#2bd8ee', green:'#3fe0a3', orange:'#ff9855', pink:'#ff78bb', yellow:'#ffd25c', red:'#ff6c72' };
 const GROUP_COLORS = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
 const capturing = new Set();
+const visibleFrames = [];
 const CAPTURE_TIMEOUT_MS = 4000;
 const MAX_NATIVE_BYTES = 4 * 1024 * 1024;
 const colors = new Map();
@@ -690,6 +691,26 @@ function invalidateOthers(pageId, session) {
   for (const other of peers.values()) if (other !== session) other.snapshots.delete(pageId);
 }
 
+// Chrome limits visible captures across windows. Wait before dispatch,
+// recheck the target after waiting and never retry a frame request.
+async function visibleFrame(tab,call,verify) {
+  const limit=chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
+  const start=performance.now();
+  for(;;){
+    await verify();
+    current(call);
+    if(!Number.isSafeInteger(limit)||limit<1)break;
+    const now=performance.now();
+    while(visibleFrames.length&&visibleFrames[0]<=now-1010)visibleFrames.shift();
+    if(visibleFrames.length<limit){visibleFrames.push(now);break}
+    const delay=visibleFrames[0]+1010-now;
+    if(now+delay-start>1500)throw fail('capture_busy','Visible capture quota busy. No frame requested.');
+    await sleep(delay);
+    current(call);
+  }
+  return readFrame(call,()=>chrome.tabs.captureVisibleTab(tab.windowId,{format:'png'}));
+}
+
 // Chrome can leave a frame request pending while the display is asleep or
 // the window is occluded. Only race pixel reads, never input. A late frame
 // has no continuation that can publish it or release another call's lock.
@@ -911,6 +932,21 @@ async function waitLoad(pageId, timeout = 10000) {
   } finally { clearTimeout(timer); chrome.tabs.onUpdated.removeListener(onUpdated); }
 }
 
+// A frozen document may never run its timer. Race only the passive hint,
+// then poll from the worker without accumulating more observers in that tab.
+async function waitForChange(pageId,call,remaining) {
+  const ms=Math.min(remaining,250);
+  if(call.observerStalled)return sleep(ms);
+  let timer;
+  try {
+    const woke=await Promise.race([
+      page(pageId,{kind:'wake',ms}).then(()=>true),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve(false),Math.min(remaining,ms+75))})
+    ]);
+    if(!woke)call.observerStalled=true;
+  } finally { clearTimeout(timer); }
+}
+
 // Limit the sequence to a single document and hold the ordinary tab lock.
 // An observer can wake the verifier. Only an exact, unambiguous read can advance it.
 async function verified({pageId,first,steps},call) {
@@ -965,7 +1001,7 @@ async function verified({pageId,first,steps},call) {
         }
         const remaining=end-performance.now();
         if(remaining<=0)return stop('condition_timeout');
-        await page(pageId,{kind:'wake',ms:Math.min(remaining,240)});
+        await waitForChange(pageId,call,remaining);
       }
       completed++;uncertain=false;call.done=completed;call.dispatching=false;
       call.progress({completed,uncertain:false});
@@ -1027,20 +1063,32 @@ const methods = {
     for(;;){
       current(call);
       const tab=await target(pageId,call);
-      if(tab.url!==initial.url||tab.pendingUrl)throw fail('target_changed');
-      const view=await page(pageId,{kind:'snapshot',limit:300,textLimit:20000});
+      if(tab.url!==initial.url||tab.windowId!==initial.windowId||tab.pendingUrl)throw fail('target_changed');
+      let view=await page(pageId,{kind:'snapshot',waitingForControl:!!control,limit:300,textLimit:20000});
       current(call);
+      // A paginated list cannot establish uniqueness, even for a match on
+      // the first page. Search the bounded inventory with wait's exact case.
+      if(control&&view.controlsTruncated){
+        view=await page(pageId,{kind:'snapshot',waitControl:control,controlRole:role});
+        current(call);
+      }
+      const now=await target(pageId,call);
+      current(call);
+      if(now.url!==initial.url||now.windowId!==initial.windowId||now.pendingUrl||view.route!==initial.url)
+        throw fail('target_changed');
+      if(view.match==='ambiguous')throw fail('ambiguous_target');
+      if(view.match==='incomplete')throw fail('incomplete_observation','Cannot verify a unique control in this document.');
       catalogView(view,call.session,pageId);
-      await reconcile(call,pageId);
+      if(!view.match)await reconcile(call,pageId);
       const hits=control?view.controls.filter(c=>c.name===control&&(!role||c.role===role)):[];
       if(hits.length>1)throw fail('ambiguous_target');
       if(text?view.text.includes(text):hits.length===1&&!hits[0].disabled&&!view.controlsTruncated){
         call.session.snapshots.set(pageId,remember(view));
-        return {...await info(tab,call.session),...view};
+        return {...await info(now,call.session),...view};
       }
       const left=timeout-(performance.now()-start);
       if(left<=0)throw fail('condition_timeout');
-      await page(pageId,{kind:'wake',ms:Math.min(left,350)});
+      await waitForChange(pageId,call,left);
     }
   },
   async append({pageId,uid,text},call){
@@ -1250,9 +1298,7 @@ const methods = {
     chrome.tabs.onActivated.addListener(switchTab);
     chrome.tabs.onUpdated.addListener(navigate);
     try {
-      await verify();
-      current(call);
-      const data = await readFrame(call, () => chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }));
+      const data = await visibleFrame(tab,call,verify);
       await verify();
       if (changed) throw fail('target_changed');
       return { pageId, url: tab.url, title: tab.title, image: data.slice(data.indexOf(',') + 1) };
@@ -2056,11 +2102,13 @@ function pageAction(a) {
         }
       }
     }
+    if(a.waitingForControl&&(incomplete||scopes.length>=200))
+      return {match:'incomplete',route:location.href};
     const offset = Math.max(0, Number(a.offset) || 0);
     const limit = Math.max(1, Math.min(300, Number(a.limit) || 300));
     const controls = [], inventory=[];
-    const query = a.controlQuery?.trim().toLowerCase();
-    const requiredRole = a.controlRole?.trim().toLowerCase();
+    const query = a.waitControl || a.controlQuery?.trim().toLowerCase();
+    const requiredRole = a.waitControl ? a.controlRole : a.controlRole?.trim().toLowerCase();
     let index = 0, more = false, inspected = 0;
     outer: for (const scope of scopes) {
       let matches = [];
@@ -2069,9 +2117,9 @@ function pageAction(a) {
         if (query && ++inspected > 4000) { incomplete = true; break outer; }
         if (!visible(el)) continue;
         if (query) {
-          if (requiredRole && role(el).toLowerCase() !== requiredRole) continue;
-          const name = label(el).toLowerCase();
-          if (a.controlExact ? name !== query : !name.includes(query)) continue;
+          if (requiredRole && (a.waitControl ? role(el) : role(el).toLowerCase()) !== requiredRole) continue;
+          const name = a.waitControl ? label(el) : label(el).toLowerCase();
+          if ((a.waitControl || a.controlExact) ? name !== query : !name.includes(query)) continue;
           if (controls.length) { more = true; break outer; }
         }
         if (index >= offset && controls.length >= limit) { more = true; break outer; }
@@ -2103,6 +2151,7 @@ function pageAction(a) {
         index++;
       }
     }
+    if(a.waitingForControl&&incomplete)return {match:'incomplete',route:location.href};
     if (query) {
       const match = more ? 'ambiguous' : incomplete || scopes.length >= 200 ? 'incomplete' :
         controls.length ? 'unique' : 'missing';

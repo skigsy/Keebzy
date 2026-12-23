@@ -60,7 +60,44 @@ for(const change of [{trial:true},{version:'0.82.1'},{controller:js},
   assert.throws(()=>readProfile(config));
 }
 save({});
-const {classify,bindThread,begin,taskScope,dispatch,WindowBindings}=await load('desk');
+const {classify,bindThread,begin,taskScope,dispatch,WindowBindings,check}=await load('desk');
+// Keep the existing five-column layout readable and writable across rollback.
+{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {recordFailure,driverFailure}=await load('desk');
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE desktop_calls(id TEXT PRIMARY KEY,started TEXT,thread TEXT,tool TEXT,outcome TEXT)');
+  const add=db.prepare("INSERT INTO desktop_calls VALUES(?,datetime('now'),NULL,'list_windows','failed')");
+  add.run('prior');
+  const secret='PRIVATE_WINDOW https://private.invalid';
+  assert.equal(driverFailure({result:{structuredContent:{ok:true},content:[{text:secret}]}}),null);
+  let n=0;
+  for(const [message,expected] of [
+    [driverFailure({result:{structuredContent:{ok:false,error:{code:'target_changed',message:secret}}}}),'target_changed'],
+    [driverFailure({result:{isError:true,content:[{text:'background_unavailable: '+secret}]}}),'delivery'],
+    [driverFailure({error:{code:-32600,message:secret}}),'other'],
+    ['Keebzy sensitive_desktop. '+secret,'privacy'],['Keebzy target_changed. '+secret,'target_changed'],
+    ['Keebzy stopped. '+secret,'stopped'],['Keebzy approval_dismissed. '+secret,'approval'],
+    ['Keebzy input_busy. '+secret,'busy'],['Keebzy unattributed_source. '+secret,'access'],
+    ['background_unavailable','delivery'],['request_cancelled','cancelled'],
+    [secret+' sensitive_desktop','other'],['Keebzy sensitive_desktop_extra. '+secret,'other'],[null,'other']
+  ]){
+    const id=String(++n);add.run(id);
+    recordFailure(db,id,message);
+    const row=db.prepare('SELECT * FROM desktop_failures WHERE call_id=?').get(id);
+    assert.deepEqual({...row},{call_id:id,category:expected});
+  }
+  add.run('older-writer');
+  assert.equal(db.prepare('SELECT count(*) n FROM desktop_failures').get().n,n);
+  db.exec("DELETE FROM desktop_calls WHERE id='1'");
+  assert.equal(db.prepare('SELECT count(*) n FROM desktop_failures').get().n,n-1);
+  db.close();
+}
+assert.throws(()=>check({result:'sensitive_desktop'}),error=>{
+  assert.match(error.message,/sensitive_desktop.*protected or unidentified window.*Do not retry or change drivers/);
+  assert.doesNotMatch(error.message,/1Password/i);
+  return true;
+});
 const window={window_id:1,pid:8,session:'verified',tree_format:'elements'};
 const button={role:'Button',element_index:2,label:'Send',frame:{x:30,y:40,width:40,height:22},enabled:true,element_token:'control'};
 const recipient={role:'Edit',element_index:1,label:'To',value:'one',element_token:'address'};

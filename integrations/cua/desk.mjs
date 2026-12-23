@@ -218,6 +218,47 @@ export async function dispatch(data){
  }catch{}
  return {result:'control_offline'};
 }
+// Persist only a fixed label. The driver can return arbitrary strings, including
+// UI text. Never use the caller's message or a parsed prefix as the category.
+export function driverFailure(msg){
+ const data=msg.result?.structuredContent;
+ if(!msg.error&&!msg.result?.isError&&data?.ok!==false)return null;
+ const error=data?.error??msg.error;
+ const code=error?.code??data?.reason;
+ if(typeof code==='string')return code;
+ if(typeof error==='string')return error;
+ return msg.result?.content?.[0]?.text??'other';
+}
+function failureCategory(reason){
+ const code=typeof reason==='string' ? /^(?:Keebzy )?([a-z_]+)[.:] /.exec(reason)?.[1]??reason : '';
+ switch(code){
+  case 'sensitive_desktop':case 'protected_window':case 'blocked_target':return 'privacy';
+  case 'input_busy':case 'peer_control':return 'busy';
+  case 'stopped':case 'mode_changed':case 'withdrawn':return 'stopped';
+  case 'approval_required':case 'approval_dismissed':case 'approval_pending':case 'approval_timeout':case 'owner_declined':return 'approval';
+  case 'access_denied':case 'permission_revoked':case 'identity_unavailable':case 'unattributed_source':
+  case 'Keebzy Passenger is read-only. Inspect existing windows, report findings, and do not attempt input.':return 'access';
+  case 'target_changed':case 'foreground_changed':return 'target_changed';
+  case 'stale_element':case 'observe_first':case 'stale_window_observation':
+  case 'Observe the target in this session first. Nothing sent.':return 'observation';
+  case 'control_offline':case 'control_unavailable':case 'Driver exited. Never replay.':
+  case 'Controller upgrade required. No input sent.':
+  case 'Keebzy adapter changed. Reconnect and verify previous effects before any input.':return 'connection';
+  case 'background_unavailable':return 'delivery';
+  case 'expired':case 'timeout':case 'Plan expired. Never replay.':return 'timeout';
+  case 'request_cancelled':case 'Caller cancelled. Do not retry.':case 'Client closed. Never replay.':return 'cancelled';
+  case 'interrupted':case 'Interrupted. Never replay.':return 'interrupted';
+  default:return 'other';
+ }
+}
+
+export function recordFailure(db,id,reason){
+ // Older adapters insert five positional values into desktop_calls. Leave that
+ // table intact so old sessions and rollback keep working.
+ db.exec('CREATE TABLE IF NOT EXISTS desktop_failures(call_id TEXT PRIMARY KEY REFERENCES desktop_calls(id) ON DELETE CASCADE,category TEXT NOT NULL)');
+ db.prepare('INSERT INTO desktop_failures(call_id,category) VALUES(?,?)').run(id,failureCategory(reason));
+}
+
 export function check(reply){
  if(!reply||!['show','ok'].includes(reply.result)){
   const reason=stops.has(reply?.result)?reply.result:'control_unavailable';
@@ -226,7 +267,7 @@ export function check(reply){
   if(reason==='passenger')throw Error('Keebzy Passenger is read-only. Inspect existing windows, report findings, and do not attempt input.');
   if(reason==='stale_adapter')throw Error('Keebzy adapter changed. Reconnect and verify previous effects before any input.');
   if(reason==='sensitive_desktop')
-   throw Error('Keebzy sensitive_desktop. Full desktop image withheld because 1Password may be visible. Stop this capture. Do not retry or change drivers.');
+   throw Error('Keebzy sensitive_desktop. Full desktop image withheld because a protected or unidentified window may be visible. Stop this capture. Do not retry or change drivers.');
   if(reason==='identity_unavailable')
    throw Error('Keebzy identity_unavailable. Windows could not verify the executable for this window. No input sent. Stop this control session and report the access failure.');
   if(reason==='input_busy')

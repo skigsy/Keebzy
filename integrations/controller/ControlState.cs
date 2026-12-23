@@ -666,7 +666,7 @@ internal sealed class ControlState {
     }
     [DllImport("user32.dll")] internal static extern int GetWindowThreadProcessId(IntPtr h,out int pid);
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
-    // Full-display capture can include an unrelated 1Password window even
+    // Full-display capture can include an unrelated protected window even
     // when a browser handoff is bound to the right tab. Never read window text.
     delegate bool VisitWindow(IntPtr window,IntPtr context);
     [DllImport("user32.dll")] static extern bool EnumWindows(VisitWindow callback,IntPtr context);

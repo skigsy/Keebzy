@@ -1,6 +1,121 @@
 //! Per-conversation hints, never an authorization decision. No target, text,
-//! arguments, client-supplied model IDs, tokens or errors are persisted.
+//! arguments, client-supplied model IDs, tokens or raw errors are persisted.
 use super::{json, Duration, Instant, Root, Value};
+
+// Only literals can leave this function. Never store an error prefix, even
+// when it looks like a code. Clients and web pages can supply arbitrary text.
+fn failure_category(outcome: &Result<Value, String>, cancelled: bool) -> &'static str {
+    if cancelled {
+        return "cancelled";
+    }
+    let reason = match outcome {
+        Ok(value) => value["reason"].as_str().unwrap_or_default(),
+        Err(error) => error.as_str(),
+    };
+    let code = reason
+        .split_once(": ")
+        .or_else(|| reason.split_once(". "))
+        .map_or(reason, |(code, _)| code);
+    match code {
+        "request_cancelled" => "cancelled",
+        "stopped" | "control_changed" | "session_suspended" | "mode_changed" => "stopped",
+        "condition_timeout"
+        | "deadline"
+        | "deadline_before_input"
+        | "load_timeout"
+        | "reload_timeout"
+        | "timeout" => "timeout",
+        "busy" | "tab_busy" | "item_busy" | "input_busy" | "peer_control" => "busy",
+        "observe_first"
+        | "observe_windows_first"
+        | "stale_uid"
+        | "stale_element"
+        | "page_unavailable"
+        | "incomplete_observation"
+        | "incomplete_or_changed_document" => "observation",
+        "ambiguous_target" | "ambiguous_activation" => "ambiguous",
+        "target_changed"
+        | "no_page"
+        | "scope_changed"
+        | "stale_target"
+        | "navigation"
+        | "verified_target_changed"
+        | "foreground_changed" => "target_changed",
+        "capture_busy"
+        | "capture_timeout"
+        | "capture_unavailable"
+        | "capture_too_large"
+        | "background_tab" => "capture",
+        "sensitive_desktop" | "protected_window" | "blocked_target" => "privacy",
+        "passenger_read_only"
+        | "access_denied"
+        | "site_permission_required"
+        | "permission_revoked"
+        | "site_blocked"
+        | "missing_session_identity"
+        | "unattributed_source"
+        | "not_owned"
+        | "identity_unavailable" => "access",
+        "approval_timeout"
+        | "approval_dismissed"
+        | "approval_required"
+        | "approval_unavailable"
+        | "owner_declined" => "approval",
+        "control_offline" | "controller_unavailable" | "peer_unavailable" | "not_paired" => {
+            "connection"
+        }
+        "invalid_arguments" | "bad_url" | "invalid_key" | "invalid_project" | "duplicate_page"
+        | "unsupported_action" | "unsupported_page" => "invalid_request",
+        "uncertain_input"
+        | "open_uncertain"
+        | "clipboard_uncertain"
+        | "dispatch_uncertain"
+        | "invoke_uncertain" => "uncertain",
+        _ => match reason {
+            super::STOPPED | super::STOPPED_DURING => "stopped",
+            super::OFFLINE | super::RECONNECTING => "connection",
+            super::OBSERVE_FIRST => "observation",
+            super::UNCERTAIN => "uncertain",
+            super::OWNER_DECLINED => "approval",
+            _ if outcome.as_ref().is_ok_and(|v| v["uncertain"] == true) => "uncertain",
+            _ => "other",
+        },
+    }
+}
+
+// A previous version may have written only the success flag. Never treat
+// stored strings as report keys without independently checking them.
+pub(crate) fn host_failures_7d(path: &std::path::Path) -> rusqlite::Result<Value> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    let mut query = db.prepare(
+        "SELECT json_extract(outcome,'$.failure_category'),count(*)
+         FROM events WHERE process='metrics' AND event='selection'
+         AND ms BETWEEN ?1 AND ?2
+         AND CASE WHEN json_valid(outcome) THEN json_type(outcome,'$.success')='false' ELSE 0 END
+         GROUP BY 1",
+    )?;
+    let now = crate::state::now_ms() as i64;
+    let mut rows = query.query([now - 7 * 86_400_000, now])?;
+    let mut counts = json!({});
+    while let Some(row) = rows.next()? {
+        let category = match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Null => "uncategorized",
+            rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(
+                    name @ ("cancelled" | "stopped" | "timeout" | "busy" | "observation"
+                    | "ambiguous" | "target_changed" | "capture" | "privacy" | "access"
+                    | "approval" | "connection" | "invalid_request" | "uncertain" | "other"),
+                ) => name,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        counts[category] = json!(row.get::<_, i64>(1)?);
+    }
+    Ok(counts)
+}
 
 #[derive(Default)]
 pub(super) struct Lane {
@@ -49,7 +164,7 @@ impl Lane {
                     && v["uncertain"] != true
                     && (tool != "run_verified" || v["ok"] == true)
             });
-        let summary = json!({
+        let mut summary = json!({
             "tool":tool,"ms":elapsed.as_millis() as u64,
             "result_bytes":match outcome{Ok(v)=>v.to_string().len(),Err(e)=>e.len()},
             "success":success,"cancelled":cancelled,
@@ -57,6 +172,9 @@ impl Lane {
             "form_candidate":form_candidate,"batch":batch,"sequence_candidate":sequence_candidate,
             "plan":plan,"snapshot_candidate":redundant,"finish":tool=="presence_finish"&&success
         });
+        if !success {
+            summary["failure_category"] = Value::from(failure_category(outcome, cancelled));
+        }
         let _ = root.audit("metrics", client, "selection", &summary.to_string());
         *self = Self::default();
         if !success {
@@ -89,6 +207,142 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_failure_categories_are_closed_and_do_not_persist_details() {
+        let root = Root(std::env::temp_dir().join(crate::state::random_hex(16)));
+        std::fs::create_dir_all(root.state("")).unwrap();
+        let mut lane = Lane::default();
+        let private = "PRIVATE_WINDOW_https://private.invalid/?key=PRIVATE_TOKEN";
+        let mut counts = std::collections::BTreeMap::new();
+        let args = json!({"pageId":987654321, "text":private, "uid":private});
+        for (result, cancelled, expected) in [
+            (
+                Err(format!("condition_timeout: {private}")),
+                false,
+                Some("timeout"),
+            ),
+            (
+                Err(format!("sensitive_desktop. {private}")),
+                false,
+                Some("privacy"),
+            ),
+            (
+                Err(format!("stale_uid: {private}")),
+                false,
+                Some("observation"),
+            ),
+            (Err(format!("tab_busy: {private}")), false, Some("busy")),
+            (
+                Err(format!("capture_timeout: {private}")),
+                false,
+                Some("capture"),
+            ),
+            (
+                Err(format!("approval_timeout: {private}")),
+                false,
+                Some("approval"),
+            ),
+            (
+                Err(format!("invalid_arguments: {private}")),
+                false,
+                Some("invalid_request"),
+            ),
+            (
+                Err(super::super::STOPPED_DURING.into()),
+                false,
+                Some("stopped"),
+            ),
+            (Err(super::super::OFFLINE.into()), false, Some("connection")),
+            (
+                Err(super::super::explain(
+                    &json!({"code":"owner_declined","message":private}),
+                )),
+                false,
+                Some("approval"),
+            ),
+            (
+                Err(super::super::explain(
+                    &json!({"code":"target_changed","message":private}),
+                )),
+                false,
+                Some("target_changed"),
+            ),
+            (
+                Err(super::super::explain(&json!({"code":"access_denied"}))),
+                false,
+                Some("access"),
+            ),
+            (Err("invoke_uncertain".into()), false, Some("uncertain")),
+            (
+                Err(super::super::OBSERVE_FIRST.into()),
+                false,
+                Some("observation"),
+            ),
+            (
+                Err(super::super::UNCERTAIN.into()),
+                false,
+                Some("uncertain"),
+            ),
+            (Err(format!("stale_uid_{private}")), false, Some("other")),
+            (
+                Err(format!("{private} condition_timeout")),
+                false,
+                Some("other"),
+            ),
+            (
+                Ok(json!({"ok":false,"reason":"ambiguous_target","detail":private})),
+                false,
+                Some("ambiguous"),
+            ),
+            (
+                Ok(json!({"ok":false,"reason":private,"uncertain":true})),
+                false,
+                Some("uncertain"),
+            ),
+            (
+                Ok(json!({"ok":false,"reason":{"text":private}})),
+                false,
+                Some("other"),
+            ),
+            (
+                Ok(json!({"ok":true,"reason":private})),
+                true,
+                Some("cancelled"),
+            ),
+            (Ok(json!({"ok":true,"reason":private})), false, None),
+        ] {
+            lane.record(
+                &root,
+                private,
+                "run_verified",
+                &args,
+                &result,
+                Duration::ZERO,
+                cancelled,
+            );
+            let db = rusqlite::Connection::open(root.state("audit.sqlite")).unwrap();
+            let row: String = db
+                .query_row(
+                    "SELECT outcome FROM events ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: Value = serde_json::from_str(&row).unwrap();
+            assert_eq!(parsed["failure_category"].as_str(), expected);
+            if let Some(category) = expected {
+                *counts.entry(category).or_insert(0) += 1;
+            }
+            assert_eq!(parsed["success"], expected.is_none());
+            assert!(
+                !row.contains("PRIVATE")
+                    && !row.contains("987654321")
+                    && !row.contains("private.invalid")
+            );
+        }
+        let report = host_failures_7d(&root.state("audit.sqlite")).unwrap();
+        assert_eq!(report, json!(counts));
+    }
     #[test]
     fn selection_metadata_excludes_content() {
         let root = Root(std::env::temp_dir().join(crate::state::random_hex(16)));
