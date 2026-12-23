@@ -320,6 +320,14 @@ export class DesktopVisual {
   clearTimeout(this.recover);
   if(child&&child.exitCode===null)child.kill();
  }
+ // Overlap cold .NET startup with the driver handshake. Until start() sends a
+ // command, the renderer only receives heartbeats and draws nothing.
+ warm(gate){
+  if(this.child||this.recover||this.recovery||gate?.result!=='ok'||gate.busy||gate.scopedPause!==false||
+     !gate.modeKey||!gate.modeIntegration||!['autopilot','copilot'].includes(gate.mode))return;
+  this.until=Date.now()+2000;
+  this.startRenderer();
+ }
  startRenderer(){
   if(this.blocked&&existsSync(this.blocked))throw Error('Desktop presence is down after repeated renderer failures. Check the configured recovery service.');
   const child=this.child=spawn(path.join(this.root,'T3CuaDesktop.exe'),[],{windowsHide:true,stdio:['pipe','pipe','ignore']});

@@ -833,24 +833,42 @@ async function act(pageId, call, action, glide = 160) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Reuse a freshly checked tab only within this call. The snapshot still checks
+// the live route, window and permissions again after reading the document.
+async function loaded(pageId, call, options) {
+  const tab = await target(pageId,call);
+  if (options.controlQuery || options.atLoad) {
+    const details = await info(tab,call.session);
+    return after(pageId, call, details, {tab, details, options});
+  }
+  await notice(pageId,call);
+  return after(pageId, call, await info(await target(pageId,call), call.session));
+}
+
 // Return the page as the action left it, so the agent needs no extra round
 // trip to verify. Wait for navigation or for the DOM to go quiet first.
 const AFTER = { limit: 150, textLimit: 4000 };
-async function after(pageId, call, result, {controlQuery, controlExact, controlRole, atLoad} = {}) {
+async function after(pageId, call, result, arrival) {
   try {
     current(call);
-    // Navigation already awaited Chrome's completion. Retain normal snapshot limits.
-    if (controlQuery || atLoad) {
-      const view = await methods.snapshot({pageId, ...AFTER, controlQuery, controlExact, controlRole, atLoad:true}, call);
-      if (view.url !== result.url || view.windowId !== result.windowId) {
-        call.session.snapshots.delete(pageId);
-        throw fail('target_changed');
-      }
+    if (arrival) {
+      const view = await methods.snapshot({pageId, ...AFTER, ...arrival.options, atLoad:true}, call, arrival);
       return { ...result, after: view };
     }
     const tab = await chrome.tabs.get(pageId);
     if (tab.status === 'loading' || tab.pendingUrl) await waitLoad(pageId, 10000);
-    else await page(pageId, { kind: 'settle', quiet: 200, max: 2500, afterText:call.afterText }).catch(() => sleep(250));
+    else {
+      // A navigation can freeze the old document, including its quiet timer.
+      // Bound only this passive wait in the worker. Never race or repeat input.
+      let timer;
+      try {
+        await Promise.race([
+          page(pageId, { kind: 'settle', quiet: 200, max: 2500, afterText:call.afterText }).catch(() => sleep(250)),
+          new Promise(resolve => { timer = setTimeout(resolve, 2750); }),
+        ]);
+      } finally { clearTimeout(timer); }
+      current(call);
+    }
     const now = await chrome.tabs.get(pageId);
     if (now.status === 'loading') await waitLoad(pageId, 10000);
     current(call);
@@ -1096,8 +1114,7 @@ const methods = {
     current(call);
     await target(id,call);
     await group(id, call,title);
-    if (!controlQuery && !atLoad) await notice(id, call); // Immediate snapshots show their own notice.
-    return after(id, call, await info(await target(id,call), call.session), {controlQuery, controlExact, controlRole, atLoad});
+    return loaded(id, call, {controlQuery, controlExact, controlRole, atLoad});
   },
   async navigate({ pageId, url, controlQuery, controlExact, controlRole, atLoad }, call) {
     const href = web(url);
@@ -1114,12 +1131,10 @@ const methods = {
     await checkSite(call,href);
     current(call);
     await load(() => chrome.tabs.update(pageId, { url: href }));
-    await target(pageId,call);
-    if (!controlQuery && !atLoad) await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId,call), call.session), {controlQuery, controlExact, controlRole, atLoad});
+    return loaded(pageId, call, {controlQuery, controlExact, controlRole, atLoad});
   },
-  async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, controlExact, controlRole, atLoad }, call) {
-    const tab = await target(pageId,call);
+  async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, controlExact, controlRole, atLoad }, call, arrival) {
+    const tab = arrival?.tab ?? await target(pageId,call);
     await notice(pageId, call);
     const snapshot = await page(pageId, { kind: 'snapshot', controlQuery, controlExact, controlRole, offset: offset || 0, limit: limit || 300, textOffset: textOffset || 0, textLimit: textLimit || 6000 });
     current(call);
@@ -1135,7 +1150,7 @@ const methods = {
     if (!controlQuery && !atLoad && !call.afterText) await reconcile(call,pageId);
     if (controlQuery && snapshot.match !== 'unique') call.session.snapshots.delete(pageId);
     else call.session.snapshots.set(pageId, remember(snapshot));
-    return { ...(await info(tab, call.session)), ...snapshot };
+    return { ...(arrival?.details ?? await info(tab, call.session)), ...snapshot };
   },
   async click({ pageId, uid, trusted, task, afterText }, call) {
     call.task=task;
@@ -1209,9 +1224,7 @@ const methods = {
     call.session.snapshots.delete(pageId);
     await reloadAndWait(pageId);
     current(call);
-    await target(pageId,call);
-    if (!atLoad) await notice(pageId, call);
-    return after(pageId, call, await info(await target(pageId,call), call.session), {atLoad});
+    return loaded(pageId, call, {atLoad});
   },
   async screenshot({ pageId, allowDebugger }, call) {
     const tab = await target(pageId,call);

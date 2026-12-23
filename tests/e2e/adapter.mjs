@@ -34,6 +34,25 @@ save({});
 process.env.KEEBZY_CUA_PROFILE=config;
 process.env.T3CODE_THREAD_ID=randomUUID();
 const load=name=>import(pathToFileURL(join(root,name+'.mjs')));
+// A cold connection may prepare an idle renderer only after an attributed
+// controller gate. No frame or input commands are part of this optimization.
+const {DesktopVisual}=await load('cua-pointer');
+const visual=new DesktopVisual(root);
+let launches=0;
+visual.startRenderer=()=>{launches++;visual.child={exitCode:0}};
+for(const gate of [{result:'stopped'},{result:'ok',mode:'autopilot',scopedPause:true},
+    {result:'ok',mode:'passenger'},{result:'ok',mode:'copilot'}])visual.warm(gate);
+assert.equal(launches,0);
+const gate={result:'ok',mode:'copilot',modeKey:'client:fixture',modeIntegration:'fixture-node',scopedPause:false};
+for(const patch of [{mode:'passenger'},{scopedPause:true},{result:'stopped'},{busy:true}])visual.warm({...gate,...patch});
+assert.equal(launches,0);
+visual.warm(gate);
+assert.equal(launches,1);
+assert.ok(visual.until>Date.now()&&visual.until<=Date.now()+2000);
+visual.warm(gate);
+assert.equal(launches,1);
+visual.stop();
+assert.equal(visual.child,null);
 const {readProfile}=await load('profile');
 for(const change of [{trial:true},{version:'0.82.1'},{controller:js},
     ...Object.keys(pins).map(k=>({pins:{...pins,[k]:'0'.repeat(64)}}))]){

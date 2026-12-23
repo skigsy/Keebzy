@@ -480,7 +480,71 @@ async function captureRecovery() {
   assert.deepEqual(await p.evaluate(()=>writes),[]);
   console.log('visible and debugger captures: timeout, disconnect, permission, close, late frame and fresh read');
 }
+async function openingObservation(){
+  const id=58,p=await fixture(id,1),url=p.url();
+  const original=chrome.tabs;
+  let groupReads=0;
+  chrome.tabs={...original,onUpdated:{addListener(){},removeListener(){}},
+    create:async()=>({id}),group:async()=>7,update:async()=>({id}),
+    get:async i=>({...await original.get(i),groupId:7})};
+  chrome.tabGroups={get:async()=>{groupReads++;return {title:'Fixture'}},update:async()=>{}};
+  try{
+    for(const method of ['open','navigate']){
+      groupReads=0;
+      const start=sent.length;
+      const {result,error}=await tool(id,method,{url,project:'Fixture',controlQuery:'Delete skill',controlRole:'button',controlExact:true});
+      assert.ok(result,JSON.stringify(error));
+      assert.equal(result.pageId,id);
+      assert.equal(result.after.pageId,id);
+      assert.equal(result.after.group,result.group);
+      assert.equal(result.after.url,url);
+      assert.equal(result.after.match,'ambiguous');
+      const checks=sent.slice(start).filter(x=>x.op==='check_peer').length;
+      console.log(method,'peer checks',checks,'group reads',groupReads);
+      assert.equal(groupReads,1);
+      assert.ok(checks<=5);
+    }
+  }finally{
+    chrome.tabs=original;
+    delete chrome.tabGroups;
+    env.revoke('p'+id,true);
+  }
+}
+async function suspendedReadback(){
+  // A submitted document can freeze in the back/forward cache before its
+  // quiet timer resolves. Hold only the passive read, never the input.
+  const id=57,p=await fixture(id,0);
+  await p.evaluate(()=>{
+    document.body.innerHTML='<input aria-label="Query"><button>Search</button>';
+    document.querySelector('button').onclick=()=>{writes.push('submit');document.title='Results'};
+  });
+  const {controls}=(await tool(id,'snapshot',{},'autopilot')).result;
+  const execute=chrome.scripting.executeScript;
+  let waits=0;
+  chrome.scripting.executeScript=async req=>{
+    if(req.args[0].kind==='settle'){waits++;return new Promise(()=>{})}
+    return execute(req);
+  };
+  try{
+    const response=await Promise.race([
+      tool(id,'fill_form',{fields:[{uid:controls.find(c=>c.name==='Query').uid,value:'example'}],
+        submit:controls.find(c=>c.name==='Search').uid},'autopilot'),
+      wait(4500).then(()=>null)
+    ]);
+    assert.ok(response,'passive document wait stranded the tab');
+    assert.equal(response.result?.submitted,true,JSON.stringify(response.error));
+    assert.equal(response.result.after.pageId,id);
+    assert.equal(waits,1);
+    assert.deepEqual(await p.evaluate(()=>writes),['submit']);
+    assert.ok((await tool(id,'snapshot')).result);
+  }finally{
+    chrome.scripting.executeScript=execute;
+    env.revoke('p'+id,true);
+  }
+}
 try {
+  await openingObservation();
+  await suspendedReadback();
   await captureRecovery();
   await display();
   await races();

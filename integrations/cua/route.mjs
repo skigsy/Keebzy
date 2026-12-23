@@ -413,6 +413,8 @@ async function response(msg){
 }
 const upstream=createInterface({input:process.stdin}),downstream=createInterface({input:child.stdout});
 const passthrough=new Set();
+const startup=new Map();
+let closed=false;
 upstream.on('line',line=>{
  let msg;try{msg=JSON.parse(line)}catch{return}
  if(!msg||typeof msg.method!=='string')return;
@@ -425,6 +427,13 @@ upstream.on('line',line=>{
   }
   const id=randomUUID();wire.set(id,msg.id);active.set(msg.id,id);msg.id=id;
   if(['initialize','ping','tools/list'].includes(msg.method))passthrough.add(id);
+  if(msg.method==='initialize'){
+   // Advisory only. Every tool still acquires and verifies its own lease.
+   startup.set(id,dispatch({op:'gate',route,id:randomUUID()}).then(gate=>{
+    if(!closed&&!outstanding.size)visual.warm(gate);
+    return gate;
+   }).catch(()=>({})));
+  }
  }else if(msg.method!=='notifications/initialized')return;
  void request(msg).catch(()=>{if(outstanding.has(msg.id))void cancel(msg.id,'Interrupted. Never replay.');else if(wire.has(msg.id))error(msg.id,'Invalid request.');});
 });
@@ -434,9 +443,11 @@ downstream.on('line',async line=>{
   const resolve=internal.get(msg.id);internal.delete(msg.id);resolve(msg.result);return;
  }
  if(!msg.method&&passthrough.delete(msg.id)){
-  if(route==='Cua'&&msg.result?.serverInfo){
+  const pending=startup.get(msg.id);
+  startup.delete(msg.id);
+  if(pending&&msg.result?.serverInfo){
     msg.result.instructions="Use the enrolled Windows tools only. For a known exact title combine list_windows and observation via observe_title except during browser handoff. Verify PID, window_id and title. Reuse fresh elements. Prefer individual background actions for simple buttons. For predictable ordinary multi-field edits use run_verified with unique labels. Verify effects. Never replay uncertain input. On owner Stop end the turn. Resume only on a new explicit request, then observe again. Browser handoff requires its session on every call. Passenger only inspects existing windows. Copilot requests a decision for consequential work. In Autopilot complete authorized tasks unattended, relocate stale controls, recover after verified no-ops, check effects and continue independent work. Never change mode or bypass access restrictions.";
-    const gate=await dispatch({op:'gate',route,id:randomUUID()});
+    const gate=await pending;
     if(gate.result==='ok'&&['copilot','autopilot','passenger'].includes(gate.mode))msg.result.instructions+=' Current mode '+gate.mode+' ('+gate.modeSource+').';
   }
   if(Array.isArray(msg.result?.tools))msg.result.tools=publicTools(msg.result.tools);
@@ -458,7 +469,7 @@ downstream.on('line',async line=>{
  }
  void response(msg);
 });
-upstream.on('close',()=>{plan?.abort.abort();activity.clear();for(const id of outstanding.keys())void cancel(id,'Client closed. Never replay.');child.stdin.end();const t=setTimeout(()=>child.kill(),2500);t.unref()});
+upstream.on('close',()=>{closed=true;plan?.abort.abort();activity.clear();for(const id of outstanding.keys())void cancel(id,'Client closed. Never replay.');child.stdin.end();const t=setTimeout(()=>child.kill(),2500);t.unref()});
 child.on('exit',async code=>{
  for(const c of outstanding.values())c.drain?.();
  await Promise.allSettled([...outstanding.keys()].map(id=>cancel(id,'Driver exited. Never replay.')));
