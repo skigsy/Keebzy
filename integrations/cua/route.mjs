@@ -1,7 +1,7 @@
 // Transparent newline JSON-RPC transport. Only the tool kind, origin, and optional target identity go to the desk.
 import {handoff} from './handoff.mjs';
 import {renameTool,renameVaultItem,ownerForm,vaultTool,selectVaultSection,driverCommand,permitted,publicTools,matchingWindows} from './driver.mjs';
-import {desktopTool,valid,executeVerified,signature} from './verified.mjs';
+import {desktopTool,valid,executeVerified,signature,view,readWindow,protectedLabel} from './verified.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -148,18 +148,6 @@ async function cancel(id,message){
  outstanding.delete(id);
  error(id,message+(requestId!=null?' An action may have completed. Never replay.':''));
 }
-function view(s){
- if(!s?.elements_complete||s.truncated||!Array.isArray(s.elements)||!s.snapshot_id)return;
- return {
-  identity:JSON.stringify([s.pid,s.window_id,s.window_title,s.app_name]),
-  items:s.elements.map(t=>{
-   const edit=t.role==='Edit'&&t.is_password===false&&!/pass(word|code)|secret|token|pin|card|otp|verification|backup|recovery/i.test(t.label||'');
-   return {role:t.role,name:t.label,disabled:!t.enabled,editable:edit,readable:edit,
-    clickable:t.role==='Button',value:edit?t.value??'':undefined,token:t.element_token,
-    key:JSON.stringify([t.element_index,t.frame,t.depth]),checked:t.checked,selected:t.selected,expanded:t.expanded};
-  })
- };
-}
 // Each child uses the ordinary audited controller, cancellation and visual path.
 async function verifiedDesktop(msg,args){
  const prior=witness;
@@ -173,7 +161,7 @@ async function verifiedDesktop(msg,args){
   let first=true;
   return executeVerified(steps,{
    async read(){
-    const state=view(await call('get_window_state',{tree_format:'elements',include_accessibility_tree:true,include_screenshot:false,max_elements:500}));
+    const state=view(await readWindow(call,{pid,window_id}));
     if(!state||first&&signature(state)!==prior.digest)throw Error('Window changed or incomplete. Re-observe.');
     first=false;
     return state;
@@ -223,8 +211,7 @@ async function observeWindow(msg,{observe_title:title,observe_window_id:id,...pa
   const [{pid,window_id}]=windows;
   if(!Number.isSafeInteger(pid)||pid<=0||!Number.isSafeInteger(window_id)||window_id<=0)return result;
   if(params.pid!=null&&params.pid!==pid)throw Error('PID mismatch. Inspect again.');
-  const state=await call('get_window_state',{pid,window_id,session:params.session,tree_format:'elements',
-   include_accessibility_tree:true,include_screenshot:false,max_elements:500});
+  const state=await readWindow(call,{pid,window_id,session:params.session});
   if(state?.pid!==pid||state.window_id!==window_id||state.window_title!==title){
    witness=undefined;bindings.clear(params.session??'');
    throw Error('Window changed. Inspect again.');
@@ -233,7 +220,7 @@ async function observeWindow(msg,{observe_title:title,observe_window_id:id,...pa
   // same tree as markdown, frames and a second unbounded raw response.
   const keep=(obj,keys)=>Object.fromEntries(keys.filter(k=>Object.hasOwn(obj,k)).map(k=>[k,obj[k]]));
   const observation=keep(state,['pid','window_id','window_title','app_name','snapshot_id','ui_tree_revision','elements_complete','truncated']);
-  observation.elements=(state.elements??[]).map(el=>keep(el,['role','label','element_token','enabled','is_password','checked','selected','expanded',...(el.is_password===false?['value']:[])]));
+  observation.elements=(state.elements??[]).map(el=>keep(el,['role','label','element_token','enabled','is_password','checked','selected','expanded',...(el.is_password===false&&!protectedLabel(el.label||'')?['value']:[])]));
   return {windows:[keep(windows[0],['pid','window_id','title','app_name'])],observation};
  },true);
 }

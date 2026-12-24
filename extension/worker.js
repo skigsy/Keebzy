@@ -159,7 +159,17 @@ function forgetTab(id) {
     clearGrants(session,id);
   }
 }
-chrome.tabs.onRemoved.addListener(forgetTab);
+chrome.tabs.onRemoved.addListener(id=>{
+  // A filtered listing is never proof of closure. Only Chrome's removal
+  // event can retire an externally closed tab for its original connection.
+  const session=owners.get(id)?.session;
+  if(session){
+    const removed=session.closedHere??=new Set();
+    removed.add(id);
+    if(removed.size>256)removed.delete(removed.values().next().value);
+  }
+  forgetTab(id);
+});
 chrome.permissions.onRemoved.addListener(()=>{
   // A tab query may already contain title/URL data. Withhold it on revocation.
   for (const session of peers.values()) {
@@ -672,7 +682,7 @@ async function page(tabId, action) {
   const [frame] = await chrome.scripting.executeScript({ target: { tabId }, injectImmediately:true, world: 'ISOLATED', func: pageAction, args: [action] });
   if (frame?.result?.originChanged) throw Object.assign(fail('target_changed'),{beforeInput:true});
   if (!frame || frame.result == null) throw fail('page_unavailable', 'The page did not answer. Observe it again.');
-  if (["snapshot","capture"].includes(action.kind) || action.trusted) Object.defineProperty(frame.result,"documentId",{value:frame.documentId});
+  if (["snapshot","capture","confirmation"].includes(action.kind) || action.trusted) Object.defineProperty(frame.result,"documentId",{value:frame.documentId});
   return frame.result;
 }
 
@@ -884,15 +894,17 @@ async function act(pageId, call, action, glide = 160) {
       if (link.checkPeer) await recheck(call);
       current(call);
       action = { ...action, approved: result.review };
+      if(opener&&!action.trusted)action.opening=crypto.randomUUID();
       if(call.single){
         // Consume a standalone decision before sending. A lost reply must not reopen it.
+        action.confirming=call.single.d.token;
         await consumeConfirmation(call, pageId);
         current(call);
       }
       attempted=true;
       result = await page(pageId, action);
       if(opener && !result.error && !action.trusted && result.ok)
-        call.opened={action:opener,documentId:snapshots.documentId,windowId:tab.windowId,url:tab.url};
+        call.opened={action:opener,token:action.opening,documentId:snapshots.documentId,windowId:tab.windowId,url:tab.url};
       // Only the click handler's explicit pre-input failures can relinquish
       // a receipt. A missing reply or a failed release is always uncertain.
       if (reservation && result.error && result.beforeInput) await releaseUnsent(reservation);
@@ -935,6 +947,27 @@ async function loaded(pageId, call, options) {
 
 // Return the page as the action left it, so the agent needs no extra round
 // trip to verify. Wait for navigation or for the DOM to go quiet first.
+// Observe only the approved opener's document, independently of the returned controls page.
+async function observeConfirmation(pageId,call){
+  const opened=call.opened;
+  const deadline=performance.now()+2000;
+  let shell;
+  do {
+    current(call);
+    const tab=await target(pageId,call);
+    if(tab.windowId!==opened.windowId||tab.url!==opened.url||tab.pendingUrl)return;
+    const proof=await page(pageId,{kind:'confirmation',token:opened.token,shell});
+    current(call);
+    if(proof.documentId!==opened.documentId||proof.url!==opened.url)return;
+    if(proof.uid&&proof.dialogId){
+      call.confirmation={...opened,pageId,uid:proof.uid,proof:proof.dialogId,until:Date.now()+120000};
+      return;
+    }
+    if(!proof.wait)return;
+    shell=proof.shell;
+    await sleep(100);
+  }while(performance.now()<deadline);
+}
 const AFTER = { limit: 150, textLimit: 4000 };
 async function after(pageId, call, result, arrival) {
   try {
@@ -960,7 +993,15 @@ async function after(pageId, call, result, arrival) {
     const now = await chrome.tabs.get(pageId);
     if (now.status === 'loading') await waitLoad(pageId, 10000);
     current(call);
-    return { ...result, after: await methods.snapshot({ pageId, ...AFTER }, call) };
+    if(call.opened)await observeConfirmation(pageId,call);
+    current(call);
+    const reply={ ...result, after: await methods.snapshot({ pageId, ...AFTER }, call) };
+    if(call.confirmation&&reply.after){
+      const seen=call.session.catalog.get(pageId);
+      if(seen?.documentId===call.opened.documentId&&seen.route===call.opened.url)
+        call.session.dialog=call.confirmation;
+    }
+    return reply;
   } catch (error) {
     if (link.managed || ['stopped','target_changed','site_blocked','site_permission_required'].includes(error?.code)) throw error;
     return { ...result, after: null, note: 'The page could not be read after this action. Take a snapshot before continuing.' };
@@ -1124,6 +1165,7 @@ const methods = {
     current(call);
     const pages=all.filter(t=>words.every(w=>[t.title,t.url,t.group].join(' ').toLowerCase().includes(w)));
     const out={pages};
+    if(call.session.closedHere?.size)out.closedHere=[...call.session.closedHere];
     if(observeTitle){
       const hits=pages.filter(t=>t.title===observeTitle);
       if(hits.length===1&&!hits[0].inUseByAnotherAgent&&hits[0].status==='complete'){
@@ -1220,7 +1262,8 @@ const methods = {
         await page(tabId,{kind:'dismiss',token}).catch(()=>{});
         call.session.notice=null;
       }
-      return {project:title,resultPages,handoffPages,closed,collapsed,uncollapsed:[...groups].filter(id=>!collapsed.includes(id))};
+      return {project:title,resultPages,handoffPages,closed,collapsed,
+        ...(call.session.closedHere?.size?{closedHere:[...call.session.closedHere]}:{}),uncollapsed:[...groups].filter(id=>!collapsed.includes(id))};
     }catch(e){
       return {ok:false,closed,collapsed,reason:e.code||'interrupted',uncertain:true,next:'Stop. Verify prior effects. Never replay.'};
     }
@@ -1239,6 +1282,7 @@ const methods = {
         current(call);
         if(busy.has(tab.id))throw fail("tab_busy");
         call.created=tab.id;busy.set(tab.id,call);
+        call.session.closedHere?.delete(tab.id);
         owners.set(tab.id, { session: call.session, client: call.client, expires: 0 });
         return tab;
       } catch (error) {
@@ -1299,12 +1343,6 @@ const methods = {
     if(call.single){
       reply.effect='unverified';
       reply.next='Check the external result. A sent confirmation does not prove completion. Never replay.';
-    }
-    if(call.opened&&reply.after){
-      const seen=call.session.snapshots.get(pageId);
-      const dialogs=call.session.catalog.get(pageId)?.inventory.filter(i=>i.operation==='confirm');
-      if(seen?.documentId===call.opened.documentId&&dialogs?.length===1&&dialogs[0].dialogId)
-        call.session.dialog={...call.opened,pageId,uid:dialogs[0].uid,proof:dialogs[0].dialogId,until:Date.now()+120000};
     }
     return reply;
   },
@@ -1712,7 +1750,7 @@ async function standalone(call,pageId,result,task) {
   const tab=await target(pageId,call);
   const seen=session.snapshots.get(pageId);
   const conflict=[...grants.values(),...uncertain.values()].some(g=>g.pageId===pageId&&g.pending);
-  if(task||conflict||!d||d.pageId!==pageId||d.uid!==call.uid||Date.now()>d.until||
+  if(task||conflict||!d||result.openingToken!==d.token||d.pageId!==pageId||d.uid!==call.uid||Date.now()>d.until||
      tab.url!==d.url||tab.windowId!==d.windowId||seen?.documentId!==d.documentId||
      !subject.name||!subject.dialogId||subject.dialogId!==d.proof)
     throw fail('target_changed','No matching observed confirmation. Nothing sent. Check the originating action and dialog.');
@@ -1937,8 +1975,10 @@ function pageAction(a) {
   const view = (node) => (node && node.ownerDocument && node.ownerDocument.defaultView) || window;
   // Collect text without falling back to the contents of nested editors or
   // option lists. A value can otherwise leak through a label or page text.
-  const safeText = (root, limit=300) => {
-    if (!root || root.closest('textarea,select,[contenteditable],[role=textbox],[role=combobox]')) return '';
+  const safeText = (root, limit=300, option=false) => {
+    if (!root || root.closest('textarea,select,[contenteditable],[role=textbox]')) return '';
+    const combo=root.closest('[role=combobox]');
+    if(combo&&(!option||!root.matches('[role=option]')||!root.closest('[role=listbox]')||hidden(combo)))return '';
     if (!root.querySelector('textarea,select,[contenteditable],[role=textbox],[role=combobox]')) return root.innerText || '';
     const owner = root.ownerDocument || root;
     const walker = owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
@@ -1984,7 +2024,7 @@ function pageAction(a) {
     if (named) return named;
     if (el instanceof view(el).HTMLInputElement && ['submit', 'reset', 'button'].includes(el.type) && el.value) return clean(el.value);
     if (!field(el)) {
-      const text = clean(safeText(el));
+      const text = clean(safeText(el,300,true));
       if (text) return text;
     }
     return clean(el.placeholder || el.title || el.alt || el.getAttribute('name') || el.querySelector?.('img[alt]')?.alt);
@@ -2064,10 +2104,10 @@ function pageAction(a) {
       // Keep paths, queries and field contents out of the review.
       const href = el.href || (el.hasAttribute('formaction') ? el.formAction : el.form?.action);
       const destination = href ? new URL(href, location.href).origin : location.origin;
-      const opener=kind==='commitment'&&!subject&&!el.closest(dialogSelector)&&
+      const opener=kind==='commitment'&&el.ownerDocument===document&&!subject&&!el.closest(dialogSelector)&&
         ![...document.querySelectorAll(dialogSelector)].some(visible)&&
         /\b(publish|submit|install|authorize|approve|subscribe)\b/i.test(label(el)) ? label(el) : undefined;
-      return { approval:kind, action:label(el), opener,subject, review:identity, origin:location.origin, destination };
+      return { approval:kind, action:label(el), opener,openingToken:S.opening,subject, review:identity, origin:location.origin, destination };
     }
     if (a.approved !== identity) return { error: 'target_changed', message: 'The reviewed control changed. Observe again.' };
   };
@@ -2266,18 +2306,32 @@ function pageAction(a) {
       observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
     });
   }
+  if(a.kind==='confirmation'){
+    if(S.opening!==a.token)return {};
+    const dialogs=[...document.querySelectorAll(dialogSelector)].filter(visible);
+    if(!dialogs.length&&!a.shell)return {url:location.href,wait:true};
+    if(dialogs.length!==1)return {};
+    const shell=issued(dialogs[0]);
+    if(a.shell&&a.shell!==shell)return {};
+    const candidates=[...dialogs[0].querySelectorAll(buttons)].filter(b=>visible(b)&&operation(b)==='confirm');
+    if(!candidates.length)return {url:location.href,wait:true,shell};
+    if(candidates.length!==1)return {};
+    const subject=subjectFor(candidates[0]);
+    return subject?.dialogId?{url:location.href,uid:issued(candidates[0]),dialogId:subject.dialogId}:{};
+  }
   if (a.kind === 'snapshot') {
     const selector = 'canvas,[role=treeitem],[role=menuitemcheckbox],[role=menuitemradio],[contenteditable=plaintext-only],[role=combobox],[role=listbox],[aria-haspopup]:not([aria-haspopup=false]),[role=searchbox],[role=textbox],a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=option],[contenteditable=""],[contenteditable=true]';
     // Open shadow roots and same-origin frames are visible to the page itself,
     // so include them. Cross-origin frames remain outside this isolated world.
     let incomplete=false;
+    // One synchronous traversal budget across all scopes, including large sparse pages.
+    let remaining=20000;
     const scopes = [document];
     for (let i = 0; i < scopes.length && scopes.length < 200; i++) {
       const scope = scopes[i];
-      let nodes = [];
-      try { nodes = scope.querySelectorAll('*'); } catch { incomplete = true; }
-      if (nodes.length > 4000) {incomplete=true;continue;}
-      for (const node of nodes) {
+      const walker=(scope.ownerDocument||scope).createTreeWalker(scope,NodeFilter.SHOW_ELEMENT);
+      for(let node=walker.nextNode();node;node=walker.nextNode()){
+        if(--remaining<0||scopes.length>=200){incomplete=true;break;}
         if (node.shadowRoot && node.localName !== 'keebzy-cursor') scopes.push(node.shadowRoot);
         if (node.localName === 'iframe') {
           try { if (node.contentDocument) scopes.push(node.contentDocument); } catch {}
@@ -2562,6 +2616,15 @@ function pageAction(a) {
       if (hit && (hit===el || el.contains(hit))) ripple(pt);
     }
     const watchText = !checkout && !submit && !a.approved && a.afterText?.trim() && !hasResultText();
+    if(a.opening&&(!a.approved||button.ownerDocument!==document||button.closest(dialogSelector)||
+       [...document.querySelectorAll(dialogSelector)].some(visible)))return refused;
+    if(a.confirming&&S.opening!==a.confirming)return refused;
+    if(a.opening&&!S.watchingInput){
+      S.watchingInput=true;
+      const invalidate=event=>{if(event.isTrusted)S.opening=null};
+      for(const type of ['pointerdown','keydown','click'])window.addEventListener(type,invalidate,true);
+    }
+    S.opening=a.opening;
     el.click();
     return watchText ? { ok: true, watchText:true } : { ok: true };
   }

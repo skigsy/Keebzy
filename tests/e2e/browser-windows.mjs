@@ -356,6 +356,8 @@ try {
     await agent.refused('navigate_page',{pageId,url:site+'/pay',controlExact:true},/invalid_arguments/);
     await agent.refused('new_page',{url:site+'/form',controlQuery:'Code',controlRole:' '},/invalid_arguments/);
     await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<span></span>'.repeat(4001)));
+    assert.equal((await query('Last row')).match,'unique');
+    await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<span></span>'.repeat(20000)));
     const limited=await query('Last row');
     assert.equal(limited.match,'incomplete');
     assert.deepEqual(limited.controls,[]);
@@ -369,6 +371,19 @@ try {
     assert.equal(filled.value,'Ada');
     assert.equal((await query('Name')).controls[0].value,'Ada');
     await agent.ok('close_page',{pageId});
+  });
+
+  await step('Chrome closure receipts survive a filtered list without inferring absent tabs',async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?external-close'});
+    const filtered=()=>agent.ok('list_pages',{query:'not-this-fixture'});
+    assert.ok(!(await filtered()).closedHere?.includes(pageId));
+    await (await a.tab('/form?external-close')).close();
+    let receipt=false;
+    for(let i=0;i<10&&!receipt;i++){
+      receipt=(await filtered()).closedHere?.includes(pageId);
+      if(!receipt)await sleep(50);
+    }
+    assert.ok(receipt);
   });
 
   await step('load observations use the new document and early readback waits for a new result',async()=>{

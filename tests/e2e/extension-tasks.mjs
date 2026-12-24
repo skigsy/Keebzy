@@ -555,6 +555,8 @@ async function waitCoverage(){
     assert.equal((await find('Item 332')).error?.code,'target_changed');
   }finally{chrome.scripting.executeScript=execute;chrome.tabs.get=get}
   await p.evaluate(()=>document.body.innerHTML='<button>Start</button>'+'<i></i>'.repeat(4001));
+  assert.ok((await find('Start')).result);
+  await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<i></i>'.repeat(20000)));
   assert.equal((await find('Start')).error?.code,'incomplete_observation');
   assert.deepEqual(await p.evaluate(()=>writes),[]);
   env.revoke('p'+id,true);
@@ -663,6 +665,103 @@ async function controlRecovery(){
   assert.equal((await tool(id,'key',{key:'ArrowDown'})).error.code,'focus_changed');
   console.log('popup ownership, focus outside page, selection, append, mid-form rollback and recycled targets');
 }
+async function delayedConfirmation(){
+  const frame=await fixture(210,0);
+  await frame.evaluate(()=>{
+    document.body.innerHTML='<iframe></iframe>';
+    const doc=document.querySelector('iframe').contentDocument;
+    doc.body.innerHTML='<button>Submit</button>';
+    doc.querySelector('button').onclick=()=>writes.push('submitted');
+  });
+  const target=(await tool(210,'snapshot')).result.controls.find(c=>c.name==='Submit');
+  const index=reviews().length;
+  const action=tool(210,'click',{uid:target.uid});
+  await decide(await pending(index),'once');
+  assert.ok((await action).result?.ok);
+  assert.deepEqual(await frame.evaluate(()=>writes),['submitted']);
+  for(const [n,variant] of ['late','paged','shell','replaced','batch','intervening','duplicate','route','preexisting','interrupted'].entries()){
+    const id=220+n,p=await fixture(id,0);
+    await p.evaluate(variant=>{
+      document.body.innerHTML='<button>Publish app</button>'+('<button>More</button>'.repeat(variant==='paged'?175:0));
+      window.show=()=>{
+        const d=document.createElement('dialog');
+        d.innerHTML='<h2>Push to production?</h2><p>Project '+variant+'</p><button>Confirm</button>';
+        document.body.append(d);d.show();
+        d.querySelector('button').onclick=()=>writes.push('confirmed');
+      };
+      document.querySelector('button').onclick=()=>{
+        writes.push('open');
+        if(variant==='shell'||variant==='replaced'){
+          show();
+          const d=document.querySelector('dialog'),b=d.querySelector('button');
+          b.remove();
+          setTimeout(()=>{
+            if(variant==='replaced'){d.remove();show()}
+            else d.append(b);
+          },650);
+          return;
+        }
+        setTimeout(()=>{
+          if(variant==='route')history.pushState({},'', '/changed');
+          show();if(variant==='duplicate')show();
+        },variant==='paged'?0:550);
+      };
+      if(variant==='batch')document.body.insertAdjacentHTML('beforeend','<input aria-label="City">');
+    },variant);
+    const view=(await tool(id,'snapshot')).result;
+    const before=reviews().length;
+    const open=variant==='batch'?tool(id,'fill_form',{fields:[{uid:view.controls[1].uid,value:'Oak'}],submit:view.controls[0].uid}):tool(id,'click',{uid:view.controls[0].uid});
+    const decision=await pending(before);
+    if(variant==='preexisting')await p.evaluate(()=>show());
+    await decide(decision,'once');
+    if(variant==='intervening'){
+      await p.waitForFunction(()=>writes.length===1);
+      await p.keyboard.press('ArrowDown');
+    }
+    if(variant==='interrupted'){
+      await p.waitForFunction(()=>writes.length===1);
+      await wait(300);env.revoke('p'+id,true);
+      await open;assert.deepEqual(await p.evaluate(()=>writes),['open']);continue;
+    }
+    const result=await open;
+    if(variant==='preexisting'){
+      assert.ok(result.error);assert.deepEqual(await p.evaluate(()=>writes),[]);continue;
+    }
+    await p.waitForSelector('dialog button');
+    if(variant==='duplicate')await p.evaluate(()=>document.querySelectorAll('dialog')[1].remove());
+    const controls=(await tool(id,'snapshot',{offset:variant==='paged'?150:0})).result.controls;
+    const confirm=controls.find(e=>e.name==='Confirm');
+    assert.ok(confirm);
+    const i=reviews().length;
+    const sent=tool(id,'click',{uid:confirm.uid});
+    if(['late','paged','shell','batch'].includes(variant)){
+      assert.ok((await Promise.race([pending(i),sent.then(r=>{throw Error(variant+' '+r.error?.code)})])));
+      await decide(reviews()[i],'once');
+      assert.ok((await sent).result?.ok);
+      assert.deepEqual(await p.evaluate(()=>writes),['open','confirmed']);
+    }else{
+      assert.equal((await sent).error?.code,'target_changed');
+      assert.deepEqual(await p.evaluate(()=>writes),['open']);
+    }
+  }
+  console.log('delayed and paginated confirmations, ambiguous dialog, page change, preexisting dialog and interruption');
+}
+async function nestedChoices(){
+  const id=212,p=await fixture(id,0);
+  await p.evaluate(()=>{
+    document.body.innerHTML='<div role="combobox" aria-label="Choose"><div role="listbox">'+
+      '<div role="option">Support <input value="private"></div><div role="option">Billing</div></div></div>'+
+      '<div contenteditable><div role="option">private</div></div>'+'<i></i>'.repeat(6000);
+    const host=document.createElement('div');document.body.append(host);
+    host.attachShadow({mode:'open'}).innerHTML='<button>Deep choice</button>';
+  });
+  const snapshot=async controlQuery=>(await tool(id,'snapshot',{controlQuery,controlExact:true})).result;
+  for(const q of ['Support','Billing','Deep choice'])assert.equal((await snapshot(q)).match,'unique',q);
+  assert.equal((await snapshot('private')).match,'missing');
+  await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button>Deep choice</button>'));
+  assert.equal((await snapshot('Deep choice')).match,'ambiguous');
+  console.log('nested option text, protected descendants and large shadow scope');
+}
 async function singleConfirmation(){
   for(const action of ['accepted','changed','declined','stray']){
     const id=110+['accepted','changed','declined','stray'].indexOf(action),p=await fixture(id,0);
@@ -705,6 +804,8 @@ async function singleConfirmation(){
   console.log('standalone confirmation approved once, changed, declined and unrelated');
 }
 try {
+  await delayedConfirmation();
+  await nestedChoices();
   await controlRecovery();
   await singleConfirmation();
   await suspendedWake();
