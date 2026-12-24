@@ -34,6 +34,10 @@ fn failure_category(outcome: &Result<Value, String>, cancelled: bool) -> &'stati
         | "incomplete_observation"
         | "incomplete_or_changed_document" => "observation",
         "ambiguous_target" | "ambiguous_activation" => "ambiguous",
+        "obstructed" => "obstructed",
+        "disabled" => "disabled",
+        "not_visible" => "not_visible",
+        "geometry" => "geometry",
         "target_changed"
         | "no_page"
         | "scope_changed"
@@ -105,8 +109,9 @@ pub(crate) fn host_failures_7d(path: &std::path::Path) -> rusqlite::Result<Value
             rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
                 Ok(
                     name @ ("cancelled" | "stopped" | "timeout" | "busy" | "observation"
-                    | "ambiguous" | "target_changed" | "capture" | "privacy" | "access"
-                    | "approval" | "connection" | "invalid_request" | "uncertain" | "other"),
+                    | "obstructed" | "disabled" | "not_visible" | "geometry" | "ambiguous"
+                    | "target_changed" | "capture" | "privacy" | "access" | "approval"
+                    | "connection" | "invalid_request" | "uncertain" | "other"),
                 ) => name,
                 _ => continue,
             },
@@ -172,8 +177,20 @@ impl Lane {
             "form_candidate":form_candidate,"batch":batch,"sequence_candidate":sequence_candidate,
             "plan":plan,"snapshot_candidate":redundant,"finish":tool=="presence_finish"&&success
         });
+        // Keep only worker phase durations. Never copy a reply object into the audit.
+        if let Some(timing) = value.and_then(|v| v.get("timingMs")) {
+            for phase in ["load", "settle", "snapshot"] {
+                if let Some(ms) = timing[phase].as_u64().filter(|ms| *ms <= 120_000) {
+                    summary["timing_ms"][phase] = json!(ms);
+                }
+            }
+        }
         if !success {
-            summary["failure_category"] = Value::from(failure_category(outcome, cancelled));
+            let category = failure_category(outcome, cancelled);
+            if category == "uncertain" {
+                summary["uncertain"] = json!(true);
+            }
+            summary["failure_category"] = Value::from(category);
         }
         let _ = root.audit("metrics", client, "selection", &summary.to_string());
         *self = Self::default();
@@ -233,6 +250,12 @@ mod tests {
             ),
             (Err(format!("tab_busy: {private}")), false, Some("busy")),
             (
+                Err(format!("obstructed: {private}")),
+                false,
+                Some("obstructed"),
+            ),
+            (Err(format!("disabled: {private}")), false, Some("disabled")),
+            (
                 Err(format!("capture_timeout: {private}")),
                 false,
                 Some("capture"),
@@ -273,6 +296,11 @@ mod tests {
                 Some("access"),
             ),
             (Err("invoke_uncertain".into()), false, Some("uncertain")),
+            (
+                Err(format!("uncertain_input: {private}")),
+                false,
+                Some("uncertain"),
+            ),
             (
                 Err(super::super::OBSERVE_FIRST.into()),
                 false,
@@ -330,6 +358,9 @@ mod tests {
                 .unwrap();
             let parsed: Value = serde_json::from_str(&row).unwrap();
             assert_eq!(parsed["failure_category"].as_str(), expected);
+            if expected == Some("uncertain") {
+                assert_eq!(parsed["uncertain"], true);
+            }
             if let Some(category) = expected {
                 *counts.entry(category).or_insert(0) += 1;
             }
@@ -350,7 +381,8 @@ mod tests {
         let mut lane = Lane::default();
         let args = json!({"pageId":123,"value":"SENSITIVE"});
         let reply = Ok(
-            json!({"after":{"controls":[{"role":"textbox"},{"role":"textbox"}],"text":"SENSITIVE"}}),
+            json!({"after":{"controls":[{"role":"textbox"},{"role":"textbox"}],"text":"SENSITIVE"},
+                   "timingMs":{"load":23,"settle":"SENSITIVE","snapshot":7,"SENSITIVE":99}}),
         );
         for (tool, input) in [
             ("new_page", args.clone()),
@@ -388,6 +420,17 @@ mod tests {
         let db = rusqlite::Connection::open(root.state("audit.sqlite")).unwrap();
         let (leaks,forms,snapshots):(i32,i32,i32)=db.query_row("SELECT sum(instr(client||outcome,'SENSITIVE')),sum(json_extract(outcome,'$.form_candidate')),sum(json_extract(outcome,'$.snapshot_candidate')) FROM events",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!((leaks, forms, snapshots), (0, 1, 1));
+        let phase: String = db
+            .query_row(
+                "SELECT outcome FROM events WHERE json_extract(outcome,'$.tool')='new_page'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&phase).unwrap()["timing_ms"],
+            json!({"load":23,"snapshot":7})
+        );
         let finished: i32 = db
             .query_row(
                 "SELECT sum(json_extract(outcome,'$.finish')) FROM events",

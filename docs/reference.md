@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.11. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.12. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -221,6 +221,12 @@ A signed release clears only the selected row. Other holds and the Stop gate for
 In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. The offer lists the supported operations and their time limit. A clipboard write follows the usual desktop rules. Paste is a separate action. For a window that needs focus, request `focusWindow: true` on the handoff. Keebzy asks Chrome to focus the observed tab’s window. If Chrome reports two focused windows or the document changes, Keebzy withholds the session. Check the native window again before sending input. Chrome and Windows use different window IDs.
 
 ### Browser tools
+
+For an ordinary click, Keebzy waits up to 750 ms when the observed control is briefly covered, detached or disabled. It checks that the same control still belongs to the same document and container, represents the same item and performs the same action. It never substitutes a matching label or retries a click. If the control was replaced, observe again and check which action is still needed. If a click response is lost, take a fresh observation and verify the effect without repeating it. If the next page blocks access, a click may already have been sent. Respect the block and do not click again.
+
+A form submission skips the ordinary click recovery wait. Before clicking Submit, Keebzy checks the recorded field values again, including changes made by focus handlers. If the values changed, inspect the form before continuing.
+
+Browser results can include `timingMs`. The `load` phase measures navigation through the browser load wait, `settle` measures the passive wait for the page to settle, and `snapshot` measures the document reads, including repeated reads during a wait. Only measured phases appear. An early read with `atLoad` skips settling. These phases exclude other work such as authorization, so their sum can be smaller than the total call time. The local audit keeps numeric phase durations under `timing_ms` without page content.
 
 - A snapshot reports focus separately from the visible slice of controls. A combo box can have a highlighted option while the field still holds the old value. Check `selected` and the field after acting. If a targeted search misses, read a fresh snapshot before changing routes.
 - For an ordinary canvas, take a snapshot followed by an exact-tab screenshot with `allowDebugger: true`. When the screenshot includes a `captureId`, pass the canvas uid, `trusted: true` and `visual: {captureId, x, y}` to `click`. Use viewport CSS pixels. The capture expires after 30 seconds or the next request. Keebzy checks the image and hit target again before it clicks. Verify the result before continuing.

@@ -316,11 +316,78 @@ try {
     await until('granted fixture connected',()=>state('bridge.json'));
     agent=new Agent();
     await agent.start();
+    // Reconnecting the paired profile invalidates this client's observations.
+    await agent.ok('list_pages');
     console.log('remaining cases use a pre-granted, disposable fixture manifest');
   });
 
+  await step('page reads expose bounded phase timings and issue one notice per load',async()=>{
+    await a.worker.evaluate(()=>{
+      const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+      const counts={notice:0,snapshot:0,settle:0};
+      chrome.scripting.executeScript=options=>{
+        const kind=options.args[0]?.kind;
+        if(Object.hasOwn(counts,kind))counts[kind]++;
+        return execute(options);
+      };
+      globalThis.endCounts=()=>{chrome.scripting.executeScript=execute;delete globalThis.endCounts;return counts};
+    });
+    const opened=await agent.ok('new_page',{url:site+'/form?phases'});
+    const {pageId}=opened;
+    const nav=await agent.ok('navigate_page',{pageId,url:site+'/form?phases2'});
+    const reload=await agent.ok('reload_page',{pageId,atLoad:true});
+    const snap=await agent.ok('take_snapshot',{pageId});
+    const counts=await a.worker.evaluate(()=>endCounts());
+    console.log('Phase counts',JSON.stringify(counts));
+    assert.deepEqual(counts,{notice:4,snapshot:4,settle:2});
+    for(const value of [opened,nav,reload,snap]){
+      const phases=value===snap?['snapshot']:value===reload?['load','snapshot']:['load','settle','snapshot'];
+      assert.deepEqual(Object.keys(value.timingMs).sort(),phases);
+      for(const key of phases)assert.ok(Number.isSafeInteger(value.timingMs[key])&&value.timingMs[key]>=0);
+    }
+    await agent.ok('close_page',{pageId});
+  });
+
+  await step('ordinary clicks wait for a clear path but never retarget or replay', async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?cover'});
+    const tab=await a.tab('/form?cover');
+    await tab.evaluate(()=>{
+      window.hits=0;
+      document.addEventListener('click',()=>window.hits++);
+    });
+    // Change the fixture after Chrome actually observes the obstruction, without
+    // relying on headless timer scheduling or the speed of this machine.
+    for(const mode of ['clear','replace','rename','disable','persist']){
+      await tab.evaluate(()=>{
+        document.body.innerHTML='<button id="choice">Next</button><div id="cover" style="position:fixed;inset:0;z-index:100"></div>';
+      });
+      const {controls}=await agent.ok('take_snapshot',{pageId});
+      await a.worker.evaluate(mode=>{
+        const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+        chrome.scripting.executeScript=async options=>{
+          const frames=await execute(options);
+          if(frames[0]?.result?.error==='obstructed'){
+            chrome.scripting.executeScript=execute;
+            await execute({target:options.target,args:[mode],func:mode=>{
+              const choice=document.querySelector('#choice');
+              if(mode==='replace')choice.replaceWith(choice.cloneNode(true));
+              if(mode==='rename')choice.textContent='Something else';
+              if(mode==='disable')choice.disabled=true;
+              if(mode!=='persist')document.querySelector('#cover').remove();
+            }});
+          }
+          return frames;
+        };
+      },mode);
+      const args={pageId,uid:controls[0].uid};
+      if(mode==='clear')await agent.ok('click',args);
+      else await agent.refused('click',args,mode==='persist'?/obstructed|covered/:/stale_uid|changed|disabled|gone/);
+      assert.equal(await tab.evaluate(()=>window.hits),1,mode);
+    }
+    await agent.ok('close_page',{pageId});
+  });
+
   await step('compact observations return just one fresh control and never search private values',async()=>{
-    await agent.ok('list_pages');
     const opened=await agent.ok('new_page',{url:site+'/form?compact',controlQuery:'nam'});
     const {pageId,after}=opened;
     assert.equal(after.match,'unique');

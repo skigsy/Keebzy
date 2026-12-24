@@ -803,7 +803,177 @@ async function singleConfirmation(){
   }
   console.log('standalone confirmation approved once, changed, declined and unrelated');
 }
+async function clickRecovery(){
+  const id=92,p=await fixture(id,0),execute=chrome.scripting.executeScript;
+  try{
+    for(const mode of ['reattach','enable','reparent','document','focus','lost','throw']){
+      await p.evaluate(()=>{
+        writes.length=0;
+        document.body.innerHTML='<div><button>Next</button></div><aside></aside>';
+        window.choice=document.querySelector('button');
+        choice.onclick=()=>writes.push('clicked');
+      });
+      const {uid}=(await tool(id,'snapshot')).result.controls[0];
+      await p.evaluate(mode=>{
+        if(mode==='reattach'||mode==='reparent'||mode==='document')choice.remove();
+        if(mode==='enable')choice.disabled=true;
+        if(mode==='focus')choice.onfocus=()=>document.body.insertAdjacentHTML('beforeend','<div style="position:fixed;inset:0;z-index:100"></div>');
+      },mode);
+      let sends=0,points=0;
+      chrome.scripting.executeScript=async req=>{
+        const result=await execute(req);
+        if(req.args[0].kind==='point'&&++points===1)await p.evaluate(mode=>{
+          if(mode==='reattach'||mode==='document')document.querySelector('div').append(choice);
+          if(mode==='reparent')document.querySelector('aside').append(choice);
+          if(mode==='enable')choice.disabled=false;
+        },mode);
+        if(mode==='document'&&req.args[0].kind==='point'&&points===2)result[0].documentId='changed';
+        if(req.args[0].kind==='click'){
+          sends++;
+          if(mode==='lost')return [];
+          if(mode==='throw')throw Error('lost reply');
+        }
+        return result;
+      };
+      const reply=await tool(id,'click',{uid});
+      const delivered=!['reparent','focus','document'].includes(mode);
+      assert.deepEqual(await p.evaluate(()=>writes),delivered?['clicked']:[],mode);
+      assert.ok(sends<=1,mode);
+      if(mode==='lost'||mode==='throw'){
+        assert.equal(reply.error?.code,'uncertain_input',mode);
+        assert.equal((await tool(id,'click',{uid})).error?.code,'stale_uid');
+        assert.equal(sends,1);
+      }
+      else if(delivered)assert.equal(reply.result?.ok,true,mode);
+      else assert.equal(reply.error?.code,{document:'target_changed',focus:'obstructed',reparent:'stale_uid'}[mode],mode);
+    }
+    console.log('same node recovered, changed parent and focus blocker refused, lost replies never replayed');
+  }finally{
+    chrome.scripting.executeScript=execute;
+    env.revoke('p'+id,true);
+    await p.close();
+  }
+}
+async function recoveryBoundaries(){
+  const id=370,p=await fixture(id,0),execute=chrome.scripting.executeScript;
+  const observed={};
+  try {
+    for(const mode of ['below','item','wrapper','submit','toggle','peer','proof','document']){
+      await p.evaluate(mode=>{
+        writes.length=0;
+        document.body.innerHTML='<form><div data-item-id="old"><span><button type="button">Next</button></span></div><aside></aside></form>';
+        if(mode==='proof')document.querySelector('form').insertAdjacentHTML('afterbegin','<input aria-label="Field">');
+        const button=window.choice=document.querySelector('button');
+        if(mode==='below')document.querySelector('div').style.paddingTop='2800px';
+        if(mode==='toggle')button.setAttribute('aria-pressed','false');
+        button.onclick=e=>{e.preventDefault();writes.push('click')};
+        window.scrollTo(0,0);
+      },mode);
+      const {controls}=(await tool(id,'snapshot')).result;
+      const uid=controls.at(-1).uid;
+      await p.evaluate(mode=>{
+        if(mode==='peer')choice.textContent='Different';
+        else if(mode==='proof')choice.onfocus=()=>document.querySelector('input').value='';
+        else choice.disabled=true;
+      },mode);
+      if(mode==='peer')assert.ok((await tool(id,'snapshot',{},'copilot','other-reader')).result);
+      let points=0;
+      chrome.scripting.executeScript=async req=>{
+        const frames=await execute(req);
+        if(req.args[0].kind==='point'&&++points===1){
+          if(mode==='document')frames[0].documentId='different';
+          await p.evaluate(mode=>{
+            choice.disabled=false;
+            if(mode==='item')document.querySelector('[data-item-id]').dataset.itemId='new';
+            if(mode==='wrapper')document.querySelector('aside').append(choice.parentNode);
+            if(mode==='submit')choice.type='submit';
+            if(mode==='toggle')choice.setAttribute('aria-pressed','true');
+          },mode);
+        }
+        return frames;
+      };
+      const reply=mode==='proof'?await tool(id,'fill_form',{fields:[{uid:controls[0].uid,value:'original'}],submit:uid}):await tool(id,'click',{uid});
+      chrome.scripting.executeScript=execute;
+      observed[mode]=[reply.error?.code||reply.result?.ok,await p.evaluate(()=>writes.length)];
+    }
+    assert.deepEqual(observed,{below:[true,1],item:['stale_uid',0],wrapper:['stale_uid',0],submit:['stale_uid',0],
+      toggle:['stale_uid',0],peer:['stale_uid',0],proof:['value_mismatch',0],document:['target_changed',0]});
+    console.log('offscreen recovery, item, ancestry, activation, toggle, peer, final form proof and document binding');
+  }finally{
+    chrome.scripting.executeScript=execute;
+    env.revoke('other-reader',true);
+    env.revoke('p'+id,true);
+    await p.close();
+  }
+}
+async function loadBoundaries(){
+  const id=372,p=await fixture(id,0),execute=chrome.scripting.executeScript,original=chrome.tabs;
+  const url=p.url();
+  chrome.tabs={...original,onUpdated:{addListener(){},removeListener(){}},create:async()=>({id})};
+  try {
+    await p.evaluate(()=>{
+      window.stops=0;
+      chrome.runtime.sendMessage=async msg=>{if(msg.type==='stop')stops++};
+    });
+    let notices=0;
+    chrome.scripting.executeScript=async req=>{
+      if(req.args[0].kind==='notice')notices++;
+      if(req.args[0].kind==='settle'){
+        await p.keyboard.press('Escape');
+        await p.evaluate(()=>history.replaceState({},'', '/arrived'));
+      }
+      return execute(req);
+    };
+    const nav=await tool(id,'open',{url});
+    assert.ok(nav.result,JSON.stringify(nav.error));
+    const stops=await p.evaluate(()=>stops);
+    chrome.scripting.executeScript=async req=>{
+      if(req.args[0].kind==='snapshot')await p.evaluate(()=>history.replaceState({},'', '/moved'));
+      return execute(req);
+    };
+    const read=await tool(id,'snapshot');
+    assert.deepEqual([stops,notices,nav.result?.url,nav.result?.after?.url,read.error?.code],
+      [1,1,'https://profile.test/arrived','https://profile.test/arrived','target_changed']);
+    console.log('Escape armed before settle, one notice, final URL and route mismatch refusal');
+  }finally{
+    chrome.scripting.executeScript=execute;
+    chrome.tabs=original;
+    env.revoke('p'+id,true);
+    await p.close();
+  }
+}
+async function blockedAfterClick(){
+  const id=373,p=await fixture(id,0),execute=chrome.scripting.executeScript;
+  const config=vm.runInContext('config',env);
+  try{
+    await p.evaluate(()=>{
+      document.body.innerHTML='<button>Next</button>';
+      document.querySelector('button').onclick=()=>writes.push('clicked');
+    });
+    const {uid}=(await tool(id,'snapshot')).result.controls[0];
+    chrome.scripting.executeScript=async req=>{
+      const result=await execute(req);
+      if(req.args[0].kind==='click')vm.runInContext("config={blocked_sites:['profile.test']}",env);
+      return result;
+    };
+    const response=await tool(id,'click',{uid});
+    assert.deepEqual(await p.evaluate(()=>writes),['clicked']);
+    assert.equal(response.error?.code,'site_blocked');
+    assert.match(response.error.message,/click.*sent.*do not repeat/i);
+    console.log('a blocked readback reports prior dispatch without replay');
+  }finally{
+    chrome.scripting.executeScript=execute;
+    env.priorConfig=config;
+    vm.runInContext('config=priorConfig',env);
+    env.revoke('p'+id,true);
+    await p.close();
+  }
+}
 try {
+  await blockedAfterClick();
+  await loadBoundaries();
+  await clickRecovery();
+  await recoveryBoundaries();
   await delayedConfirmation();
   await nestedChoices();
   await controlRecovery();
