@@ -1,6 +1,6 @@
 // Transparent newline JSON-RPC transport. Only the tool kind, origin, and optional target identity go to the desk.
 import {handoff} from './handoff.mjs';
-import {driverCommand,permitted,publicTools,matchingWindows} from './driver.mjs';
+import {renameTool,renameVaultItem,ownerForm,vaultTool,selectVaultSection,driverCommand,permitted,publicTools,matchingWindows} from './driver.mjs';
 import {desktopTool,valid,executeVerified,signature} from './verified.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {spawn} from 'node:child_process';
@@ -36,9 +36,9 @@ const args=driverCommand(profile);
 const child=spawn(args[0],args.slice(1),{stdio:['pipe','pipe','inherit'],windowsHide:true});
 const outstanding=new Map();
 let plan,witness,generation;
-const observations=new Map();
+const observations=new Map(),listedWindows=new Map();
 const wire=new Map(),active=new Map();
-function invalidate(){witness=undefined;bindings.clear();motion.clear();observations.clear();generation=undefined;}
+function invalidate(){witness=undefined;bindings.clear();motion.clear();observations.clear();listedWindows.clear();generation=undefined;}
 function releaseId(id){
  if(!wire.has(id))return;
  const original=wire.get(id);wire.delete(id);active.delete(original);return original;
@@ -65,6 +65,31 @@ const suppressed=new Set(),internal=new Map();
 // Child requests have new RPC IDs but keep the caller's MCP context.
 function driverCall(id,name,args,meta){
  return {jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args,_meta:meta}};
+}
+// Do not forward native trees, values, image data or raw errors to the client.
+async function navigateVault(c,id){
+ const local=async(name,args)=>{
+  await c.lease.verify();
+  if(c.cancelled||!outstanding.has(id))throw Error('Control interrupted.');
+  const key=randomUUID();
+  return new Promise((resolve,reject)=>{
+   const timer=setTimeout(()=>{void cancel(id,'Vault operation timed out. Never replay.');},6000);
+   c.movement=key;
+   internal.set(key,r=>{
+    clearTimeout(timer);c.movement=null;c.drain?.();
+    if(c.cancelled||r?.isError||!r?.structuredContent)reject(Error('Vault operation unavailable. Never replay.'));
+    else resolve(r.structuredContent);
+   });
+   toDriver(driverCall(key,name,args,c.meta));
+  });
+ };
+ let message;
+ if(c.name==='vault_rename'){
+  await renameVaultItem(c.args,local);
+  message='Verified the selected item title change.';
+ }else message='Verified sidebar selection: '+await selectVaultSection(c.args,local);
+ await c.lease.verify();
+ if(!c.cancelled)await response({jsonrpc:'2.0',id,result:{content:[{type:'text',text:message}]}});
 }
 async function travel(c,params){
  const id=randomUUID();
@@ -227,9 +252,13 @@ async function request(msg,owner){
   return;
  }
  const {name,arguments:params={}}=msg.params;
- let guarded;try{guarded=handoff(name,params)}catch(e){return error(msg.id,e.message)}
+ let guarded;try{guarded=handoff(name,params)}catch(e){
+  try{record({name},'refused','handoff_unsupported')}catch{}
+  return error(msg.id,e.message)
+ }
  if(!permitted(name,params))return error(msg.id,'Unsupported driver request. Nothing sent.');
- const c={sent:false,name,args:params,meta:msg.params._meta};
+ const vault=name==='vault_navigate'||name==='vault_rename';
+ const c={sent:false,name,args:params,meta:vault?undefined:msg.params._meta};
  // A separate audit row keeps the in-flight lease and its outcome intact.
  if(route==='Cua'&&name!=='pause_control'&&(outstanding.size||plan&&owner!==plan)){
   try{record(c,'refused','input_busy')}catch{return error(msg.id,'Desktop audit unavailable. No input sent.')}
@@ -268,6 +297,12 @@ async function request(msg,owner){
   let riskHint='';
 
   if(route==='Cua'){
+   if(vault){
+    const listed=listedWindows.get(params.session??'');
+    if(!listed||performance.now()-listed.at>60000||!listed.ids.has(params.pid+'-'+params.window_id))
+     throw Error('Use list_windows in this session first. No vault access attempted.');
+    c.listed=listed;
+   }
    c.physical=motion.validate(name,params);
    attributes.physicalPointer=!!c.physical;
    if(c.physical)c.checks=motion.checkPoints(name,params);
@@ -288,7 +323,7 @@ async function request(msg,owner){
   const run=c.target?.operation?await currentTurn():undefined;
   const task=taskScope(run,c.target);
   if(c.cancelled||!outstanding.has(msg.id))return;
-  const lease=await begin(name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task,msg.params?._meta?.['keebzy.dev/taskTitle']);
+  const lease=await begin(name==='vault_navigate'?'vault_'+params.section:name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task,msg.params?._meta?.['keebzy.dev/taskTitle'],vault&&chatForms?forms.ask:undefined);
   if(c.cancelled||!outstanding.has(msg.id)){await lease.end(false);return}
   c.lease=lease;
   if(owner){
@@ -305,8 +340,9 @@ async function request(msg,owner){
   if(epoch!==generation){invalidate();generation=epoch;}
   const session=params.session??'';
   if(lease.input){
-   if(performance.now()-(observations.get(session)??-Infinity)>60000)throw Error('Observe the target in this session first. Nothing sent.');
-   observations.clear();
+   if(c.listed&&c.listed!==listedWindows.get(session))throw Error('Window list expired. No vault access attempted.');
+   if(performance.now()-(c.listed?.at??observations.get(session)??-Infinity)>60000)throw Error('Observe the target in this session first. Nothing sent.');
+   observations.clear();listedWindows.clear();
   }
   if(name==='run_steps'&&Array.isArray(params.steps)){
    const seen=new Set();
@@ -349,6 +385,7 @@ async function request(msg,owner){
    throw Error('Task ownership changed during review. No input sent. Observe again.');
   await lease.verify();
   if(c.cancelled||!outstanding.has(msg.id))return;
+  if(vault)return await navigateVault(c,msg.id);
   if(c.physical)motion.consume(params);
   c.sent=true;toDriver(msg);
  }catch(e){
@@ -383,6 +420,16 @@ async function response(msg){
   if(route==='Cua'&&ok){
    if(c.name==='start_session'||c.name==='end_session')bindings.clear(c.args.session??'');
    const value=msg.result?.structuredContent;
+   if(c.name==='list_windows'){
+    const session=c.args.session??'';
+    listedWindows.delete(session);
+    if(Array.isArray(value?.windows)){
+     const ids=new Set(value.windows.filter(w=>Number.isSafeInteger(w.pid)&&Number.isSafeInteger(w.window_id))
+      .map(w=>w.pid+'-'+w.window_id));
+     if(listedWindows.size>=32)listedWindows.delete(listedWindows.keys().next().value);
+     listedWindows.set(session,{ids,at:performance.now()});
+    }
+   }
    if(c.name==='get_window_state'&&value?.window_id){
     bindings.remember(value,c.args);
     if(c.guarded&&Array.isArray(msg.result.content)){
@@ -419,10 +466,12 @@ async function response(msg){
 const upstream=createInterface({input:process.stdin}),downstream=createInterface({input:child.stdout});
 const passthrough=new Set();
 const startup=new Map();
-let closed=false;
+let closed=false,chatForms=false,initialized=false;
+const forms=ownerForm(msg=>{if(!closed)process.stdout.write(JSON.stringify(msg)+'\n')});
 upstream.on('line',line=>{
  let msg;try{msg=JSON.parse(line)}catch{return}
- if(!msg||typeof msg.method!=='string')return;
+ if(!msg||closed)return;
+ if(typeof msg.method!=='string'){forms.answer(msg);return;}
  if(msg.method==='notifications/cancelled'){
   const internalId=active.get(msg.params?.requestId);if(!internalId)return;
   msg.params.requestId=internalId;
@@ -432,7 +481,11 @@ upstream.on('line',line=>{
   }
   const id=randomUUID();wire.set(id,msg.id);active.set(msg.id,id);msg.id=id;
   if(['initialize','ping','tools/list'].includes(msg.method))passthrough.add(id);
-  if(msg.method==='initialize'){
+  if(msg.method==='initialize'&&!initialized){
+   initialized=true;
+   const offer=msg.params?.capabilities?.elicitation;
+   chatForms=!!offer&&typeof offer==='object'&&!Array.isArray(offer)&&
+     (Object.keys(offer).length===0||!!offer.form&&typeof offer.form==='object'&&!Array.isArray(offer.form));
    // Advisory only. Every tool still acquires and verifies its own lease.
    startup.set(id,dispatch({op:'gate',route,id:randomUUID()}).then(gate=>{
     if(!closed&&!outstanding.size)visual.warm(gate);
@@ -466,6 +519,8 @@ downstream.on('line',async line=>{
     description:'For duplicate titles, pass the observed window_id together with pid and observe_title. Never guess an ID.'};
    listing.inputSchema.properties.observe_title={type:'string',minLength:1,maxLength:300,
     description:'Filter by exact title. One match includes observation from get_window_state (elements, no screenshot). Check title, PID and window_id before use. Not for browser handoff.'};
+   if(!msg.result.tools.some(t=>t.name===vaultTool.name))msg.result.tools.push(vaultTool);
+   if(!msg.result.tools.some(t=>t.name===renameTool.name))msg.result.tools.push(renameTool);
    if(!msg.result.tools.some(t=>t.name===desktopTool.name))msg.result.tools.push(desktopTool);
    if(!msg.result.tools.some(t=>t.name===pauseTool.name))msg.result.tools.push(pauseTool);
    if(!msg.result.tools.some(t=>t.name===resumeTool.name))msg.result.tools.push(resumeTool);

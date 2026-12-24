@@ -17,6 +17,9 @@ internal sealed class ControlRequest {
     public string op, client, route, action, site, risk, id, thread;
     internal int caller;
     internal long callerStarted;
+    internal long vaultStarted,reviewUntil;
+    public bool ownerForm {get;set;}
+    public string[] rename {get;set;}
     public string[] sites {get;set;}
     public string colorKey {get;set;}
     internal string inventory,modeKey,modeIntegration;
@@ -39,6 +42,7 @@ internal sealed class ControlRequest {
 }
 internal sealed class Work {
     internal string colorKey;
+    internal long vaultStarted;
     internal ControlRequest grant;
     internal long activity;
     internal bool completed,lost;
@@ -660,6 +664,10 @@ internal sealed class ControlState {
             case "wait":return "Waiting";
             case "new_page":case "navigate_page":case "browser_navigate":return "Opening page";
             case "click":case "click_at":case "browser_click":return "Clicking";
+            case "vault_rename":return "Rename 1Password item";
+            case "vault_favorites":return "Favorites";
+            case "vault_all_items":return "All Items";
+            case "vault_watchtower":return "Watchtower";
             case "verified_input":return "Editing control";
             default:return s.Replace('_',' ');
         }
@@ -672,11 +680,15 @@ internal sealed class ControlState {
     [DllImport("user32.dll")] static extern bool EnumWindows(VisitWindow callback,IntPtr context);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
     internal Func<bool> privateDesktop;
     bool VisibleVault(){
         try{
             return !EnumWindows(delegate(IntPtr window,IntPtr unused){
                 if(!IsWindowVisible(window)||IsIconic(window))return true;
+                // DWM can keep a background window WS_VISIBLE while excluding it from the desktop.
+                int cloaked;
+                if(DwmGetWindowAttribute(window,14,out cloaked,sizeof(int))==0&&cloaked!=0)return true;
                 int pid;
                 if(GetWindowThreadProcessId(window,out pid)==0)return false;
                 if(pid==Process.GetCurrentProcess().Id)return true;
@@ -716,7 +728,7 @@ internal sealed class ControlState {
     }
     internal bool Choose(Review review,string choice){
         var r=waiting.Keys.Concat(grants.Keys).FirstOrDefault(q=>q.review==review);
-        if(r==null)return false;
+        if(r==null||r.vaultStarted!=0&&Now>=r.reviewUntil)return false;
         // Active leases keep the grant reference until completion. Removing
         // the grant blocks their next poll without releasing the physical seat.
         if(choice=="revoke")return grants.Remove(r);
@@ -799,17 +811,49 @@ internal sealed class ControlState {
         }
         if(waiting.Values.Any(w=>w.Key==job.Key))return "approval_pending";
         r.review=new Review{id=Guid.NewGuid().ToString("N"),modeKey=r.modeKey,modeIntegration=r.modeIntegration,client=r.client,
-            destination=subject,action=scope,kind="desktop",task=task,
+            destination=subject,action=scope,kind=r.vaultStarted!=0?"vault":"desktop",task=task,
             standing=!task&&risk=="Access"&&(subject.StartsWith("https://",StringComparison.Ordinal)||subject.StartsWith("http://",StringComparison.Ordinal)||Path.IsPathRooted(subject))};
         if(seat==job.Key)seat=null;
         contenders.Remove(job.Key);
         waiting.Add(r,job);Seen(job.client,job.source);Change(false);
         return "owner_pending";
     }
+    // A title change always names the vault, original item and new title.
+    internal static bool ValidRename(string[] names){
+        return names!=null&&names.Length==3&&names.All(s=>s!=null&&s.Length<=80&&s==s.Trim()&&
+            Regex.IsMatch(s,@"\A[\p{L}\p{N}][\p{L}\p{M}\p{N} ._@()+-]*\z"))&&
+            names.Distinct(StringComparer.OrdinalIgnoreCase).Count()==3;
+    }
+    internal bool DecideForm(ControlRequest r,bool approve){
+        return r.ownerForm&&r.vaultStarted!=0&&r.review!=null&&r.review.kind=="vault"&&
+            waiting.ContainsKey(r)&&Choose(r.review,approve?"once":"deny");
+    }
+    // It never grants get_window_state, arbitrary clicks or display capture.
+    internal static bool VaultNavigation(ControlRequest r,string app){
+        return app=="1password"&&r.route=="Cua"&&r.op=="enter"&&r.input&&!r.observe&&
+            !r.physicalPointer&&String.IsNullOrEmpty(r.transfer)&&String.IsNullOrEmpty(r.task)&&
+            (r.action=="vault_rename"?ValidRename(r.rename):r.rename==null&&
+             (r.action=="vault_favorites"||r.action=="vault_all_items"||r.action=="vault_watchtower"));
+    }
     internal string Permit(string subject,string risk,Work job,ControlRequest request=null){
         string decision="";
         if(subject!=""&&settings.permissions.TryGetValue(subject,out decision)&&decision=="block")return "blocked_target";
-        if(job.route=="Desktop"&&job.action=="Reading screen"&&settings.permissions.Any(p=>p.Value=="block"&&Path.IsPathRooted(p.Key)))return "blocked_target";
+        if(request!=null&&request.vaultStarted!=0){
+            if(!ownerQueue||request.policy==null||!request.policy.valid||Peer!=""||
+               !VaultNavigation(request,Path.GetFileNameWithoutExtension(subject).ToLowerInvariant()))return "blocked_target";
+            // Never convert a pending or denied Copilot review into an automatic grant.
+            if(request.policy.mode=="autopilot")return request.review==null?"ok":"mode_changed";
+            if(request.policy.mode!="copilot")return "blocked_target";
+            if(request.review==null)request.reviewUntil=Now+55000;
+            if(Now>=request.reviewUntil)return "approval_timeout";
+            string purpose="Select this section in 1Password once";
+            if(request.action=="vault_rename"){
+                purpose=String.Format("Vault “{0}” · Change only “{1}” to “{2}”",request.rename[0],request.rename[1],request.rename[2]);
+            }
+            return ReviewAction(request,job,subject,purpose);
+        }
+        // Full display requests check the live desktop at enter, verify and leave.
+        // A rule for a closed app alone does not indicate its pixels are present.
         // Browser worker separately binds consequential operations to the observed target.
         bool inferred=job.route=="Chrome"&&risk=="possible_submit";
         // Cua distinguishes text locally. The enrolled Workstation clipboard_set
@@ -1102,6 +1146,11 @@ internal sealed class ControlState {
         if(r.op=="poll"||r.op=="witness"){
             if(item==null||item.lost||!item.active||item.route!=r.route||item.until<Now)return "expired";
             if(r.op=="witness"&&(source==Sources.Unknown||r.route!="Chrome"))return "unattributed_source";
+            if(item.vaultStarted!=0){
+                string image;long started;
+                if(App(item.hwnd,item.pid)!=item.subject||!Sources.Describe((uint)item.pid,out image,out started)||
+                   image!=item.subject||started!=item.vaultStarted)return "target_changed";
+            }
             if(item.input&&Peer!=""){RevokeForPeer();return "peer_control";}
             if(item.active&&item.fullDisplay&&privateDesktop())return "sensitive_desktop";
             if(r.sites!=null){
@@ -1146,7 +1195,14 @@ internal sealed class ControlState {
             string status=WindowIdentity(r.hwnd,r.pid,out subject);
             if(status!="ok")return status;
             string app=Path.GetFileNameWithoutExtension(subject).ToLowerInvariant();
-            if(Protection.builtinProtected.Contains(app)||Protection.passwordApps.Contains(app))return "blocked_target";
+            if(Protection.builtinProtected.Contains(app))return "blocked_target";
+            if(Protection.passwordApps.Contains(app)){
+                if(!VaultNavigation(r,app))return "blocked_target";
+                string image;long started;
+                if(!Sources.Describe((uint)r.pid,out image,out started)||image!=subject||started<=0||
+                   (r.vaultStarted!=0&&r.vaultStarted!=started))return "target_changed";
+                r.vaultStarted=started;
+            }else if(r.action.StartsWith("vault_",StringComparison.Ordinal)||r.vaultStarted!=0)return "blocked_target";
         }else{
             subject=Site(r);
             if(!String.IsNullOrEmpty(r.site)&&subject=="")return "target_changed";
@@ -1175,6 +1231,8 @@ internal sealed class ControlState {
         item.action=Friendly(r.action);item.subject=subject;item.risk=r.risk;
         item.transfer=r.transfer;
         item.physicalPointer=r.physicalPointer;
+        if(r.action.StartsWith("vault_",StringComparison.Ordinal)&&r.vaultStarted==0)return "blocked_target";
+        item.vaultStarted=r.vaultStarted;
         item.hwnd=r.hwnd;item.pid=r.pid;
         if(r.op=="target"||subject!=""||!String.IsNullOrEmpty(r.risk)||r.route=="Desktop"||r.route=="Cua"){
             string outcome=Permit(subject,r.risk,item,r);
@@ -1191,7 +1249,7 @@ internal sealed class ControlState {
         // An approval prompt runs a nested message loop. Recheck before granting.
         if((physical||r.input)&&Peer!="")return "peer_control";
         if(r.op=="enter")item.fullDisplay=(r.route=="Cua"&&r.action=="get_desktop_state")||
-            (r.route=="Desktop"&&r.action=="screenshot");
+            (r.route=="Desktop"&&item.action=="Reading screen");
         if(item.fullDisplay&&privateDesktop())return "sensitive_desktop";
         if(r.transfer!=null&&Transfer(r,source,item)!="ok")return "withdrawn";
         if(physical){

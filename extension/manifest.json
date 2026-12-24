@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Keebzy",
-  "version": "0.5.9",
+  "version": "0.5.10",
   "description": "Lets an AI agent work in this browser profile through the Keebzy app on this computer. Shows who is working and lets you stop it.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApqDxjNZ4GHN1t5cQaTxPCI9gFwLTSKwqVgVQbnsM+7kXFIorPfXeLEfv33zUbwt3DGskAYnMOuVOWeG61ohMUp++6+r2YCwDG+aNkvS3WKzUwuwCensSPYvdfiXkH/5Tof7HsQ4LGyxca2NdEXuwuLEefjrGJb2HYHvie4pnvaQAN4FxIQn4wUeRBvkSJoSN5Qmjg9owwhdhoX1ZGhMfvU6ezOxw+xVeAIgBv9azt3A2tF7MvMtoDiAToHkVX2VsQLf1ENiBYWmhpSGtPuWZxy9z4MT6K3REdcRhesvWBrMUprum5QWLDRTdzTaHWXlDNQozEokHlxzoIHzqWwnTaQIDAQAB",
   "minimum_chrome_version": "116",

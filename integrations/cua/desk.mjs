@@ -145,7 +145,7 @@ export class WindowBindings{
 }
 export function classify(name,args={},route=''){
  const observe=/^(list_pages|take_snapshot|take_screenshot|browser_snapshot|browser_take_screenshot|browser_tabs|get_window_state|get_desktop_state|get_browser_state|list_windows|get_accessibility_tree|get_screen_size|presence_use_tab)$/.test(name)&&(!args.action||args.action==='list');
- const input=new Set(['click','double_click','right_click','drag','hover','fill','type_text','set_value','bring_to_front','press_key','move_cursor','hotkey','scroll','clipboard_write','invoke','select_option','navigate_page','upload','run_steps']).has(name);
+ const input=/^vault_(all_items|favorites|watchtower|rename)$/.test(name)||new Set(['click','double_click','right_click','drag','hover','fill','type_text','set_value','bring_to_front','press_key','move_cursor','hotkey','scroll','clipboard_write','invoke','select_option','navigate_page','upload','run_steps']).has(name);
  let risk='';
  if(/upload|set_input_files|file_upload/.test(name))risk='upload';
  else if(/download|save_as/.test(name))risk='download';
@@ -171,13 +171,14 @@ export function classify(name,args={},route=''){
  else if(/type|fill/.test(name)&&(args.submit===true||args.press_enter===true))risk='possible_submit';
  return {observe,input,risk,site:origin(args.url)};
 }
-function transact(pipe,data){
+function transact(pipe,data,ask){
  return new Promise((resolve,reject)=>{
   const socket=connect('\\\\.\\pipe\\'+pipe);
+  socket.setEncoding('utf8');
   const timer=setTimeout(()=>finish(Error('Timed out')),27500);
-  let done=false,sent=false,buf='';
+  let done=false,sent=false,buf='',closeForm;
   function finish(err,msg){
-   if(done)return;done=true;clearTimeout(timer);socket.destroy();
+   if(done)return;done=true;clearTimeout(timer);socket.destroy();closeForm?.();
    if(err)reject(err);else resolve(msg);
   }
   socket.on('error',e=>{if(!sent&&(e.code==='ENOENT'||e.code==='EBUSY'))e.unopened=true;finish(e)});
@@ -190,14 +191,22 @@ function transact(pipe,data){
     const end=buf.indexOf('\n'),line=buf.slice(0,end);buf=buf.slice(end+1);
     try{
      const reply=JSON.parse(line);
-     if(reply.reviewPending===true){timer.refresh();continue}
+     if(reply.reviewPending===true){
+      timer.refresh();
+      if(ask&&!closeForm&&/^[0-9a-f]{32}$/.test(reply.formId)&&typeof reply.ownerForm==='string'&&reply.ownerForm.length<=512){
+       closeForm=ask(reply.ownerForm,approved=>{
+        if(!done&&!socket.destroyed)socket.write(reply.formId+(approved?'Y':'N'));
+       });
+      }
+      continue;
+     }
      return finish(null,reply);
     }catch(e){return finish(e)}
    }
   });
  });
 }
-export async function dispatch(data){
+export async function dispatch(data,ask){
  if(!currentProfile())return {result:'stale_adapter'};
  if(!installed||existsSync(path.join(root,'desk','recovery.blocked')))return {result:'control_offline'};
  try{
@@ -209,7 +218,7 @@ export async function dispatch(data){
   // reached a socket, even without a reply, is never safe to repeat.
   const deadline=performance.now()+160;
   for(;;){
-   try{return await transact(pipe,wire)}
+   try{return await transact(pipe,wire,ask)}
    catch(e){
     if(!e.unopened||performance.now()>=deadline||existsSync(path.join(root,'desk','recovery.blocked'))||readFileSync(config,'utf8').trim()!==pipe)throw e;
     await sleep(8);
@@ -296,7 +305,7 @@ export function displayTitle(value){
     /:\/\/|\b(?:password|passcode|token|secret|api[_ -]?key)\s*[:=]|\bbearer\s+\S+|(?:sk-|ghp_|github_pat_)[\w-]{12,}|[\w-]{36,}/i.test(value))return '';
  return Array.from(value.replace(/\s+/gu,' ').trim()).slice(0,120).join('');
 }
-export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task,title){
+export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task,title,ask){
  const info=classify(name,args,route);
  // Chrome checks the actual focused document immediately before Enter.
  if(route==='Chrome'&&name==='press_key'&&/(^|[+])enter$/i.test(args.key))info.risk='';
@@ -305,7 +314,10 @@ export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomU
  if(route==='Cua'&&args.physicalPointer===true)base.physicalPointer=true;
  if(route==='Cua'&&Number.isSafeInteger(args.hwnd)&&Number.isSafeInteger(args.pid)&&args.hwnd>0&&args.pid>0){base.hwnd=args.hwnd;base.pid=args.pid}
  if(route==='Cua'&&args.session?.startsWith?.('tc-'))base.transfer=args.session;
- const reply=await dispatch({...base,op:'enter'});
+ const request={...base,op:'enter'};
+ if(name==='vault_rename')request.rename=[args.vault,args.item,args.newTitle];
+ if(ask)request.ownerForm=true;
+ const reply=await dispatch(request,ask);
  if(route==='Cua'&&name==='get_window_state'&&base.hwnd&&reply?.result==='target_changed'){
   const error=Error('Keebzy target_changed. No input sent. Call list_windows in the same session, then verify the intended window before continuing.');
   error.code='stale_window_observation';

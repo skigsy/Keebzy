@@ -171,6 +171,85 @@ sealed class ControllerChecks {
             risk="possible_submit",id=Guid.NewGuid().ToString("N"),input=true};
         Func<ControlRequest,Work> job=r=>new Work{client=r.client,id=r.id,route=r.route,source=fixture,
             policy=policy,modeKey=r.modeKey,modeIntegration=r.modeIntegration,action="Clicking",active=true,until=desk.Now+8000};
+        var vault=request(null);vault.action="vault_favorites";vault.vaultStarted=123;
+        Assert(ControlState.VaultNavigation(vault,"1password"),"bounded vault navigation");
+        vault.transfer="tc-test";
+        Assert(!ControlState.VaultNavigation(vault,"1password"),"handoff cannot request protected navigation");
+        vault.transfer=null;
+        Assert(!ControlState.VaultNavigation(request(task),"1password"),"generic vault click remains blocked");
+        // Session policy comes from the owner, independently of T3 form support.
+        Assert(ModePolicy.Set(desk.ModeFile,"sessions",vault.modeKey,"autopilot"),"select vault Autopilot");
+        var autoPolicy=ModePolicy.Read(desk.ModeFile,vault.modeKey,fixture.id);
+        vault.policy=new ModePolicy{mode="autopilot",valid=false};
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="blocked_target","unverified Autopilot");
+        vault.policy=autoPolicy;
+        desk.peer=()=>"active";
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="blocked_target","peer retains control");
+        desk.peer=null;
+        Assert(desk.Permit("Other.exe","",job(vault),vault)=="blocked_target","wrong vault app");
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="ok"&&vault.review==null,
+            "Autopilot works without a chat form");
+        foreach(string action in new[]{"vault_favorites","vault_all_items","vault_watchtower","vault_rename"}){
+            var auto=request(null);
+            auto.vaultStarted=123;auto.action=action;auto.policy=autoPolicy;auto.ownerForm=true;
+            if(action=="vault_rename")auto.rename=new[]{"Sandbox","Test entry","Updated entry"};
+            var item=job(auto);item.policy=autoPolicy;
+            Assert(desk.Permit("1Password.exe","",item,auto)=="ok"&&auto.review==null&&
+                !desk.waiting.ContainsKey(auto)&&!desk.DecideForm(auto,true),"no Autopilot prompt for "+action);
+            desk.settings.permissions["1Password.exe"]="block";
+            Assert(desk.Permit("1Password.exe","",item,auto)=="blocked_target","block beats Autopilot");
+            desk.settings.permissions.Remove("1Password.exe");
+            auto.transfer="handoff";
+            Assert(desk.Permit("1Password.exe","",item,auto)=="blocked_target","no vault handoff");
+            auto.transfer=null;
+            if(action=="vault_rename")auto.rename=new[]{"Sandbox","Same","Same"};
+            else auto.action="click";
+            Assert(desk.Permit("1Password.exe","",item,auto)=="blocked_target","no broader vault controls");
+        }
+        Assert(ModePolicy.Set(desk.ModeFile,"sessions",vault.modeKey,"passenger"),"select Passenger");
+        vault.policy=ModePolicy.Read(desk.ModeFile,vault.modeKey,fixture.id);
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="blocked_target","Passenger cannot edit");
+        Assert(ModePolicy.Set(desk.ModeFile,"sessions",vault.modeKey,null),"clear fixture override");
+        vault.policy=policy;
+        desk.settings.permissions["1Password.exe"]="block";
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="blocked_target","explicit vault block");
+        desk.settings.permissions["1Password.exe"]="allow";
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="owner_pending"&&vault.review.kind=="vault"&&
+            !vault.review.standing&&!vault.review.task,"standing allow still requires individual approval");
+        vault.policy=autoPolicy;
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="mode_changed","mode switch cannot grant pending review");
+        vault.policy=policy;
+        Assert(desk.Choose(vault.review,"once")&&!desk.Choose(vault.review,"once")&&
+            desk.Permit("1Password.exe","",job(vault),vault)=="ok","one owner decision");
+        Assert(desk.Permit("1Password.exe","",job(vault),vault)=="interrupted","decision consumed");
+        foreach(string scenario in new[]{"chat","button","decline","expired","revoked","changed","untrusted"}){
+            var rename=request(null);
+            rename.action="vault_rename";rename.rename=new[]{"Sandbox","Test entry","Updated entry"};
+            rename.vaultStarted=123;rename.ownerForm=scenario!="untrusted";
+            Assert(ControlState.VaultNavigation(rename,"1password"),"bounded title change");
+            Assert(!ControlState.VaultNavigation(rename,"other"),"app mismatch");
+            var workItem=job(rename);
+            Assert(desk.Permit("1Password.exe","",workItem,rename)=="owner_pending"&&
+                rename.review.action.Contains("Updated entry")&&!rename.review.task&&!rename.review.standing,"exact title review");
+            Assert(!desk.DecideForm(vault,true),"other review cannot approve");
+            string expect="ok";
+            if(scenario=="button"||scenario=="untrusted"){
+                if(scenario=="untrusted")Assert(!desk.DecideForm(rename,true),"untrusted transport");
+                Assert(desk.Choose(rename.review,"once")&&!desk.DecideForm(rename,true),"button first");
+            }else if(scenario=="expired"||scenario=="revoked"){
+                if(scenario=="revoked")desk.CancelReviews(rename.client,rename.id);
+                else rename.reviewUntil=desk.Now;
+                Assert(!desk.DecideForm(rename,true)&&!desk.Choose(rename.review,"once"),"expired or revoked");
+                expect=scenario=="revoked"?"interrupted":"approval_timeout";
+            }else{
+                Assert(desk.DecideForm(rename,scenario!="decline")&&!desk.Choose(rename.review,"once"),"single chat decision");
+                if(scenario=="changed"){rename.rename[1]="Decoy";expect="interrupted";}
+                if(scenario=="decline")expect="owner_declined";
+            }
+            Assert(desk.Permit("1Password.exe","",workItem,rename)==expect,"rename outcome "+scenario);
+            desk.CancelReviews(rename.client,rename.id);
+        }
+        Assert(!ControlState.ValidRename(new[]{"A","name","name"})&&!ControlState.ValidRename(new[]{"A","x|y","z"}),"invalid title scope");
         var first=request(task);var owner=job(first);
         Assert(desk.Permit(app,first.risk,owner,first)=="owner_pending"&&first.review.task,"task review");
         Assert(desk.Choose(first.review,"all")&&desk.Permit(app,first.risk,owner,first)=="ok","task grant");
@@ -612,12 +691,47 @@ sealed class ControllerChecks {
         Assert(saved.settings.minimal&&!saved.IsStopped("demo","Desktop")&&saved.IsStopped("other","Desktop"),"persisted signed release");
         Assert(saved.Handle(Enter("demo","click"),Sources.LocalTest)=="observe_first","fresh observation on resumed pipe");
     }
+    static void OwnerHostChecks(){
+        string node=@"C:\Program Files\Node\node.exe",provider=@"C:\Provider\codex.exe",host=@"C:\T3\T3.exe";
+        string script=@"C:\Test Launcher\mcp-session.mjs";
+        var source=new Source("t3","T3","T3",System.Drawing.Color.White){
+            match="adapter",matchImage=node,ownerProvider=provider,primaryHost=host};
+        var chain=new System.Collections.Generic.List<string>{node,provider,host};
+        Assert(Sources.OwnerChain(source,chain),"exact enrolled launcher chain");
+        foreach(var wrong in new[]{new[]{node,host},new[]{node,@"C:\Other\codex.exe",host},
+            new[]{node,provider,@"C:\Other\T3.exe"},new[]{node,"shell",provider,host}})
+            Assert(!Sources.OwnerChain(source,wrong.ToList()),"wrong host chain");
+        string command="\""+node+"\" \""+script+"\" Cua";
+        Assert(Sources.ScriptCommand(command,node,script),"two quoted script paths");
+        Assert(!Sources.ScriptCommand(command+" extra",node,script),"no extra arguments");
+        Assert(!Sources.ScriptCommand(command.Replace(" Cua"," Chrome"),node,script),"no wrong route");
+        Assert(!Sources.ScriptCommand(command.Replace("mcp-session","other"),node,script),"no other launcher");
+        var meta=new System.Collections.Generic.Dictionary<string,object>{
+            {"runtimeMode","approval-required"},{"providerInstanceId","codex"},{"archived",false},{"status","running"}};
+        Assert(Delivery.HumanApproval(meta),"supervised Codex");
+        foreach(var mode in new[]{"full-access","auto-accept-edits","auto","unknown",null}){
+            meta["runtimeMode"]=mode;
+            Assert(!Delivery.HumanApproval(meta),"never auto-accept "+mode);
+        }
+        meta["runtimeMode"]="approval-required";meta["archived"]=true;
+        Assert(!Delivery.HumanApproval(meta),"archived thread");
+        meta["archived"]=false;meta["status"]="idle";
+        Assert(!Delivery.HumanApproval(meta),"idle thread");
+        meta["status"]="running";meta["providerInstanceId"]="other";
+        Assert(!Delivery.HumanApproval(meta),"unenrolled provider");
+    }
     static int Main(string[] args){
         try{
+            // Fixture-only provenance probe. No controller, lease, review or input.
+            if(args.Length==3&&args[0]=="form-probe"){
+                var turn=Delivery.ApprovalTurn(Sources.T3,int.Parse(args[1]),args[2]);
+                Console.WriteLine(turn??"withheld");return 0;
+            }
             if(args.Length==1&&args[0]=="owner-pipe"){OwnerPipe();return 0;}
             if(args.Length==1&&(args[0]=="browser"||args[0]=="background")){FixtureDesk(args[0]=="background");return 0;}
             if(args.Length==1){CheckAdapter(args[0]);return 0;}
             string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"synthetic-"+Guid.NewGuid().ToString("N"));
+            OwnerHostChecks();
             var s=new ControlState(root);
             var fixture=Sources.LocalTest;
             Assert(fixture!=Sources.Unknown,"Invalid fallback");
@@ -737,6 +851,13 @@ sealed class ControllerChecks {
             Assert(s.Handle(request,fixture)=="ok","fixture read");
             request.op="leave";s.privateDesktop=()=>true;
             Assert(s.Handle(request,fixture)=="sensitive_desktop","vault appears during capture");
+            var screen=new ControlRequest{op="enter",client="workstation",route="Desktop",action="screenshot",id="screen",observe=true};
+            s.settings.permissions[@"C:\Fixture\Closed.exe"]="block";
+            s.privateDesktop=()=>false;
+            Assert(s.Handle(screen,fixture)=="ok","closed blocked app has no visible pixels");
+            screen.op="leave";s.privateDesktop=()=>true;
+            Assert(s.Handle(screen,fixture)=="sensitive_desktop","private pixels before screen delivery");
+            s.settings.permissions.Remove(@"C:\Fixture\Closed.exe");
             request.op="enter";request.input=true;request.action="set_value";request.observe=false;
             s.peer=()=>"other";
             Assert(s.Handle(request,fixture)=="peer_control","peer conflict");

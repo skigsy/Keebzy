@@ -609,7 +609,104 @@ async function suspendedReadback(){
     env.revoke('p'+id,true);
   }
 }
+async function controlRecovery(){
+  const id=101,p=await fixture(id,0), read=async opts=>(await tool(id,'snapshot',opts)).result;
+  await p.evaluate(()=>{
+    document.body.innerHTML='<main><label>User support email</label><div role="combobox" tabindex="0" aria-label="User support email" aria-controls="choices" aria-expanded="false">Choose</div><div id="choices" role="listbox" hidden><div role="option" aria-selected="false">Support</div></div><button>Next</button><div tabindex="0">Scrolling pane</div></main>';
+    const t=document.querySelector('[role=combobox]'),o=document.querySelector('[role=option]');
+    t.onclick=()=>setTimeout(()=>{t.setAttribute('aria-expanded','true');o.parentElement.hidden=false},30);
+    o.onclick=()=>{writes.push('Support');o.setAttribute('aria-selected','true')};
+  });
+  const trigger=(await read({controlQuery:'User support email',controlExact:true})).controls[0];
+  assert.equal(trigger.role,'combobox');
+  const open=await tool(id,'click',{uid:trigger.uid});
+  const options=open.result.after.controls.filter(c=>c.parent===trigger.popup&&c.name==='Support');
+  assert.equal(options.length,1);
+  const picked=await tool(id,'click',{uid:options[0].uid});
+  assert(picked.result.after.controls.find(c=>c.uid===options[0].uid).selected);
+  assert.deepEqual(await p.evaluate(()=>writes),['Support']);
+  assert.equal(picked.result.after.hints.length,1);
+  await p.evaluate(()=>{
+    document.body.innerHTML='<select id="choice"><option value="x">East</option><option value="x">West</option><option>North</option><option>North</option></select><button>Next</button>';
+    choice.onchange=()=>writes.push(choice.selectedIndex);
+  });
+  const select=(await read()).controls[0];
+  assert.equal((await tool(id,'fill',{uid:select.uid,value:'West'})).result.after.controls[0].value,'West');
+  assert.equal((await tool(id,'fill',{uid:select.uid,value:'North'})).error.code,'ambiguous_or_disabled');
+  await read();
+  assert.equal((await tool(id,'append',{uid:select.uid,text:'East'})).error.code,'unsupported_append');
+  assert.deepEqual(await p.evaluate(()=>writes),['Support',1]);
+  await p.evaluate(()=>{
+    choice.onchange=()=>{choice.selectedOptions[0].value='substituted'};
+  });
+  const relabeled=(await read()).controls[0];
+  assert.equal((await tool(id,'fill',{uid:relabeled.uid,value:'East'})).error.code,'value_mismatch');
+  await p.evaluate(()=>{
+    document.body.innerHTML='<input aria-label="One"><input aria-label="Two"><button>Next</button>';
+    const fields=document.querySelectorAll('input');
+    fields[1].onchange=()=>fields[0].value='changed';
+    document.querySelector('button').onclick=()=>writes.push('unexpected');
+  });
+  const form=(await read()).controls;
+  const batch=await tool(id,'fill_form',{fields:form.slice(0,2).map(c=>({uid:c.uid,value:'typed'})),submit:form[2].uid});
+  assert.equal(batch.error.code,'value_mismatch');
+  const next=(await read()).controls[2];await p.evaluate(()=>document.querySelector('button').textContent='Changed');
+  assert.equal((await tool(id,'click',{uid:next.uid})).error.code,'stale_uid');
+  assert.deepEqual(await p.evaluate(()=>writes),['Support',1]);
+  await p.evaluate(()=>{
+    document.body.innerHTML='<button>Item</button>'.repeat(150)+'<div tabindex="0" role="combobox" aria-label="Region"></div>';
+    const focus=document.querySelector('div');focus.focus();focus.onkeydown=()=>writes.push('key');
+  });
+  const slice=await read({limit:150});assert.equal(slice.focus.kind,'combobox');
+  assert.equal(slice.controls.length,150);
+  await p.evaluate(()=>document.querySelector('button').focus());
+  assert.equal((await tool(id,'key',{key:'ArrowDown'})).error.code,'focus_changed');
+  console.log('popup ownership, focus outside page, selection, append, mid-form rollback and recycled targets');
+}
+async function singleConfirmation(){
+  for(const action of ['accepted','changed','declined','stray']){
+    const id=110+['accepted','changed','declined','stray'].indexOf(action),p=await fixture(id,0);
+    await p.evaluate(()=>{
+      document.body.innerHTML='<main><button>Publish app</button><dialog></dialog></main>';
+      document.querySelector('button').onclick=()=>{
+        const d=document.querySelector('dialog');
+        d.innerHTML='<h2>Push to production?</h2><p>Project A</p><button>Confirm</button>';d.showModal();
+        d.querySelector('button').onclick=()=>{writes.push('commit');d.close()};
+      };
+    });
+    await p.evaluate(name=>document.querySelector('main').dataset.profile=name,action);
+    const view=(await tool(id,'snapshot')).result;
+    if(action==='stray')await p.evaluate(()=>document.querySelector('button').click());
+    else{
+      const i=reviews().length,open=tool(id,'click',{uid:view.controls[0].uid});
+      await decide(await pending(i),'once');assert((await open).result?.ok);
+    }
+    const uid=(await tool(id,'snapshot')).result.controls.find(c=>c.name==='Confirm').uid;
+    const i=reviews().length,confirm=tool(id,'click',{uid});
+    if(action!=='stray'){
+      const entry=await pending(i);
+      if(action==='changed')await p.evaluate(()=>document.querySelector('dialog p').textContent='Project B');
+      await decide(entry,action==='declined'?'deny':'once');
+    }
+    const r=await confirm;
+    if(action==='accepted'){
+      assert(r.result?.ok);
+      assert.equal(r.result.effect,'unverified');
+      const before=reviews().length;
+      const fresh=await tool(id,'snapshot');
+      const reopen=tool(id,'click',{uid:fresh.result.controls[0].uid});
+      await decide(await pending(before),'once');assert((await reopen).result?.ok);
+      const again=(await tool(id,'snapshot')).result.controls.find(c=>c.name==='Confirm');
+      assert.equal((await tool(id,'click',{uid:again.uid})).error.code,'uncertain_input');
+    }
+    else assert.equal(r.error.code,action==='declined'?'owner_declined':'target_changed');
+    assert.deepEqual(await p.evaluate(()=>writes),action==='accepted'?['commit']:[]);
+  }
+  console.log('standalone confirmation approved once, changed, declined and unrelated');
+}
 try {
+  await controlRecovery();
+  await singleConfirmation();
   await suspendedWake();
   await waitCoverage();
   await openingObservation();

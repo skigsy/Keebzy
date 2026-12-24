@@ -507,7 +507,9 @@ async function handle(peer, data) {
   if (tab && (busy.has(id) || (owner && owner.session && owner.session !== session))) {
     return reply({ error: { code: 'tab_busy', message: 'Another agent is using this tab. No action sent. Choose another tab.' } });
   }
+  if(!read&&data.method!=='click')session.dialog=null;
   const call = { session, peer, id:data.id, port: channel, client: session.client, progress: p=>reply({progress:p}) };
+  if(data.method!=='click'||!params.visual)session.visual=null;
   if (tab) busy.set(id, call);
   session.call = call;
   session.finished = false;
@@ -529,6 +531,7 @@ async function handle(peer, data) {
         result.next='Verify the latest state. Do not repeat the action.';
       }
     }
+    if (result.match&&result.match!=='unique')session.outcome='Control '+result.match;
     if (result.ok===false) session.outcome=result.uncertain?'Check result':'Not completed';
     if(data.method==='verified' && result.ok===false) return reply({result});
     if(link.managed && call.site)await recheck(call);
@@ -587,7 +590,7 @@ async function target(pageId,call) {
   const tab = await chrome.tabs.get(pageId).catch(() => null);
   if (!tab) throw fail('no_page', 'No tab has that pageId. Call list_pages.');
   const win = await chrome.windows.get(tab.windowId);
-  if (tab.incognito || win.type !== 'normal' || !/^https?:/.test(tab.url || tab.pendingUrl || '')) {
+  if (tab.incognito || !['normal','popup'].includes(win.type) || !/^https?:/.test(tab.url || tab.pendingUrl || '')) {
     throw fail('unsupported_page', 'Keebzy works only in regular http and https tabs.');
   }
   if (siteBlocked(tab.url || tab.pendingUrl)) throw fail('site_blocked', 'That site is blocked in Keebzy config. Nothing sent.');
@@ -758,6 +761,18 @@ async function scopedFallback(tab, call, action, expected) {
     if (capture && !await chrome.permissions.contains({origins:['<all_urls>']}))
       throw fail('site_permission_required');
     current(call);
+    if(action.visual){
+      const witness=action.visual;
+      if(!await chrome.permissions.contains({origins:['<all_urls>']}))throw fail('site_permission_required');
+      const {data}=await readFrame(call,()=>chrome.debugger.sendCommand(scope,'Page.captureScreenshot',
+        {format:'png',fromSurface:true,captureBeyondViewport:false}));
+      if(await imageDigest(data)!==witness.digest)throw fail('target_changed','Capture changed. No click sent.');
+      await guard();
+      const final=await page(tabId,action);
+      if(Date.now()>witness.until||final.documentId!==seen.documentId||JSON.stringify(final.intent)!==JSON.stringify(expected)||
+        !await chrome.permissions.contains({origins:['<all_urls>']}))throw fail('target_changed');
+      current(call);
+    }
     if (capture) {
       const {data} = await readFrame(call, () => chrome.debugger.sendCommand(scope, 'Page.captureScreenshot',
         {format:'png',fromSurface:true,captureBeyondViewport:false}));
@@ -766,6 +781,12 @@ async function scopedFallback(tab, call, action, expected) {
       if (after.documentId !== seen.documentId || after.error ||
           !await chrome.permissions.contains({origins:['<all_urls>']})) throw fail('target_changed');
       current(call);
+      if(seen.surfaces?.length&&checked.viewport&&JSON.stringify(checked.viewport)===JSON.stringify(after.viewport)){
+        const captureId=approvalId();
+        call.session.visual={captureId,seen,tabId,windowId:tab.windowId,url:tab.url,
+          digest:await imageDigest(data),viewport:after.viewport,until:Date.now()+30000};
+        return {pageId:tabId,url:tab.url,title:tab.title,image:data,captureId,viewport:after.viewport,surfaces:seen.surfaces};
+      }
       return { pageId:tabId, url:tab.url, title:tab.title, image:data };
     }
     const mouse = action.kind === 'click';
@@ -784,10 +805,38 @@ async function scopedFallback(tab, call, action, expected) {
   }
 }
 
+async function imageDigest(data){
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(data));
+  return [...new Uint8Array(bytes)].join('.');
+}
+async function canvasClick(pageId,uid,point,call){
+  const witness=call.session.visual;
+  call.session.visual=null;
+  if(!witness||witness.tabId!==pageId||witness.captureId!==point.captureId||Date.now()>witness.until||
+     witness.seen!==call.session.snapshots.get(pageId)||call.task||hasUnresolved(call.session))throw fail('observe_first');
+  const surface=witness.seen.surfaces.find(c=>c.uid===uid);
+  if(!surface||![point.x,point.y].every(Number.isSafeInteger))throw fail('target_changed');
+  const tab=await target(pageId,call);
+  if(witness.url!==tab.url||witness.windowId!==tab.windowId)throw fail('target_changed');
+  const {viewport,digest,until}=witness;
+  const action={kind:'click',uid,trusted:true,visual:{viewport,digest,until,bounds:surface.bounds,x:point.x,y:point.y}};
+  const first=await page(pageId,action);
+  if(first.documentId!==witness.seen.documentId||!first.intent)throw fail('target_changed',first.message||'Canvas changed. No click sent.');
+  current(call);
+  if(call.session.mode!=='autopilot')await approve({session:call.session,port,id:approvalId(),pageId,show:true,
+    details:{client:call.client,color:ink(call.session),origin:new URL(tab.url).origin,kind:'commitment',
+      action:'Click observed canvas at '+point.x+', '+point.y,items:[],completed:0,remaining:1}});
+  current(call);
+  invalidateOthers(pageId,call.session);
+  const sent=await scopedFallback(tab,call,action,first.intent);
+  return after(pageId,call,{...sent,effect:'unverified',next:'Verify the visible result. Never repeat uncertain input.'});
+}
+
 function remember(view) {
   const seen = new Set(view.controls.map(c => c.uid));
   seen.documentId = view.documentId;
-  seen.focus = view.controls.find(c => c.focused)?.uid;
+  seen.surfaces = view.controls.filter(c=>c.role==='canvas'&&c.bounds&&!c.disabled&&!c.sensitive).map(c=>({uid:c.uid,bounds:c.bounds}));
+  seen.focus = view.focus?.key ?? null;
   return seen;
 }
 
@@ -795,7 +844,7 @@ async function act(pageId, call, action, glide = 160) {
   const snapshots = call.session.snapshots.get(pageId);
   call.uid=action.uid;
   if (action.uid ? !snapshots?.has(action.uid) : !snapshots) throw fail('stale_uid', 'Take a fresh snapshot of this tab before acting.');
-  if (action.trusted && action.kind==="key") action.focus=snapshots.focus||null;
+  if (action.kind==="key") action.focus=snapshots.focus||null;
   const tab = await target(pageId,call);
   await notice(pageId, call, action.append ? 'append' : action.kind);
   if (link.checkPeer) await recheck(call);
@@ -820,6 +869,8 @@ async function act(pageId, call, action, glide = 160) {
   let result = await page(pageId, call.task ? {...action,inspect:true} : action);
   if(action.expectedName && result.error && result.beforeInput)call.dispatching=false;
   if (result.approval) {
+    const opener = result.opener;
+    if(opener)call.session.dialog=null;
     current(call);
     if (result.origin !== new URL(tab.url).origin) throw fail('target_changed');
     const pending=await authorize(call,pageId,result,call.task);
@@ -833,18 +884,34 @@ async function act(pageId, call, action, glide = 160) {
       if (link.checkPeer) await recheck(call);
       current(call);
       action = { ...action, approved: result.review };
+      if(call.single){
+        // Consume a standalone decision before sending. A lost reply must not reopen it.
+        await consumeConfirmation(call, pageId);
+        current(call);
+      }
       attempted=true;
       result = await page(pageId, action);
+      if(opener && !result.error && !action.trusted && result.ok)
+        call.opened={action:opener,documentId:snapshots.documentId,windowId:tab.windowId,url:tab.url};
       // Only the click handler's explicit pre-input failures can relinquish
       // a receipt. A missing reply or a failed release is always uncertain.
       if (reservation && result.error && result.beforeInput) await releaseUnsent(reservation);
+      if (call.single && result.error && result.beforeInput) await chrome.storage.local.remove(call.single.key);
     } catch(error) {
       if (reservation && (!attempted || error.beforeInput)) await releaseUnsent(reservation);
       throw error;
     }
   }
   if (result.error) throw fail(result.error, result.message);
+  if(action.kind==='click'&&!call.opened)call.session.dialog=null;
   if (action.trusted) return scopedFallback(tab,call,action,result.intent);
+  if(action.kind==='fill'&&result.ok&&result.value!=='(hidden)'&&!action.expectedName){
+    const proof={kind:'readback',uid:action.uid,value:result.selection!=null?result.value:(action.append?result.value:action.value),selection:result.selection};
+    if(result.selection!=null)await page(pageId,{kind:'settle',quiet:200,max:1200});
+    current(call);
+    if(!action.append&&!(await page(pageId,proof)).ok)throw fail('value_mismatch','Field changed after input. Verify the result. Never replay.');
+    if(call.proofs)call.proofs.push(proof);
+  }
   if (result.watchText) {
     call.afterText = action.afterText;
     delete result.watchText;
@@ -1011,11 +1078,31 @@ async function verified({pageId,first,steps},call) {
 }
 const methods = {
   verified,
-  async handoff({pageId},call){
+  async handoff({pageId,focusWindow=false},call){
     const tab=await target(pageId,call);
-    if(!link.managed||!call.session.snapshots.has(pageId))throw fail('observe_first');
+    if(!link.managed)throw fail('observe_first');
+    if(!call.session.snapshots.has(pageId))await methods.snapshot({pageId},call);
+    const seen=call.session.snapshots.get(pageId);
+    if(!seen?.documentId)throw fail('observe_first');
     if(!tab.active||tab.pendingUrl)throw fail('target_changed');
     await recheck(call);
+    if(focusWindow===true){
+      const view=await page(pageId,{kind:'capture'});
+      if(view.documentId!==seen.documentId)throw fail('target_changed');
+      if(call.session.mode!=='autopilot')await approve({session:call.session,port,id:approvalId(),pageId,show:true,
+        details:{client:call.client,color:ink(call.session),origin:new URL(tab.url).origin,kind:'commitment',
+          action:'Focus the observed Chrome window for desktop handoff',items:[],completed:0,remaining:1}});
+      const latest=await target(pageId,call);
+      if(!latest.active||latest.windowId!==tab.windowId||latest.url!==tab.url||
+         (await page(pageId,{kind:'capture'})).documentId!==seen.documentId)throw fail('target_changed');
+      current(call);
+      await chrome.windows.update(tab.windowId,{focused:true});
+      const focused=(await chrome.windows.getAll()).filter(w=>w.focused);
+      if(focused.length!==1||focused[0].id!==tab.windowId||
+         (await chrome.windows.getLastFocused()).id!==tab.windowId||
+         (await page(pageId,{kind:'capture'})).documentId!==seen.documentId)
+        throw fail('target_changed','Chrome focus unverified. No desktop session issued. Reobserve before input.');
+    }
     const currentTab=await target(pageId,call);
     current(call);
     if(!currentTab.active||currentTab.pendingUrl||currentTab.windowId!==tab.windowId||currentTab.url!==tab.url)
@@ -1200,11 +1287,26 @@ const methods = {
     else call.session.snapshots.set(pageId, remember(snapshot));
     return { ...(arrival?.details ?? await info(tab, call.session)), ...snapshot };
   },
-  async click({ pageId, uid, trusted, task, afterText }, call) {
+  async click({ pageId, uid, trusted, task, afterText, visual }, call) {
     call.task=task;
+    if(visual!=null){
+      if(trusted!==true||task||afterText)throw fail('invalid_arguments');
+      return canvasClick(pageId,String(uid),visual,call);
+    }
     const result=await act(pageId,call,{kind:'click',uid:String(uid),trusted:trusted===true,afterText:task?undefined:afterText});
     if (result.preflight) return result;
-    return after(pageId,call,result);
+    const reply=await after(pageId,call,result);
+    if(call.single){
+      reply.effect='unverified';
+      reply.next='Check the external result. A sent confirmation does not prove completion. Never replay.';
+    }
+    if(call.opened&&reply.after){
+      const seen=call.session.snapshots.get(pageId);
+      const dialogs=call.session.catalog.get(pageId)?.inventory.filter(i=>i.operation==='confirm');
+      if(seen?.documentId===call.opened.documentId&&dialogs?.length===1&&dialogs[0].dialogId)
+        call.session.dialog={...call.opened,pageId,uid:dialogs[0].uid,proof:dialogs[0].dialogId,until:Date.now()+120000};
+    }
+    return reply;
   },
   async fill({ pageId, uid, value }, call) {
     return after(pageId, call, await act(pageId, call, { kind: 'fill', uid: String(uid), value: String(value ?? '') }));
@@ -1213,19 +1315,24 @@ const methods = {
   // failure, say exactly what already happened and stop.
   async fill_form({ pageId, fields, submit, afterText }, call) {
     const filled = [];
+    call.proofs=[];
     const list = Array.isArray(fields) ? fields : [];
     for (const [i, f] of list.entries()) {
       try {
         const r = await act(pageId, call, { kind: 'fill', uid: String(f.uid), value: String(f.value ?? '') }, 60);
         filled.push({ uid: String(f.uid), value: r.value });
       } catch (error) {
-        const done = filled.length ? `Fields 1-${filled.length} (${filled.map(x => x.uid).join(', ')}) were filled; do not refill them. ` : 'Nothing was filled. ';
+        const done = filled.length ? `Fields 1-${filled.length} (${filled.map(x => x.uid).join(', ')}) were filled; do not refill them. ` : 'The current field may have changed. Do not replay. ';
         throw fail(error.code || 'failed', `fill_form stopped at field ${i + 1} (${f.uid}): ${error.message || error.code}. ${done}${submit != null ? 'Submit was not clicked. ' : ''}Observe the page before continuing.`);
       }
     }
     let submitted = false;
     if (submit != null) {
       try {
+        for(const proof of call.proofs){
+          current(call);
+          if(!(await page(pageId,proof)).ok)throw fail('value_mismatch','A field changed. Submit withheld. Do not replay.');
+        }
         await act(pageId, call, { kind: 'click', uid: String(submit), afterText }, 60);
         submitted = true;
       } catch (error) {
@@ -1308,18 +1415,33 @@ const methods = {
       capturing.delete(tab.windowId);
     }
   },
-  async close({ pageId }, call) {
+  async close({ pageId, expectedTitle }, call) {
     const owner = owners.get(pageId);
     const mine = owner && owner.session === call.session;
     const reclaim = owner && !owner.session && call.session.snapshots.has(pageId);
-    if (!mine && !reclaim) throw fail('not_owned', 'Only the connection that opened a tab (or observed an orphaned one) can close it.');
+    const shared=!mine&&!reclaim;
+    const seen=call.session.snapshots.get(pageId);
+    if(shared&&(owner||!seen?.documentId||typeof expectedTitle!=='string'||!expectedTitle.trim()))
+      throw fail('not_owned','Closing a pre-existing tab requires a fresh observation, exact title and one owner decision.');
     const tab=await target(pageId,call);
+    if(shared){
+      if(tab.title!==expectedTitle||tab.pinned||tab.audible||tab.active||tab.groupId>=0||
+        (await page(pageId,{kind:'capture'})).documentId!==seen.documentId)throw fail('target_changed');
+      current(call);
+      await approve({session:call.session,port,id:approvalId(),pageId,show:true,
+        details:{client:call.client,color:ink(call.session),origin:new URL(tab.url).origin,kind:'commitment',
+          action:'Close existing tab',item:tab.title,items:[],completed:0,remaining:1}});
+    }
     if(tab.pendingUrl)throw fail('target_changed');
     if(link.checkPeer)await recheck(call);
     const latest=await target(pageId,call);
     current(call);
     if(latest.pendingUrl||latest.url!==tab.url||latest.windowId!==tab.windowId||owners.get(pageId)!==owner)
       throw fail('target_changed');
+    if(shared&&(latest.active||latest.pinned||latest.audible||latest.groupId>=0||latest.title!==expectedTitle||
+        call.session.snapshots.get(pageId)!==seen||(await page(pageId,{kind:'capture'})).documentId!==seen.documentId))
+      throw fail('target_changed');
+    current(call);
     await chrome.tabs.remove(pageId);
     forgetTab(pageId);
     return { closed: pageId };
@@ -1356,6 +1478,8 @@ function clearGrants(session,pageId) {
 }
 function resetAuthority(session,reason) {
   session.catalog.clear();
+  session.dialog=null;
+  session.visual=null;
   clearGrants(session);
   for (const entry of approvals.values()) if (entry.session===session) settleApproval(entry.id,reason);
 }
@@ -1581,6 +1705,41 @@ function resolveTask(task,subject,view) {
   if (!matchItem(items.get(subject.id),subject)) return preflight(total,missing,'unresolved_target');
   return {items,names:[...items.values()].map(i=>i.name),missing};
 }
+// A standalone dialog needs its own fresh decision. Never borrow a named-task approval.
+async function standalone(call,pageId,result,task) {
+  const {session}=call, d=session.dialog, subject=result.subject;
+  session.dialog=null;
+  const tab=await target(pageId,call);
+  const seen=session.snapshots.get(pageId);
+  const conflict=[...grants.values(),...uncertain.values()].some(g=>g.pageId===pageId&&g.pending);
+  if(task||conflict||!d||d.pageId!==pageId||d.uid!==call.uid||Date.now()>d.until||
+     tab.url!==d.url||tab.windowId!==d.windowId||seen?.documentId!==d.documentId||
+     !subject.name||!subject.dialogId||subject.dialogId!==d.proof)
+    throw fail('target_changed','No matching observed confirmation. Nothing sent. Check the originating action and dialog.');
+  const item={...subject,id:d.action,operation:'standalone',scope:JSON.stringify([d.url,subject.scope,subject.profile,subject.collection,JSON.parse(d.proof)[1]])};
+  const key=await operationKey(pageId,item);
+  if((await chrome.storage.local.get(key))[key])throw fail('uncertain_input','Prior confirmation requires verification. Never repeat.');
+  current(call);
+  if(session.mode!=='autopilot')await approve({session,port,id:approvalId(),pageId,show:true,signature:result.review,
+    details:{client:call.client,color:ink(session),origin:result.origin,destination:subject.destination,
+      kind:'commitment',action:d.action+' / '+result.action,operation:'',profile:subject.profile,
+      collection:subject.collection,item:subject.name,items:[],completed:0,remaining:1}});
+  current(call);
+  call.single={key,d};
+}
+async function consumeConfirmation(call,pageId){
+  const {key,d}=call.single;
+  if(reserving.has(key))throw fail('item_busy');
+  reserving.add(key);
+  try{
+    if((await chrome.storage.local.get(key))[key])throw fail('uncertain_input');
+    const tab=await target(pageId,call);
+    current(call);
+    if(tab.windowId!==d.windowId||tab.url!==d.url||Date.now()>d.until||
+       call.session.snapshots.get(pageId)?.documentId!==d.documentId)throw fail('target_changed');
+    await chrome.storage.local.set({[key]:'pending'});
+  }finally{reserving.delete(key)}
+}
 async function authorize(call,pageId,result,task) {
   current(call);
   const {session}=call;
@@ -1588,7 +1747,7 @@ async function authorize(call,pageId,result,task) {
   const view=session.catalog.get(pageId);
   const existing=observedGrant(session,pageId,subject);
   if (subject?.operation==='confirm') {
-    if (!existing?.pending?.confirm) throw fail('target_changed','No matching observed confirmation. Nothing sent.');
+    if (!existing?.pending?.confirm) return standalone(call,pageId,result,task);
     subject={...subject,operation:existing.pending.subject.operation};
   }
   const related=[...grants.values()].filter(g=>g.session===session && g.pageId===pageId);
@@ -1768,7 +1927,10 @@ function pageAction(a) {
   const S = globalThis.__keebzy || (globalThis.__keebzy = {
     doc: Math.random().toString(36).slice(2, 8), n: 0, ids: new Map(), uids: new WeakMap(), host: null, timer: 0,
   });
-  if (a.kind==='capture') return {ok:true};
+  const viewport=()=>({width:innerWidth,height:innerHeight,scale:devicePixelRatio,
+    zoom:visualViewport?.scale,left:visualViewport?.offsetLeft,top:visualViewport?.offsetTop,
+    scrollX,scrollY,focused:document.hasFocus(),visibility:document.visibilityState});
+  if (a.kind==='capture') return {ok:true,viewport:viewport()};
   const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
   const autocomplete = el => el.getAttribute('autocomplete') || '';
   const field = el => el.matches('input,textarea,select,[role=textbox],[role=combobox]') || el.isContentEditable;
@@ -1820,7 +1982,7 @@ function pageAction(a) {
     }
     const named = clean(el.getAttribute('aria-label')) || clean(safeText(el.labels?.[0]));
     if (named) return named;
-    if (el instanceof HTMLInputElement && ['submit', 'reset', 'button'].includes(el.type) && el.value) return clean(el.value);
+    if (el instanceof view(el).HTMLInputElement && ['submit', 'reset', 'button'].includes(el.type) && el.value) return clean(el.value);
     if (!field(el)) {
       const text = clean(safeText(el));
       if (text) return text;
@@ -1884,7 +2046,14 @@ function pageAction(a) {
         if (named(el)) attachments.push(named(el));
       }
     }
-    return {...ctx,operation:op,id,name,destination,receiver,attachments,confirm:!!dialog,
+    let dialogId;
+    if(op==='confirm'&&dialog&&name&&[...document.querySelectorAll(dialogSelector)].filter(visible).length===1&&
+      [...dialog.querySelectorAll(buttons)].filter(b=>visible(b)&&operation(b)==='confirm').length===1&&
+      !dialog.querySelector('input,select,textarea,[contenteditable],[role=textbox]')){
+      const summary=safeText(dialog,2001);
+      if(summary&&summary.length<=2000)dialogId=JSON.stringify([issued(dialog),summary,document.title,location.href,ctx,receiver,destination]);
+    }
+    return {...ctx,operation:op,id,name,destination,receiver,attachments,confirm:!!dialog,...(dialogId?{dialogId}:{}),
       proof:row?.dataset.exported==='true' && op==='export' || row?.dataset.sent==='true' && op==='send'};
   }
   const review = (el, kind) => {
@@ -1895,14 +2064,19 @@ function pageAction(a) {
       // Keep paths, queries and field contents out of the review.
       const href = el.href || (el.hasAttribute('formaction') ? el.formAction : el.form?.action);
       const destination = href ? new URL(href, location.href).origin : location.origin;
-      return { approval:kind, action:label(el), subject, review:identity, origin:location.origin, destination };
+      const opener=kind==='commitment'&&!subject&&!el.closest(dialogSelector)&&
+        ![...document.querySelectorAll(dialogSelector)].some(visible)&&
+        /\b(publish|submit|install|authorize|approve|subscribe)\b/i.test(label(el)) ? label(el) : undefined;
+      return { approval:kind, action:label(el), opener,subject, review:identity, origin:location.origin, destination };
     }
     if (a.approved !== identity) return { error: 'target_changed', message: 'The reviewed control changed. Observe again.' };
   };
   const role = (el) => {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit;
+    if(el.localName==='canvas')return 'canvas';
     if (el.localName === 'a') return 'link';
+    if(el.hasAttribute('aria-haspopup')&&!el.matches('button,input,select'))return 'popup';
     if (el.localName === 'button' || el.localName === 'summary') return 'button';
     if (el.localName === 'select') return 'combobox';
     if (el.localName === 'input') {
@@ -1912,6 +2086,14 @@ function pageAction(a) {
   };
   const visible = (el) => el.isConnected && el.getClientRects().length > 0 &&
     !el.closest('[hidden],[inert],[aria-hidden=true]') && view(el).getComputedStyle(el).visibility === 'visible' && view(el).getComputedStyle(el).display !== 'none';
+
+  const disabled = el=>!!el.closest('[aria-disabled=true],[inert]')||el.matches(':disabled');
+  const keyOf = el => JSON.stringify([el.getAttribute('role'),role(el),label(el),el.getAttribute('aria-controls'), el.form?.action, el.getAttribute('href'),el.closest('[role=listbox]')?.id,hidden(el),el.ownerDocument.URL]);
+  const deep = ()=>{let n=document.activeElement,prev;
+    while(n&&prev!==n){prev=n;n=n.shadowRoot?.activeElement||n.contentDocument?.activeElement||n}return n};
+  const issued = el => {let uid=S.uids.get(el);if(!uid){uid=S.doc+'-'+ ++S.n;S.ids.set(uid,new WeakRef(el));S.uids.set(el,uid)}return uid};
+  const witnesses=S.witnesses??=new WeakMap();
+  const visibleThrough = el=>{for(let n=el;n;n=n.getRootNode().host||n.ownerDocument.defaultView?.frameElement){if(!visible(n)||disabled(n))return false}return true};
   const find = (uid) => {
     const el = S.ids.get(uid)?.deref();
     return el?.isConnected ? el : null;
@@ -2085,7 +2267,7 @@ function pageAction(a) {
     });
   }
   if (a.kind === 'snapshot') {
-    const selector = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=option],[contenteditable=""],[contenteditable=true]';
+    const selector = 'canvas,[role=treeitem],[role=menuitemcheckbox],[role=menuitemradio],[contenteditable=plaintext-only],[role=combobox],[role=listbox],[aria-haspopup]:not([aria-haspopup=false]),[role=searchbox],[role=textbox],a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=option],[contenteditable=""],[contenteditable=true]';
     // Open shadow roots and same-origin frames are visible to the page itself,
     // so include them. Cross-origin frames remain outside this isolated world.
     let incomplete=false;
@@ -2106,7 +2288,21 @@ function pageAction(a) {
       return {match:'incomplete',route:location.href};
     const offset = Math.max(0, Number(a.offset) || 0);
     const limit = Math.max(1, Math.min(300, Number(a.limit) || 300));
-    const controls = [], inventory=[];
+
+    const controls = [], inventory=[], hints=[];
+    const active=deep();
+    const focus=active===document.body&&active ? {key:issued(active),kind:"document",top:true} : active && visibleThrough(active) && !hidden(active)
+      ? {key:issued(active),kind:active.matches(selector)?role(active):'generic',top:active.ownerDocument===document&&active===document.activeElement,
+         current:(()=>{const id=active.getAttribute('aria-activedescendant');
+           const item=id&&active.getRootNode().getElementById(id);
+           return item&&visibleThrough(item)&&!hidden(item)?issued(item):null})()} : null;
+    S.lastFocus=focus ? {key:focus.key,identity:keyOf(active)} : null;
+    for(const root of scopes)for(const node of root.querySelectorAll('[tabindex]')){
+      if(node.tabIndex>=0&&hints.length<8&&!node.matches(selector)&&visibleThrough(node)&&!hidden(node)){
+        const {x,y,width,height}=node.getBoundingClientRect();
+        hints.push({kind:'generic',focused:active===node,bounds:[x,y,width,height]});
+      }
+    }
     const query = a.waitControl || a.controlQuery?.trim().toLowerCase();
     const requiredRole = a.waitControl ? a.controlRole : a.controlRole?.trim().toLowerCase();
     let index = 0, more = false, inspected = 0;
@@ -2124,17 +2320,26 @@ function pageAction(a) {
         }
         if (index >= offset && controls.length >= limit) { more = true; break outer; }
         if (index >= offset) {
-          let uid = S.uids.get(el);
-          if (!uid) {
-            uid = S.doc + '-' + ++S.n;
-            S.uids.set(el, uid);
-            S.ids.set(uid, new WeakRef(el));
-          }
+          const uid=issued(el);
           const control = { uid, role: role(el), name: label(el) };
-          if(document.activeElement===el) control.focused=true;
-          if (el.disabled || el.getAttribute('aria-disabled') === 'true') control.disabled = true;
-          if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) control.checked = el.checked;
-          else if (el instanceof HTMLSelectElement) control.value = hidden(el) ? '(hidden)' : clean(el.selectedOptions[0]?.label);
+
+          if(el.localName==='canvas'&&control.role==='canvas'&&el.getRootNode()===document){
+            const r=el.getBoundingClientRect();
+            control.bounds=[r.x,r.y,r.width,r.height];
+          }
+          if(active===el)control.focused=true;
+          witnesses.set(el,{id:keyOf(el),root:el.getRootNode()});
+          if(disabled(el))control.disabled=true;
+          if(el.hasAttribute('aria-expanded'))control.expanded=el.getAttribute('aria-expanded')==='true';
+          if(el.hasAttribute('aria-selected'))control.selected=el.getAttribute('aria-selected')==='true';
+          const owner=el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+          const popup=owner&&el.getRootNode().getElementById(owner);
+          if(popup && popup.matches('[role=listbox],[role=menu],[role=tree],[role=grid]'))control.popup=issued(popup);
+          const parent=el.closest('[role=listbox],[role=menu],[role=tree],[role=grid]');
+          if(parent && parent!==el)control.parent=issued(parent);
+
+          if (el instanceof view(el).HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) control.checked = el.checked;
+          else if (el instanceof view(el).HTMLSelectElement) control.value = hidden(el) ? '(hidden)' : clean(el.selectedOptions[0]?.label);
           else if (el.matches('input,textarea')) control.value = hidden(el) ? (el.value ? '(hidden)' : '') : clean(el.value);
           if (payment(el)) control.sensitive = 'payment';
           else if (secret(el)) control.sensitive = 'private';
@@ -2156,7 +2361,7 @@ function pageAction(a) {
       const match = more ? 'ambiguous' : incomplete || scopes.length >= 200 ? 'incomplete' :
         controls.length ? 'unique' : 'missing';
       const unique = match === 'unique';
-      return { match, controls: unique ? controls : [], inventory: unique ? inventory : [],
+      return { focus,hints,match, ...(!unique?{next:'Refresh the full snapshot before acting or requesting handoff. Previous controls are stale.'}:{}), controls: unique ? controls : [], inventory: unique ? inventory : [],
         partial: true, route: location.href, context: contextFor(document.body || document.documentElement) };
     }
     const textOffset = Math.max(0, Number(a.textOffset) || 0);
@@ -2198,7 +2403,7 @@ function pageAction(a) {
         operation:archived?'archive':'delete',destination:clean(archived?.dataset.archive)});
     }
     const partial=!!offset || more || incomplete || !!document.querySelector('[aria-busy=true],a[rel=next],[aria-label="Next page"]:not([disabled]),[aria-rowcount],[data-virtualized=true],[role=searchbox]:not(:placeholder-shown),input[type=search]:not(:placeholder-shown)');
-    return { ...(a.verified?{}:{inventory,context,partial,proofs,total,notices,route:location.href}), ...(a.verified?{doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated}:{}),text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
+    return { ...(a.verified?{}:{inventory,context,partial,proofs,total,notices,route:location.href}), ...(a.verified?{doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated}:{}),focus,hints,...(!a.verified?{incomplete:incomplete||scopes.length>=200}:{}),text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
   }
 
   if (a.kind === 'point') {
@@ -2241,6 +2446,50 @@ function pageAction(a) {
     return { ok: true };
   }
 
+
+  if(a.visual){
+    const el=find(a.uid),v=a.visual;
+    const observed=el&&witnesses.get(el);
+    if(!observed||observed.id!==keyOf(el)||observed.root!==el.getRootNode()||el.localName!=='canvas'||el.getRootNode()!==document||!visibleThrough(el)||hidden(el)||
+       el.closest('form,dialog,[role=dialog],[role=alertdialog],a,button,[role=button],[contenteditable]'))return stale;
+    if(document.elementFromPoint(v.x,v.y)!==el)return {...stale,message:'Point is obscured. No click sent.'};
+    if(Object.entries(viewport()).some(([k,value])=>v.viewport[k]!==value))
+      return {...stale,message:'Viewport or focus changed. No click sent.'};
+    const r=el.getBoundingClientRect();
+    if(![r.x,r.y,r.width,r.height].every((n,i)=>n===v.bounds[i])||v.x<r.left||v.x>=r.right||v.y<r.top||v.y>=r.bottom)return stale;
+    return {intent:{uid:a.uid,params:{x:v.x,y:v.y,button:'left',clickCount:1}}};
+  }
+  if(['click','fill'].includes(a.kind)){
+    const t=find(a.uid),o=t&&witnesses.get(t);
+    if(t?.localName==='canvas'&&role(t)==='canvas')return {error:'capture_required',beforeInput:true};
+    if(!o||o.id!==keyOf(t)||o.root!==t.getRootNode()||!visibleThrough(t))return stale;
+    if(t.disabled||t.getAttribute('aria-disabled')==='true')return {error:'disabled',beforeInput:true};
+    t.scrollIntoView({block:'center',inline:'center'});
+    const r=t.getBoundingClientRect();
+    let x=r.x+r.width/2,y=r.y+r.height/2;
+    for(let n=t;n;){
+      const scope=n.getRootNode(),hit=scope.elementFromPoint(x,y);
+      if(!hit||!n.contains(hit))return {error:'obstructed',beforeInput:true};
+      if(scope.host){ n=scope.host; continue }
+      n=scope.defaultView.frameElement;
+      if(n){
+        const box=n.getBoundingClientRect();
+        if(n.ownerDocument.defaultView.getComputedStyle(n).transform!=='none'||Math.abs(box.width-n.offsetWidth)>1||Math.abs(box.height-n.offsetHeight)>1)return {error:'geometry',beforeInput:true};
+        x+=box.left+n.clientLeft;y+=box.top+n.clientTop;
+      }
+    }
+    if(a.append && t.localName==='select')return {error:'unsupported_append',beforeInput:true};
+  }
+  if(a.kind==='readback'){
+    const el=find(a.uid), prior=el&&witnesses.get(el);
+    if(!prior||prior.root!==el.getRootNode()||prior.id!==keyOf(el)||hidden(el))return {ok:false};
+    if(a.selection!=null){
+      const saved=S.choices?.get(el);
+      return {ok:!!saved&&el.selectedIndex===a.selection&&el.selectedOptions[0]===saved.option&&
+        !disabled(saved.option)&&saved.option.value===saved.original&&saved.option.label===saved.expected};
+    }
+    return {ok:(el.isContentEditable?el.textContent:el.value)===a.value};
+  }
   const verifiedTarget = () => {
     const check=pageAction({kind:'snapshot',limit:300,textLimit:4000,verified:true});
     const matches=check.controls.filter(c=>c.name===a.expectedName);
@@ -2335,14 +2584,21 @@ function pageAction(a) {
     } else if (a.approved) return stale;
     el.scrollIntoView({ block: 'center', inline: 'center' });
     if(a.expectedName&&!verifiedTarget())return refused;
-    if (el instanceof HTMLSelectElement) {
-      const option = [...el.options].find((o) => o.label === a.value || o.value === a.value);
-      if (!option) return { error: 'no_option', message: 'No option has that exact label or value.' };
-      el.value = option.value;
+    if (el instanceof view(el).HTMLSelectElement) {
+
+      const options=[...el.options].filter(o=>o.label===a.value||o.value===a.value);
+      if(!options.length)return {error:'no_option',beforeInput:true};
+      if(options.length!==1||disabled(options[0])||el.multiple)return {error:'ambiguous_or_disabled',beforeInput:true};
+      const option=options[0];
+
+      const expected=option.label,original=option.value;
+      (S.choices??=new WeakMap()).set(el,{option,original,expected});
+      el.selectedIndex=option.index;
       notify();
-      return { ok: true, value: isPayment ? '(hidden)' : clean(option.label) };
+      if(!el.isConnected||el.selectedOptions[0]!==option||option.label!==expected)return {error:'value_mismatch'};
+      return { ok:true,value:isPayment?'(hidden)':clean(expected),selection:option.index };
     }
-    const text = el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement &&
+    const text = el instanceof view(el).HTMLTextAreaElement || (el instanceof view(el).HTMLInputElement &&
       !['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'range', 'color', 'hidden'].includes(el.type));
     if (!text && !el.isContentEditable) return { error: 'not_editable', message: 'That control does not take text.' };
     if(!a.expectedName)el.focus({ preventScroll: false });
@@ -2356,7 +2612,7 @@ function pageAction(a) {
       a.value=el.value+a.value;
     }
     if (el.isContentEditable) el.textContent = a.value;
-    else Object.getOwnPropertyDescriptor((el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement).prototype, 'value').set.call(el, a.value);
+    else Object.getOwnPropertyDescriptor((el instanceof view(el).HTMLTextAreaElement ? view(el).HTMLTextAreaElement : view(el).HTMLInputElement).prototype, 'value').set.call(el, a.value);
     notify();
     const now = el.isContentEditable ? el.textContent : el.value;
     if (now !== a.value) return { error: 'value_mismatch', message: 'The field did not keep the value. Observe before doing anything else.' };
@@ -2395,9 +2651,10 @@ function pageAction(a) {
   }
 
   if (a.kind === 'key') {
-    let target = document.activeElement;
-    try { if (target && target.localName === 'iframe' && target.contentDocument?.activeElement) target = target.contentDocument.activeElement; } catch {}
-    target = target || document.body;
+    const target=deep() || document.body;
+    if(!a.focus || a.focus!==S.lastFocus?.key || target!==find(a.focus) || keyOf(target)!==S.lastFocus.identity ||
+       (target!==document.body&&(!visibleThrough(target)||hidden(target))))
+      return {error:'focus_changed',beforeInput:true,message:'Focus changed or was not observable. Refresh the tab before sending keys.'};
     const parts = String(a.key || '').split('+').map((s) => s.trim()).filter(Boolean);
     const main = parts.pop() || '';
     const mods = new Set(parts.map((p) => p.toLowerCase()));
@@ -2426,7 +2683,7 @@ function pageAction(a) {
       metaKey: mods.has('meta') || mods.has('win'),
     };
     if (a.trusted) {
-      if (!a.focus || target !== find(a.focus) || target.ownerDocument !== document ||
+      if (target===document.body || !a.focus || target !== find(a.focus) || target.ownerDocument !== document ||
           target !== document.activeElement || !visible(target) || hidden(target) ||
           target.disabled || target.shadowRoot || target.closest('iframe') ||
           mods.size || !Object.hasOwn(named,main.toLowerCase()) ||

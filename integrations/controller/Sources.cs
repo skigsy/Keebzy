@@ -26,6 +26,7 @@ internal sealed class Source {
     // workstation (the enrolled executor, request ID = PID), image (an exact executable),
     // fixture, fallback.
     internal string match="fallback",matchImage="",browserImage="",matchRoute="",matchClient="",matchHost="",primaryHost="";
+    internal string ownerLauncher="",ownerProvider="",launcherDigest="",routeDigest="";
     internal string iconKind="monogram",iconImage="",glyph="";
     internal OpenTarget open;
     // resume: message (fixed text through a channel), open (reuse the open target), release.
@@ -109,6 +110,8 @@ internal static class Sources {
                 s.browserImage=Str(match,"browserImage");
                 if(s.browserImage!=""&&(s.match!="adapter"||!AbsoluteExe(s.browserImage)||!AbsoluteExe(s.matchImage)))throw new InvalidDataException("adapter paths "+id);
                 s.matchClient=Str(match,"client",10);s.matchHost=Str(match,"host");s.primaryHost=Str(match,"primaryHost");
+                s.ownerLauncher=Str(match,"ownerLauncher");s.ownerProvider=Str(match,"ownerProvider");
+                s.launcherDigest=Str(match,"launcherDigest",64);s.routeDigest=Str(match,"routeDigest",64);
                 if(!MatchKinds.Contains(s.match))throw new InvalidDataException("match "+id);
                 if((s.match=="adapter"||s.match=="image"||s.match=="workstation")&&s.matchImage=="")throw new InvalidDataException("match image "+id);
                 if(s.match=="workstation"&&s.matchRoute=="")throw new InvalidDataException("match route "+id);
@@ -281,8 +284,48 @@ internal static class Sources {
             image=text.ToString();return true;
         }finally{CloseHandle(h);}
     }
-    // Walk the client's parents. A parent created after its child is a recycled PID, not an ancestor.
-    static List<string> Parents(int pid){
+    // Attribution alone permits descendants such as terminals. A form needs the
+    // enrolled Cua adapter and launcher, with no extra scripts, flags or shells.
+    internal static bool OwnerChain(Source s,List<string> parents){
+        return s.match=="adapter"&&AbsoluteExe(s.matchImage)&&AbsoluteExe(s.ownerProvider)&&
+            parents.Count>=3&&Same(parents[0],s.matchImage)&&Same(parents[1],s.ownerProvider)&&
+            s.primaryHost.Split('|').Any(path=>AbsoluteExe(path.Trim())&&Same(parents[2],path.Trim()));
+    }
+    internal static bool ScriptCommand(string command,string node,string script){
+        if(String.IsNullOrEmpty(command)||String.IsNullOrEmpty(script)||!Path.IsPathRooted(script))return false;
+        foreach(var exe in new[]{node,"\""+node+"\""})foreach(var file in new[]{script,"\""+script+"\""})
+            if(String.Equals(command,exe+" "+file+" Cua",StringComparison.OrdinalIgnoreCase))return true;
+        return false;
+    }
+    static bool EnrolledScript(int pid,string node,string script,string digest){
+        if(digest.Length!=64||!File.Exists(script))return false;
+        using(var hash=System.Security.Cryptography.SHA256.Create())
+        using(var file=File.OpenRead(script))
+            if(!String.Equals(BitConverter.ToString(hash.ComputeHash(file)).Replace("-",""),digest,StringComparison.OrdinalIgnoreCase))return false;
+        using(var query=new System.Management.ManagementObjectSearcher(
+            "SELECT CommandLine FROM Win32_Process WHERE ProcessId="+pid.ToString(CultureInfo.InvariantCulture))){
+            query.Options.Timeout=TimeSpan.FromSeconds(2);
+            using(var rows=query.Get()){
+                foreach(System.Management.ManagementObject row in rows)using(row)
+                    return ScriptCommand(row["CommandLine"] as string,node,script);
+            }
+        }
+        return false;
+    }
+    internal static bool OwnerHost(Source s,int pid){
+        if(s==Unknown||s!=T3||pid<=0)return false;
+        try{
+            var ids=new List<int>();
+            if(!OwnerChain(s,Parents(pid,ids)))return false;
+            string node=Expand(s.matchImage),route=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"route.mjs");
+            if(!EnrolledScript(pid,node,route,s.routeDigest)||
+               !EnrolledScript(ids[0],node,Expand(s.ownerLauncher),s.launcherDigest))return false;
+            var current=new List<int>();
+            return OwnerChain(s,Parents(pid,current))&&ids.Take(3).SequenceEqual(current.Take(3));
+        }catch{return false;}
+    }
+    // A parent created after its child is a recycled PID, not an ancestor.
+    static List<string> Parents(int pid,List<int> ids=null){
         var chain=new List<string>();
         var parents=new Dictionary<uint,uint>();
         IntPtr snap=CreateToolhelp32Snapshot(2,0);
@@ -298,7 +341,7 @@ internal static class Sources {
             if(!parents.TryGetValue(child,out parent)||parent==0||parent==child)return chain;
             long created;
             if(!Describe(parent,out image,out created)||created>childCreated)return chain;
-            chain.Add(image);
+            chain.Add(image);if(ids!=null)ids.Add((int)parent);
             child=parent;childCreated=created;
         }
         return chain;

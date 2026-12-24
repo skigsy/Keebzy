@@ -457,7 +457,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
                 GetAsyncKeyState(17)>=0&&GetAsyncKeyState(18)>=0&&GetAsyncKeyState(16)>=0){
                 string selected=reviewId;
                 dispatcher.BeginInvoke(new Action(()=>{
-                    if(reviewOpen&&selected==reviewId&&queue.items.Any(r=>r.id==selected&&!r.granted))
+                    if(reviewOpen&&selected==reviewId&&queue.items.Any(r=>r.id==selected&&!r.granted&&r.kind!="vault"))
                         ReviewAction("once:"+selected,true);
                 }));
                 yHeld=true;return new IntPtr(1);
@@ -1203,6 +1203,7 @@ internal sealed partial class ControlDesk : ApplicationContext {
         }
     }
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool PeekNamedPipe(IntPtr pipe,IntPtr buffer,uint bytes,IntPtr read,IntPtr available,IntPtr left);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool PeekNamedPipe(IntPtr pipe,IntPtr buffer,uint bytes,IntPtr read,out uint available,IntPtr left);
     void Serve(NamedPipeServerStream stream){
         ControlRequest request=null;
         try{using(stream)using(var timer=new System.Threading.Timer(_=>stream.Dispose(),null,30000,Timeout.Infinite)){
@@ -1219,6 +1220,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
                 Sources.Identify(request,clientPid,image,fixture):Sources.Unknown;
             if(request!=null){
                 request.caller=clientPid;
+                request.ownerForm=request.ownerForm&&!fixture&&request.op=="enter"&&request.route=="Cua"&&
+                    ModePolicy.ThreadKey(request.thread)!=null&&source==Sources.T3&&source!=Sources.Unknown;
                 if((request.op=="enter"||request.op=="thinking")&&clientPid>0){
                     string path;
                     Sources.Describe((uint)clientPid,out path,out request.callerStarted);
@@ -1244,6 +1247,8 @@ internal sealed partial class ControlDesk : ApplicationContext {
             var deadline=state.clock.ElapsedMilliseconds+8000;
             string reply;
             long beat=state.Now;
+            string formId=null,approvalTurn=null;
+            bool offered=false;
             while(true){
                 string result=null;
                 reply=(string)dispatcher.Invoke(new Func<string>(()=>{
@@ -1259,6 +1264,10 @@ internal sealed partial class ControlDesk : ApplicationContext {
                     if(request!=null&&(request.op=="probe"||request.op=="publish"))
                         return json.Serialize(state.SampleTurn(request,source,state.Now));
                     if(request!=null&&request.review!=null&&request.decision==null&&state.waiting.ContainsKey(request)){
+                        if(request.vaultStarted!=0&&state.Now>=request.reviewUntil){
+                            state.CancelReviews(request.client,request.id);
+                            return json.Serialize(new {result="approval_timeout"});
+                        }
                         result="owner_pending";return null;
                     }
                     bool gated=request!=null&&(request.op=="enter"||request.op=="target"||request.op=="witness"||request.op=="poll");
@@ -1290,6 +1299,32 @@ internal sealed partial class ControlDesk : ApplicationContext {
                 if(!stream.IsConnected||!PeekNamedPipe(stream.SafePipeHandle.DangerousGetHandle(),IntPtr.Zero,0,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero))return;
                 if(result=="owner_pending"){
                     timer.Change(Timeout.Infinite,Timeout.Infinite);
+                    // Only the still-open review pipe accepts its own response.
+                    // Button and chat resolve the same request on the UI thread.
+                    if(request.ownerForm&&request.vaultStarted!=0&&!offered){
+                        offered=true;
+                        // No process inspection or CLI wait on the UI thread. A
+                        // missing proof leaves the normal controller review open.
+                        approvalTurn=Delivery.ApprovalTurn(source,clientPid,request.thread);
+                        if(approvalTurn==null||!(bool)dispatcher.Invoke(new Func<bool>(()=>
+                            request.review!=null&&request.decision==null&&state.waiting.ContainsKey(request)&&state.Now<request.reviewUntil)))continue;
+                        formId=request.review.id;
+                        var form=Encoding.UTF8.GetBytes(json.Serialize(new {reviewPending=true,formId,
+                            ownerForm=request.review.action+" · Approve once in this window? No other access."})+"\n");
+                        stream.Write(form,0,form.Length);stream.Flush();
+                    }
+                    if(formId!=null){
+                        uint available;
+                        if(!PeekNamedPipe(stream.SafePipeHandle.DangerousGetHandle(),IntPtr.Zero,0,IntPtr.Zero,out available,IntPtr.Zero))return;
+                        if(available>=33){
+                            var answer=new byte[33];
+                            if(available!=33||stream.Read(answer,0,33)!=33||Encoding.ASCII.GetString(answer,0,32)!=formId)return;
+                            formId=null;
+                            bool approve=answer[32]=='Y'&&approvalTurn!=null&&
+                                Delivery.ApprovalTurn(source,clientPid,request.thread)==approvalTurn;
+                            dispatcher.Invoke(new Action(()=>state.DecideForm(request,approve)));
+                        }
+                    }
                     if((request.route=="Cua"||request.route=="Chrome")&&state.Now-beat>=3000){
                         var pulse=Encoding.UTF8.GetBytes("{\"reviewPending\":true}\n");
                         stream.Write(pulse,0,pulse.Length);stream.Flush();beat=state.Now;

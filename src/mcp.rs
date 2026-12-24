@@ -171,7 +171,7 @@ fn key_field() -> Value {
 pub fn installed_tools(routes: &[String], managed: bool) -> Vec<Value> {
     let mut out = tools(routes);
     if managed {
-        out.push(json!({"name":"desktop_handoff","description":"For a technical gap only. Snapshot the active tab, then supply its pageId. Use the returned session on every enrolled Cua call, starting with list_windows. Verify title, PID and window ID. The next browser call withdraws it. Never bypass a denial, Stop or security prompt.","inputSchema":object(json!({"pageId":{"type":"integer","minimum":1},"reason":{"type":"string","enum":["browser_ui","native_dialog","pointer_gesture","unsupported_control"]}}),&["pageId","reason"])}));
+        out.push(json!({"name":"desktop_handoff","description":"For a technical gap only. Snapshot the active tab, then supply its pageId. For a verified technical need, focusWindow requests Chrome focus on that window before transfer. Never infer a native window ID from it. Use the returned session on every enrolled Cua call, starting with list_windows. Verify title, PID and window ID. The next browser call withdraws it. Never bypass a denial, Stop or security prompt.","inputSchema":object(json!({"pageId":{"type":"integer","minimum":1},"focusWindow":{"type":"boolean"},"reason":{"type":"string","enum":["browser_ui","native_dialog","pointer_gesture","unsupported_control"]}}),&["pageId","reason"])}));
     }
     out
 }
@@ -275,16 +275,16 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 300},
                 "textOffset": {"type": "integer", "minimum": 0},
                 "textLimit": {"type": "integer", "minimum": 100, "maximum": 20000}}), &["pageId"])}),
-        json!({"name": "click", "description": "For predictable changing dialogs prefer run_verified. Activate one observed control by uid. Only for a known trusted-only control, explicitly set trusted=true for a scoped browser debugger click. Never retry uncertain input. Returns the page afterwards in `after`; verify from it. For a named batch of deletes, exports, sends or archive moves supply task with the exact requested items on the first click. Use task.preflight for read-only resolution. Check the returned counts, destination and next dialog.",
-            "inputSchema": object(json!({"pageId": page, "uid": uid, "trusted":{"type":"boolean"},"afterText":after_text,"task":object(json!({"operation":{"type":"string","enum":["delete","archive","export","send"]},"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":300}},"destination":{"type":"string","minLength":1,"maxLength":2048},"collection":{"type":"string","maxLength":256},"preflight":{"type":"boolean"}}),&["operation","items"])}), &["pageId", "uid"])}),
+        json!({"name": "click", "description": "For predictable changing dialogs prefer run_verified. Activate one observed control by uid. Only for a known trusted-only control, explicitly set trusted=true for a scoped browser debugger click. For an identified ordinary canvas only, pass its uid with trusted=true and visual={captureId,x,y} from a fresh debugger screenshot in viewport CSS pixels. Never retry uncertain input. Returns the page afterwards in `after`; verify from it. For a named batch of deletes, exports, sends or archive moves supply task with the exact requested items on the first click. Use task.preflight for read-only resolution. Check the returned counts, destination and next dialog.",
+            "inputSchema": object(json!({"pageId": page, "uid": uid, "trusted":{"type":"boolean"},"visual":object(json!({"captureId":{"type":"string","minLength":32,"maxLength":32},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}}),&["captureId","x","y"]),"afterText":after_text,"task":object(json!({"operation":{"type":"string","enum":["delete","archive","export","send"]},"items":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":300}},"destination":{"type":"string","minLength":1,"maxLength":2048},"collection":{"type":"string","maxLength":256},"preflight":{"type":"boolean"}}),&["operation","items"])}), &["pageId", "uid"])}),
         json!({"name": "fill", "description": "Replace ordinary text or select by exact label or value, and return the page afterwards in `after`. For several fields use fill_form. In Copilot, payment fields require review. Have the owner enter passwords, codes and secrets directly.",
             "inputSchema": object(json!({"pageId": page, "uid": uid, "value": {"type": "string", "maxLength": 10000}}), &["pageId", "uid", "value"])}),
         json!({"name": "fill_form", "description": "Fill several fields in order in one call, then optionally click submit (a button uid). Returns what was filled and the page afterwards in `after`. Stops at the first field that fails and says which fields were already filled; never refill those. Copilot reviews payment fields.",
             "inputSchema": object(json!({"pageId": page,
                 "fields": {"type": "array", "minItems": 1, "maxItems": 30, "items": object(json!({"uid": uid, "value": {"type": "string", "maxLength": 10000}}), &["uid", "value"])},
                 "submit": uid, "afterText":after_text}), &["pageId", "fields"])}),
-        json!({"name": "close_page", "description": "Close a tab opened by this connection (or an orphaned tab after observing it). Other tabs are never closed.",
-            "inputSchema": object(json!({"pageId": page}), &["pageId"])}),
+        json!({"name": "close_page", "description": "Close a tab opened by this connection (or an orphaned tab after observing it). For explicit cleanup of one observed, inactive, unpinned, ungrouped, silent pre-existing tab, supply expectedTitle for individual owner review.",
+            "inputSchema": object(json!({"pageId": page,"expectedTitle":{"type":"string","minLength":1,"maxLength":300}}), &["pageId"])}),
         json!({"name": "hover", "description": "Move the pointer over one observed control to reveal hover menus or tooltips. Verify with a new snapshot.",
             "inputSchema": object(json!({"pageId": page, "uid": uid}), &["pageId", "uid"])}),
         json!({"name": "scroll", "description": "Scroll the page by a number of pixels or scroll an observed control into view. Verify with a new snapshot.",
@@ -939,7 +939,7 @@ impl Server {
                 }
                 if let Some(transfer) = offer {
                     result = Ok(
-                        json!({"session":transfer.session(),"pageId":args["pageId"],"next":"Pass session on every Cua call. Begin with list_windows. A new browser request withdraws this session."}),
+                        json!({"session":transfer.session(),"pageId":args["pageId"],"validForMs":120000,"operations":["list_windows","get_window_state","get_desktop_state","get_screen_size","click","double_click","right_click","move_cursor","drag","scroll","set_value","type_text","press_key","hotkey","clipboard_write","run_steps","end_session"],"next":"Clipboard writes follow desktop policy. Paste is a separate action. Pass session on every Cua call. Begin with list_windows without observe_title or observe_window_id. Verify the native target separately. A new browser request withdraws this session."}),
                     );
                     self.transfer = Some(transfer);
                 }

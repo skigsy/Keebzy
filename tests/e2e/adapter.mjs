@@ -126,7 +126,133 @@ assert.throws(()=>bind({elements:[button,{...button,label:'Other'}]}),/Ambiguous
 save({version:'0.82.1'});
 assert.equal((await dispatch({op:'enter'})).result,'stale_adapter');
 save({});
-const {permitted,driverCommand,publicTools,matchingWindows}=await load('driver');
+const {permitted,driverCommand,publicTools,matchingWindows,vaultSection,selectVaultSection,renameVaultItem,ownerForm}=await load('driver');
+const rename={pid:1,window_id:2,vault:'Sandbox',item:'Test entry',newTitle:'Updated entry'};
+assert(permitted('vault_rename',rename));
+for(const other of [{approved:true},{chat:'approve'},{item:'*'},{item:'a|b'},{item:'  name'},{newTitle:'Test entry'},{value:'test'},{x:1}])
+ assert(!permitted('vault_rename',{...rename,...other}));
+assert(classify('vault_rename',rename,'Cua').input);
+for(const scenario of ['ok','locked','ambiguous','different','swapped','stopped','lost','stale','wrong vault','hidden','incomplete','unchanged label','unidentified']){
+ let editing=false,title=rename.item,saves=0,reads=0,changes=0,finished=false;
+ const local=async(name,args)=>{
+  assert.equal(args.pid,1);assert.equal(args.window_id,2);
+  if(name==='get_window_state'){
+   reads++;
+   assert.equal(args.include_screenshot,false);
+   if(scenario==='stopped'&&changes)throw Error('stopped');
+   const row=(i,role,label,parent_index,extra={})=>({element_index:i,role,label,parent_index,
+    enabled:true,element_token:reads+':'+i,...extra});
+   const elements=[row(1,'List','Vaults'),row(2,'ListItem',scenario==='wrong vault'?'Other':rename.vault,1,{selected:true}),
+    row(3,'List','Items'),row(4,'ListItem',scenario==='swapped'&&changes?'Other':finished?title:rename.item,3,{selected:true,runtime_id:scenario==='unidentified'?undefined:scenario==='unchanged label'&&changes?[1,3]:[1,2]}),
+    row(5,'Group',editing?'Edit item':'Item details'),row(6,'Button',editing?'Save':'Edit',5),
+    editing?row(7,'Edit','Title',5,{is_password:scenario==='hidden',value:title}):row(7,'Text',title,5),
+    row(8,'Edit','Password',5,{is_password:true,value:'SYNTHETIC_PRIVATE'})];
+   if(scenario==='ambiguous')elements.push(row(9,'ListItem',rename.item,3));
+   if(scenario==='locked')elements.push(row(10,'Button','Unlock'));
+   return {pid:1,window_id:scenario==='different'?3:2,elements_complete:scenario!=='incomplete',elements};
+  }
+  if(name==='set_value'){
+   assert(editing);assert.equal(args.element_token,reads+':7');assert.equal(args.value,rename.newTitle);
+   assert.equal(args.delivery_mode,'background');changes++;if(scenario!=='stale')title=args.value;return {ok:true};
+  }
+  assert.equal(name,'run_steps');assert.equal(args.foreground_fallback,false);
+  assert.deepEqual(args.steps,[{tool:'click',args:{element_token:reads+':6',delivery_mode:'background'}}]);
+  if(editing){saves++;finished=true;editing=false;if(scenario==='lost')throw Error('lost')}
+  else editing=true;
+  return {ok:true,executed:1};
+ };
+ if(scenario==='ok')assert.deepEqual(await renameVaultItem(rename,local),{verified:true});
+ else await assert.rejects(renameVaultItem(rename,local));
+ assert.equal(saves,['ok','lost'].includes(scenario)?1:0,scenario);
+ assert(changes<=1);
+}
+ for(const outcome of ['accept','decline','cancel','invalid','close','persist','extra','empty']){
+ const sent=[],answers=[],form=ownerForm(m=>sent.push(m));
+ const close=form.ask('Rename test item',x=>answers.push(x));
+ const request=sent[0];assert.equal(request.method,'elicitation/create');
+  assert.deepEqual(request.params.requestedSchema.properties.approve.enum,['once']);
+  const result={action:['decline','cancel'].includes(outcome)?outcome:'accept',content:{approve:'once'}};
+  if(outcome==='invalid')result.content.approve=true;
+  if(outcome==='persist')result._meta={persist:'session'};
+  if(outcome==='extra')result.content.extra=true;
+  if(outcome==='empty')delete result.content;
+ form.answer({jsonrpc:'2.0',id:'other',result});assert.equal(answers.length,0);
+ if(outcome==='close')close();
+ for(let i=0;i<2;i++)form.answer({jsonrpc:'2.0',id:request.id,result});
+ assert.deepEqual(answers,outcome==='close'?[]:[outcome==='accept']);
+ close();
+}
+// Exercise the real bidirectional adapter transport against an isolated peer.
+// Nothing here can answer a real review or attach to a live vault.
+{
+ const {createServer}=await import('node:net');
+ const formId=randomUUID().replaceAll('-','');
+ const server=createServer(socket=>{
+  let buffer='',waiting=false;
+  socket.on('data',chunk=>{
+   buffer+=chunk;
+   if(!waiting){
+    if(!buffer.endsWith('\n'))return;
+    const request=JSON.parse(buffer);
+    assert.equal(request.ownerForm,true);
+    assert.equal(request.action,'vault_rename');
+    assert.deepEqual(request.rename,[rename.vault,rename.item,rename.newTitle]);
+    assert.equal(request.thread,process.env.T3CODE_THREAD_ID);
+    waiting=true;buffer='';
+    const pulse=JSON.stringify({reviewPending:true,formId,ownerForm:'Approve one selected title change?'})+'\n';
+    socket.write(pulse+pulse);
+   }else if(buffer.length>=33){
+    assert.equal(buffer,formId+'N');
+    socket.end('{"result":"owner_declined"}\n');
+   }
+  });
+ });
+ await new Promise(resolve=>server.listen('\\\\.\\pipe\\'+pipe,resolve));
+ try{
+  const messages=[];
+  const form=ownerForm(m=>{
+   messages.push(m);
+   queueMicrotask(()=>form.answer({jsonrpc:'2.0',id:m.id,result:{action:'decline'}}));
+  });
+  await assert.rejects(begin('vault_rename',{...rename,hwnd:rename.window_id},'Cua',()=>{},
+    undefined,'',randomUUID(),undefined,undefined,form.ask),/declin/i);
+  assert.equal(messages.length,1);
+ }finally{await new Promise(resolve=>server.close(resolve))}
+}
+const nav={pid:1,window_id:2,section:'favorites'};
+assert(permitted('vault_navigate',nav));
+assert(classify('vault_favorites').input);
+for(const extra of [{section:'Reveal'},{x:100},{include_screenshot:true},{pid:0}])assert(!permitted('vault_navigate',{...nav,...extra}));
+const sidebar={pid:1,window_id:2,elements_complete:true,elements:[{label:'Favorites',role:'TreeItem',is_password:false,selected:false,enabled:true,element_token:'only',value:'DO_NOT_RETURN'}]};
+assert.deepEqual(vaultSection(sidebar,nav),{token:'only',selected:false});
+for(const extra of [{pid:2},{window_id:3},{truncated:true},{elements:[...sidebar.elements,...sidebar.elements]},
+ {elements:[{...sidebar.elements[0],is_password:true}]}])assert.equal(vaultSection({...sidebar,...extra},nav),undefined);
+{
+  for(const outcome of ['selected','current','locked','revoked','unverified']){
+    let clicks=0,reads=0;
+    const run=selectVaultSection(nav,async(name,args)=>{
+      assert.equal(args.pid,nav.pid);
+      assert.equal(args.window_id,nav.window_id);
+      if(name==='get_window_state'){
+        assert.equal(args.include_screenshot,false);
+        assert.equal(args.query,'Favorites');
+        reads++;
+        if(outcome==='locked')return {...sidebar,elements:[]};
+        return {...sidebar,elements:[{...sidebar.elements[0],selected:outcome==='current'||(clicks===1&&outcome==='selected')}]};
+      }
+      if(outcome==='revoked')throw Error('stopped');
+      assert.equal(name,'run_steps');
+      assert.equal(args.foreground_fallback,false);
+      assert.deepEqual(args.steps,[{tool:'click',args:{element_token:'only',delivery_mode:'background'}}]);
+      clicks++;
+      return {ok:true,executed:1};
+    });
+    if(['selected','current'].includes(outcome))assert.equal(await run,'Favorites');
+    else await assert.rejects(run,/stopped|unverified|uniquely verified/);
+    assert.equal(clicks,['selected','unverified'].includes(outcome)?1:0);
+    assert.equal(reads,clicks+1);
+  }
+}
 {
   const a={pid:7,window_id:4,title:'Report'},b={...a,window_id:5};
   const windows=[a,b,{...a,pid:8,window_id:6},{...a,title:'Other',window_id:9}];
@@ -154,12 +280,20 @@ assert.ok(permitted('run_steps',one));
 for(const patch of [{observe:{}},{steps:[step,step]},{foreground_fallback:true},{steps:[{...step,args:{observe:{}}}]}])
   assert.ok(!permitted('run_steps',{...one,...patch}));
 assert.equal(publicTools([{name:'run_script'}]).length,0);
-const {handoff}=await load('handoff');
+const {handoff,handoffOperations}=await load('handoff');
+const offerSource=readFileSync(new URL('../../src/mcp.rs',import.meta.url),'utf8');
+const ops=offerSource.match(/"validForMs":120000,"operations":(\[[^\]]+\])/);
+assert(ops);assert.deepEqual(JSON.parse(ops[1]),handoffOperations);
 const session='tc-'+randomUUID().replaceAll('-','');
 assert.ok(handoff('list_windows',{session}));
+assert.throws(()=>handoff('bring_to_front',{session}),/focusWindow/);
 assert.throws(()=>handoff('list_windows',{session,observe_title:'other'}));
 assert.throws(()=>handoff('list_windows',{session,observe_window_id:7}));
-assert.throws(()=>handoff('clipboard_write',{session}));
+assert(handoff('clipboard_write',{session,text:'fixture'}));
+assert(!permitted('clipboard_write',{session}));
+assert.throws(()=>handoff('clipboard_read',{session}));
+assert.throws(()=>handoff('vault_navigate',{session,...nav}));
+assert.throws(()=>handoff('vault_rename',{session,...rename}));
 assert.throws(()=>handoff('run_verified',{session}));
 assert.throws(()=>handoff('click',{session:'tc-'}));
 const proc=spawn(join(root,'checks.exe'),[pipe],{windowsHide:true,stdio:['ignore','pipe','inherit']});

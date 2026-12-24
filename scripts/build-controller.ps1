@@ -22,7 +22,7 @@ $res=@("/resource:$native/defaults.json,sources.json","/resource:$base/extension
     "/resource:$base/assets/fonts/Inter-Regular.ttf,Inter-Regular.ttf","/resource:$base/assets/fonts/Inter-SemiBold.ttf,Inter-SemiBold.ttf",
     "/resource:$base/extension/review.png,orb-review.png","/resource:$base/extension/keebzy-wordmark.png,wordmark.png")
 $flags=@('/nologo','/codepage:65001','/optimize+','/target:winexe','/platform:x64','/define:PRODUCTION',
-    '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll')
+    '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll','/reference:System.Management.dll')
 $kits=Get-ItemPropertyValue -Path 'HKLM:/SOFTWARE/Microsoft/Windows Kits/Installed Roots' -Name KitsRoot10
 $meta=Get-ChildItem "$kits/UnionMetadata" -Directory | Where-Object Name -Match '^10\.0\.\d+\.0$' |
     Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1

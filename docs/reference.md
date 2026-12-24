@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.9. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.10. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -103,7 +103,7 @@ Use distinct IDs of 1–128 UTF-8 bytes without surrounding whitespace or contro
 
 To show a task name above the client name, pass `keebzy.dev/taskTitle` in `_meta` or set `KEEBZY_TASK_TITLE` for a dedicated process. Use a short, non-sensitive label. The controller can also use a linked thread’s title. A title never selects a session, authorizes an action or changes a tab group. Web pages only see a generic activity label and the agent name on the cursor.
 
-Each connection gets its own tabs, grouped under its name in its own color. The first time an agent appears, Keebzy gives it a random color from the eight usable Chrome tab-group colors, preferring a color no other agent working at the same time is using. The automatic color and any color you choose are stored locally under `state/colors` and keep the same agent the same color across reconnects, restarts and upgrades, in the tab strip, the popup and the agents overlay. To change a color, open the Keebzy popup and click the colored dot next to an agent, then pick one of the colors or **Auto** to return to its automatic color. In the desktop overlay, expand the list and click an agent row to use the same palette. Two clients with the same name get distinct labels. Only the opener can close a tab. When the connection ends, its tabs stay open as ordinary tabs and its pending approvals close. If the opener disconnects or the native host restarts, those tabs become reclaimable for ten minutes: another connection can take a fresh snapshot and then close one. Standard MCP `notifications/cancelled` cancels the request and closes any approval it was waiting on; no late action is sent.
+Each connection gets its own tabs, grouped under its name in its own color. The first time an agent appears, Keebzy gives it a random color from the eight usable Chrome tab-group colors, preferring a color no other agent working at the same time is using. The automatic color and any color you choose are stored locally under `state/colors` and keep the same agent the same color across reconnects, restarts and upgrades, in the tab strip, the popup and the agents overlay. To change a color, open the Keebzy popup and click the colored dot next to an agent, then pick one of the colors or **Auto** to return to its automatic color. In the desktop overlay, expand the list and click an agent row to use the same palette. Two clients with the same name get distinct labels. Only the opener can close a tab while it owns it. When the connection ends, its tabs stay open as ordinary tabs and its pending approvals close. If the opener disconnects or the native host restarts, those tabs become reclaimable for ten minutes: another connection can take a fresh snapshot and then close one. Standard MCP `notifications/cancelled` cancels the request and closes any approval it was waiting on; no late action is sent.
 
 Agents can work on different tabs at the same time. On an existing shared tab, a conflicting request gets `tab_busy` before any action is sent. Take a snapshot before navigating a shared tab or using its controls. If another agent changes that tab, take a fresh snapshot. A full host returns `client_limit` before dispatch. Invalid or oversized tool arguments return `invalid_arguments` before reaching the browser or desktop.
 
@@ -218,9 +218,14 @@ On the independent terminal, verify the client or thread and surface yourself. S
 
 A signed release clears only the selected row. Other holds and the Stop gate for new arrivals stay in force. The controller records the signing key fingerprint, UTC time, command and result in `desk/owner-audit.jsonl`. Signatures expire after five minutes. A new Stop, changed revision, open review or busy controller can prevent release. If the response is uncertain, read the inventory and audit before doing anything else. Observe the target again before acting. No command restarts a task or approves an action.
 
-In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. This route grants no extra permissions.
+In enrolled browser mode the desk checks browser requests and receives Stop from Chrome. Resume at the desk or through an explicitly authorized chat request. For a technical gap, take a snapshot of the active tab and use `desktop_handoff`. Pass the returned session on every Cua call beginning with `list_windows`. Verify the title, process and window before input. Another browser tool call withdraws the session. It also expires after two minutes. The offer lists the supported operations and their time limit. A clipboard write follows the usual desktop rules. Paste is a separate action. For a window that needs focus, request `focusWindow: true` on the handoff. Keebzy asks Chrome to focus the observed tab’s window. If Chrome reports two focused windows or the document changes, Keebzy withholds the session. Check the native window again before sending input. Chrome and Windows use different window IDs.
 
 ### Browser tools
+
+- A snapshot reports focus separately from the visible slice of controls. A combo box can have a highlighted option while the field still holds the old value. Check `selected` and the field after acting. If a targeted search misses, read a fresh snapshot before changing routes.
+- For an ordinary canvas, take a snapshot followed by an exact-tab screenshot with `allowDebugger: true`. When the screenshot includes a `captureId`, pass the canvas uid, `trusted: true` and `visual: {captureId, x, y}` to `click`. Use viewport CSS pixels. The capture expires after 30 seconds or the next request. Keebzy checks the image and hit target again before it clicks. Verify the result before continuing.
+- A standalone confirmation needs a matching action that opened the dialog in the same document. Copilot asks for a separate decision. A reply marked `effect: unverified` means the site still needs to confirm the result. Keebzy retains a local receipt to prevent a duplicate submission. Never retry a possible write.
+- To close a pre-existing tab at the owner’s request, take a fresh snapshot and pass the exact `expectedTitle` to `close_page`. Each closure needs individual approval, even in Autopilot. Active, pinned, audible, grouped and other clients’ tabs stay open.
 
 - Pass `project` on `new_page` to group task tabs. For a separate unfocused window use `visualWindow: true`. Leave existing user tabs in place.
 - `list_pages` accepts `query`, `windowId` and `observeTitle`. An exact unique title can return a snapshot. Reuse its fresh controls. Use `wait_for` with either a visible text fragment or an exact enabled control name and optional role. The wait is bounded to 20 seconds. If the page has more than 300 controls, a control wait searches the same bounded inventory as a targeted snapshot and returns only the unique match. Names and roles are case-sensitive. A duplicate or incomplete search cannot establish a match.
@@ -272,6 +277,23 @@ A `sensitive_desktop` refusal means Keebzy could not rule out a protected window
 - One controller stays on the selected display. Windows actions run one at a time. Copilot can offer task permission for matching actions on a verified target. A review has no countdown. The calling app can still cancel its request.
 - After `input_busy`, a stale token or an interrupted action, inspect the window again. Never replay an uncertain action. If the helper exits, start again with `list_windows`.
 - Combined mode starts in the browser. `list_windows` switches that conversation to the desktop, and `list_pages` or `take_snapshot` switch it back; `desktop_handoff` with `to` set to `desktop` or `browser` also switches explicitly. Every switch invalidates the earlier route's observations, so read again before acting there. Changing routes grants no access and never clears a Stop.
+
+### Managed 1Password actions
+
+Use `list_windows` first. Keep the same session, PID and window ID. The owner’s effective Keebzy mode controls both actions below.
+
+- **Autopilot** proceeds without a Keebzy approval prompt, including in T3 Full Access.
+- **Copilot** requires one decision per request. Choose **Approve** on the Windows controller or approve the matching one-time form in a supervised T3 chat. The first decision closes the request. Typed chat text and a standing allow cannot approve it. A pending review expires after 55 seconds. Switching to Autopilot does not approve an existing request.
+- **Passenger** blocks both actions.
+
+Copilot chat approval requires the enrolled Windows launcher, the Codex provider in T3’s **Approval required** mode, a matching active run and a client that supports MCP forms. Keebzy checks the launcher, adapter and active run again before accepting the reply. In **Full Access**, T3 can answer a form automatically, so Copilot uses the controller button. Missing or unverified host information also leaves the decision on the controller. Keebzy never changes your T3 mode.
+
+- `vault_navigate` selects Favorites, All Items or Watchtower. Set `section` to `favorites`, `all_items` or `watchtower`.
+- `vault_rename` changes only the title of the selected item in an unlocked vault. Pass `vault`, `item` and `newTitle` as non-secret names. Copilot shows the proposed names for review. Never put passwords, codes or other secrets in these fields.
+
+The adapter checks the visible vault and selected item, opens Edit, verifies the old title, changes it, checks the result, then saves once and reads back the selection. This requires an English accessibility tree with separate Vaults and Items lists, Item details and Edit item groups, a stable item identifier and a non-password Title field. Unsupported layouts stop the operation. A failed check after Edit can leave a draft open. If Save is uncertain, inspect the result before taking another action.
+
+The tools return only a section name or a title-change confirmation. They cannot unlock the app, reveal or export values, capture the vault screen or accept a browser handoff. Passenger, explicit blocks, Stop and the app’s own security prompts still apply.
 
 ### Verified actions
 

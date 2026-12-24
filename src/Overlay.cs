@@ -357,6 +357,8 @@ sealed class Overlay : PresenceWindow {
         }
         bool wasStopped=stopped;
         try{stopped=File.Exists(control)&&Str(json.Deserialize<Map>(Read(control)),"state")!="running";}catch{stopped=true;}
+        // Publish external Stop and Resume on the same refresh as the redraw.
+        if(stopped!=wasStopped)nextReport=0;
         minimal=File.Exists(Path.Combine(state,"minimal-badges"));
         hideCursors=File.Exists(Path.Combine(state,"hide-cursors"));
         shuffle=!File.Exists(Path.Combine(state,"ordered-colors"));

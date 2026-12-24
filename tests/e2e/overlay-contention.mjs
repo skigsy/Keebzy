@@ -17,12 +17,12 @@ public static class Load {
     public static void Run() {
         var clock=Stopwatch.StartNew();
         for(int i=0;i<12;i++){
-            var t=new Thread(()=>{while(clock.ElapsedMilliseconds<12000) Thread.SpinWait(10000);});
+            var t=new Thread(()=>{while(clock.ElapsedMilliseconds<16000) Thread.SpinWait(10000);});
             t.IsBackground=true;
             t.Start();
         }
         Console.WriteLine("ready");
-        Thread.Sleep(12000);
+        Thread.Sleep(16000);
     }
 }'
 $fixture=Get-Process -Id $env:FIXTURE_PID
@@ -55,7 +55,7 @@ export async function checkContention({Agent,agent,root,work,state,site,browser,
   assert.ok(initial.visible && initial.pid);
   const peers=Array.from({length:9},(_,i)=>new Agent('Load client '+i));
   const stats={reads:0,failures:[],maxAgeMs:0,updates:0,peakAgents:0};
-  let timer,exit;
+  let timer,exit,stopAt;
   try {
     await Promise.all(peers.map(p=>p.start()));
     const child=spawn('pwsh',['-NoProfile','-NonInteractive','-Command',pressure],{
@@ -73,6 +73,7 @@ export async function checkContention({Agent,agent,root,work,state,site,browser,
         stats.failures.push('surface lost');
         return;
       }
+      if(stopAt!==undefined && now.stopped) stats.overlayMs ??= Math.round(performance.now()-stopAt);
       stats.maxAgeMs=Math.max(stats.maxAgeMs,Date.now()-now.heartbeat_ms);
       stats.peakAgents=Math.max(stats.peakAgents,now.agents);
       if (now.heartbeat_ms!==last) {last=now.heartbeat_ms;stats.updates++;}
@@ -99,14 +100,21 @@ export async function checkContention({Agent,agent,root,work,state,site,browser,
     assert.equal(stats.clickCount,1);
     const popup=await browser.popup();
     assert.equal(child.exitCode,null,'pressure must still be active');
+    // Leave four seconds of pressure after the read loop. Measure the overlay
+    // independently so a slow RPC or DOM check cannot inflate its latency.
+    stopAt=performance.now();
     await popup.locator('#stop').click();
     await until('fixture Stop',()=>control().state==='stopped');
+    stats.stopSavedMs=Math.round(performance.now()-stopAt);
     await agent.refused('fill',{pageId,uid,value:'forbidden'},/stopped/i);
+    stats.fillRefusedMs=Math.round(performance.now()-stopAt);
     await peers[0].refused('list_pages',{},/stopped/i);
+    stats.readRefusedMs=Math.round(performance.now()-stopAt);
     assert.equal(await tab.locator('#who').inputValue(),'');
-    await until('owner surface acknowledges Stop',()=>report()?.stopped);
+    await until('owner surface acknowledges Stop',()=>stats.overlayMs!==undefined);
     stats.stoppedUnderLoad=child.exitCode===null;
     assert.ok(stats.stoppedUnderLoad);
+    assert.ok(stats.overlayMs<4000,'late owner Stop acknowledgement');
     assert.equal((await exit)[0],0);
     assert.deepEqual(stats.failures,[]);
     assert.ok(stats.maxAgeMs<4000,'stale owner heartbeat');

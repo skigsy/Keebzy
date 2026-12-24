@@ -91,7 +91,7 @@ internal sealed class ReviewQueue {
         if(action=="batch"){
             // Never use the live queue as the set of decisions. Even within
             // the frozen set skip any changed, withdrawn or granted request.
-            foreach(var r in frozen)if(!r.granted&&shown.ContainsKey(r.id)&&Same(r,shown[r.id]))changed|=Choose(r,"once");
+            foreach(var r in frozen)if(r.kind!="vault"&&!r.granted&&shown.ContainsKey(r.id)&&Same(r,shown[r.id]))changed|=Choose(r,"once");
         }else{
             var parts=(action??"").Split(':');
             Review r;
@@ -105,6 +105,7 @@ internal sealed class ReviewQueue {
             String.IsNullOrEmpty(r.operation)&&Regex.IsMatch(r.action??"",@"^send\b",RegexOptions.IgnoreCase));
     }
     static bool TaskChoice(Review r){
+        if(r.kind=="vault")return false;
         if(r.kind=="desktop")return r.task;
         // Several attachments are still one dispatch. Offer a task grant
         // only for a complete list of multiple independently reviewed actions.
@@ -193,7 +194,7 @@ internal sealed class ReviewQueue {
                 float labelWidth=g.MeasureString(agent,label).Width;
                 Text(g,labelWidth<109?agent:"Agent",new RectangleF(34,16,112,24),14,true,Paper);
                 float x=labelWidth<109?39+labelWidth:84;
-                Text(g,Join(selected.kind=="desktop"?"Windows":"Chrome","Copilot"),new RectangleF(x,18,242-x,24),11,false,Soft);
+                Text(g,selected.kind=="vault"?"Windows · 1Password":Join(selected.kind=="desktop"?"Windows":"Chrome","Copilot"),new RectangleF(x,18,242-x,24),11,false,Soft);
             }
         }
         using(var line=new Pen(Color.FromArgb(44,55,77)))g.DrawLine(line,16,52,360,52);
@@ -202,7 +203,7 @@ internal sealed class ReviewQueue {
         Button(g,"Close","close",308,10,54,Panel,Soft);
         var visible=frozen.Where(f=>items.Any(r=>Same(r,f))).ToList();
         visible.AddRange(items.Where(r=>r.granted&&visible.All(f=>f.id!=r.id)));
-        int count=visible.Count(r=>!r.granted);
+        int count=visible.Count(r=>!r.granted&&r.kind!="vault");
         bool task=selected!=null&&TaskChoice(selected)&&!selected.granted;
         bool access=selected!=null&&selected.standing&&!selected.granted;
         float bottom=height-(task||access?100:56);
@@ -212,7 +213,7 @@ internal sealed class ReviewQueue {
             else{
                 float yButtons=height-(task?85:47);
                 Button(g,"Decline","deny:"+selected.id,15,yButtons,170,Panel,Paper);
-                Button(g,"Allow once","once:"+selected.id,191,yButtons,170,task?Panel:Gold,task?Paper:Navy);
+                Button(g,selected.kind=="vault"?"Approve":"Allow once","once:"+selected.id,191,yButtons,170,task?Panel:Gold,task?Paper:Navy);
                 if(access){
                     Button(g,"Always allow","remember:"+selected.id,16,height-88,203,Panel,Soft);
                     Button(g,"Block","block:"+selected.id,227,height-88,133,Panel,Coral);

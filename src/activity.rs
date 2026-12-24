@@ -72,6 +72,20 @@ pub struct Board {
     inner: Mutex<Tasks>,
 }
 
+// A Windows reader can briefly hold the activity file across a rename.
+// Only the local observation is repeatable here. No tool has been dispatched.
+fn publish_activity(mut write: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for ms in [10, 30, 80] {
+        match write() {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    write()
+}
+
 impl Board {
     /// `overlay` is true when this install has the desktop helper, which also
     /// draws the overlay.
@@ -143,13 +157,15 @@ impl Board {
         desktop: bool,
         title: &str,
     ) -> Result<(), String> {
-        const LOST: &str =
-            "controller_unavailable: restore Keebzy and observe again. Nothing sent.";
-        if self.root.control().stopped || crate::policy::suspended(&self.root, key) {
+        let before = self.root.control();
+        if before.stopped || crate::policy::suspended(&self.root, key) {
             // Let the normal policy gate report the hold. Never wake or resume a dismissed Stop.
             return Ok(());
         }
-        let mut inner = self.inner.lock().map_err(|_| LOST)?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "controller_unavailable: activity state unavailable. Nothing sent.")?;
         let avoid = self.avoid_colors(&inner.active, key);
         let color = crate::colors::resolve(&self.root, label, &avoid);
         inner.retired.retain(|(id, _)| id != key);
@@ -179,13 +195,28 @@ impl Board {
         entry.action = action(tool);
         entry.busy = true;
         entry.changed_ms = state::now_ms();
-        self.publish(&inner).map_err(|_| LOST)?;
+        publish_activity(|| self.publish(&inner))
+            .map_err(|_| "controller_unavailable: activity publication failed. Nothing sent.")?;
         drop(inner);
         if let Some((root, mutex)) = &self.overlay {
-            show_overlay(root, mutex);
-            if !crate::desktop::ready_for(root, key) {
-                return Err(LOST.into());
+            // The first wake may race a retiring overlay. Require a fresh
+            // acknowledgment from this conversation even after a second wake.
+            for _ in 0..2 {
+                let now = root.control();
+                if now.stopped
+                    || now.changed_ms != before.changed_ms
+                    || crate::policy::suspended(root, key)
+                {
+                    return Err(
+                        "interrupted: controller changed. Nothing sent. Observe again.".into(),
+                    );
+                }
+                show_overlay(root, mutex);
+                if crate::desktop::ready_for(root, key) {
+                    return Ok(());
+                }
             }
+            return Err("controller_unavailable: owner overlay did not acknowledge this session. Nothing sent.".into());
         }
         Ok(())
     }
@@ -337,6 +368,31 @@ mod tests {
     use crate::state::Root;
     use serde_json::{json, Value};
     use std::{fs, time::Duration};
+
+    #[test]
+    fn activity_publication_recovers_only_from_bounded_sharing_failures() {
+        let mut calls = 0;
+        super::publish_activity(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        for (code, expected) in [(32, 4), (112, 1)] {
+            calls = 0;
+            let error = super::publish_activity(|| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(calls, expected);
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
 
     #[test]
     fn task_boundaries_distinguish_thinking_completion_failure_and_disconnect() {

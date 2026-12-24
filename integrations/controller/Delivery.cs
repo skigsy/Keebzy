@@ -83,7 +83,26 @@ internal static class Delivery {
             return p.ExitCode==0;
         }
     }
-    sealed class Show {public bool ok;public int pending;public string link="",environment="",title="",turn;}
+    sealed class Show {public bool ok,humanApproval;public int pending;public string link="",environment="",title="",turn;}
+    // A full-access host can answer external forms automatically. Only opt in
+    // when the enrolled CLI confirms a supervised, active Codex turn.
+    internal static bool HumanApproval(System.Collections.Generic.Dictionary<string,object> thread){
+        object provider,mode,status,archived;
+        return thread.TryGetValue("providerInstanceId",out provider)&&provider as string=="codex"&&
+            thread.TryGetValue("runtimeMode",out mode)&&mode as string=="approval-required"&&
+            thread.TryGetValue("status",out status)&&status as string=="running"&&
+            thread.TryGetValue("archived",out archived)&&archived is bool&&!(bool)archived;
+    }
+    internal static string ApprovalTurn(Source source,int pid,string thread){
+        try{
+            Channel channel;
+            if(!ValidThread(thread)||!Sources.OwnerHost(source,pid)||!Sources.Channels.TryGetValue(Sources.T3.channel,out channel))return null;
+            string cli=Cli(channel);
+            if(cli=="")return null;
+            var info=Status(channel,cli,thread);
+            return info.ok&&info.humanApproval?info.turn:null;
+        }catch{return null;}
+    }
     internal static ThreadMeta ReadTask(string thread){
         Channel channel;
         if(!ValidThread(thread)||Sources.T3==null||Sources.T3==Sources.Unknown||!Sources.Channels.TryGetValue(Sources.T3.channel,out channel))return null;
@@ -105,6 +124,7 @@ internal static class Delivery {
             if(t.TryGetValue("title",out title))s.title=ControlState.TaskTitle(title as string);
             if(t.TryGetValue("activeRunId",out turn)&&turn is string&&((string)turn).Length>0&&((string)turn).Length<=512)s.turn=(string)turn;
             s.environment=EnvironmentOf(channel,s.link,thread);
+            s.humanApproval=HumanApproval(t);
             s.ok=true;
         }catch{}
         return s;

@@ -480,7 +480,11 @@ try {
       const snap=await agent.ok('take_snapshot',{pageId});
       const active=await a.tab('/form?controller');
       await active.bringToFront();
+      const miss=await agent.ok('take_snapshot',{pageId,controlQuery:'unavailable-fixture-control'});
+      assert.equal(miss.match,'missing');
       const link=await agent.ok('desktop_handoff',{pageId,reason:'native_dialog'});
+      assert(link.operations.includes('click')&&!link.operations.includes('bring_to_front'));
+      assert.equal(link.validForMs,120000);
       assert.match(link.session,/^tc-[0-9a-f]{32}$/);
       const fresh=await agent.ok('take_snapshot',{pageId});
       await until('offer withdrawn',()=>deskLog.includes('withdraw ok'));
@@ -489,6 +493,43 @@ try {
       const tab=await a.tab('/form?controller');
       assert.equal(await tab.locator('#who').inputValue(),'managed');
       await until('per-step lease',()=>deskLog.includes('witness ok'));
+      const existingPanel=await a.popup();
+      await active.bringToFront();
+      await agent.ok('take_snapshot',{pageId});
+      const focusOne=agent.call('desktop_handoff',{pageId,reason:'native_dialog',focusWindow:true});
+      const button=existingPanel.locator('.request [data-choice=once]').first();
+      await Promise.race([button.waitFor({timeout:7000}),focusOne.then(r=>{throw Error('Expected focus decision, got '+r.text)})]);
+      await chooseReview(existingPanel,'once');
+      const single=await focusOne;
+      assert.equal(single.error,false,single.text);
+      assert.equal(single.data.pageId,pageId);
+      await agent.ok('take_snapshot',{pageId});
+      const separate=await agent.ok('new_page',{url:site+'/form?focus-target',visualWindow:true});
+      const second=await a.tab('/form?focus-target');
+      const windowFor=id=>a.worker.evaluate(async id=>(await chrome.tabs.get(id)).windowId,id);
+      const before=await windowFor(pageId),target=await windowFor(separate.pageId);
+      assert.notEqual(before,target);
+      await a.worker.evaluate(id=>chrome.windows.update(id,{focused:true}),before);
+      const isFocused=id=>a.worker.evaluate(async id=>(await chrome.windows.get(id)).focused,id);
+      assert.equal(await isFocused(target),false);
+      const pending=agent.call('desktop_handoff',{pageId:separate.pageId,reason:'native_dialog',focusWindow:true});
+      const review=await Promise.race([showReview(),pending.then(r=>{throw Error('Expected focus decision, got '+r.text)})]);
+      await chooseReview(review,'once');
+      const offer=await pending;
+      const focused=await a.worker.evaluate(async()=> (await chrome.windows.getAll()).filter(w=>w.focused).map(w=>w.id));
+      if(focused.length===1&&focused[0]===target){
+        assert.equal(offer.error,false,offer.text);
+        assert.equal(offer.data.pageId,separate.pageId);
+        assert.equal(await isFocused(before),false);
+        console.log('ok  unique Chrome focus and handoff');
+      }else{
+        assert.equal(offer.error,true);
+        assert.match(offer.text,/Chrome focus unverified/);
+        assert(!offer.data?.session);
+        console.log('ok  ambiguous Chrome focus withheld the handoff');
+      }
+      assert.equal(await second.evaluate(()=>location.search),'?focus-target');
+      await agent.ok('close_page',{pageId:separate.pageId});
       const popup=await a.popup();
       await tap(popup,'#stop');
       await until('shared Stop file',()=>existsSync(join(controller,'desk','hold')));
@@ -815,6 +856,40 @@ try {
     await agent.ok('close_page', { pageId: opened.pageId });
   });
 
+  await step('a fresh canvas capture authorizes one reviewed point and rejects stale image data',async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?canvas'});
+    const tab=await a.tab('/form?canvas');
+    await tab.evaluate(()=>{
+      document.body.innerHTML='<canvas width="260" height="130" aria-label="Choice"></canvas>';
+      const surface=document.querySelector('canvas');
+      window.events=[];
+      surface.getContext('2d').fillRect(0,0,100,100);
+      surface.onclick=e=>events.push([e.offsetX,e.offsetY,e.isTrusted]);
+    });
+    async function point(){
+      const view=await agent.ok('take_snapshot',{pageId});
+      const c=view.controls.find(c=>c.role==='canvas');
+      const shot=await agent.ok('take_screenshot',{pageId,allowDebugger:true});
+      assert(shot.captureId);
+      const [x,y]=c.bounds;
+      return {pageId,uid:c.uid,trusted:true,visual:{captureId:shot.captureId,x:Math.round(x)+30,y:Math.round(y)+40}};
+    }
+    const click=await point();
+    const review=showReview(),send=agent.call('click',click);
+    await chooseReview(await Promise.race([review,send.then(r=>{throw Error('Expected canvas review, got '+r.text)})]),'once');
+    const r=await send;
+    assert.equal(r.error,false,r.text);
+    assert.deepEqual(await tab.evaluate(()=>events),[[30,40,true]]);
+    await agent.refused('click',click,/observe_first|observe|fresh/i);
+    const stale=await point();
+    await tab.evaluate(()=>document.querySelector('canvas').getContext('2d').clearRect(0,0,100,100));
+    const changed=showReview(),attempt=agent.call('click',stale);
+    await chooseReview(await Promise.race([changed,attempt.then(r=>{throw Error('Expected stale review, got '+r.text)})]),'once');
+    assert.match((await attempt).text,/target_changed|Capture changed/);
+    assert.equal(await tab.evaluate(()=>events.length),1);
+    await agent.ok('close_page',{pageId});
+  });
+
   await step('explicit debugger fallback stays on one observed tab and detaches', async () => {
     const {pageId} = await agent.ok('new_page', {url:site+'/form?fallback'});
     const tab = await a.tab('/form?fallback');
@@ -1022,13 +1097,15 @@ try {
     assert.equal(await tab.locator('[name=cardNumber]').inputValue(),'private-card');
     const cardUid = byName('cardNumber');
     await tab.locator('[name=cardNumber]').evaluate(el => { el.setAttribute('aria-label','Card number'); });
+    await agent.refused('fill',{pageId,uid:cardUid,value:'1111'},/stale_uid|page changed/);
+    const current=await agent.ok('take_snapshot',{pageId});
     const dialog = showReview();
-    const changed = agent.call('fill',{pageId,uid:cardUid,value:'1111'});
+    const changed = agent.call('fill',{pageId,uid:current.controls.find(c=>c.name==='Card number'&&c.uid===cardUid).uid,value:'1111'});
     const panel = await dialog;
     await panel.locator('.request [data-choice=once]').first().waitFor();
     await tab.locator('[name=cardNumber]').evaluate(el => { el.setAttribute('aria-label','Card security code'); });
     await chooseReview(panel,'once');
-    assert.match((await changed).text,/reviewed control changed/);
+    assert.match((await changed).text,/reviewed control changed|stale_uid|page changed/);
     assert.equal(await tab.locator('[name=cardNumber]').inputValue(),'private-card');
     await agent.ok('close_page',{pageId});
   });
@@ -1088,7 +1165,7 @@ try {
     twin.stop();
   });
 
-  await step('shared tabs reject borrowed and stale controls, and can never be closed by clients', async () => {
+  await step('shared tabs reject stale controls and require an individual close decision', async () => {
     const tab = await a.context.newPage();
     await tab.goto(site + '/form?shared');
     const second = new Agent('Other client');
@@ -1108,7 +1185,25 @@ try {
     await second.ok('navigate_page', { ...args, url: site + '/form?observed' });
     assert.equal(tab.url(), site + '/form?observed');
     second.stop();
-    await tab.close();
+    await tab.bringToFront();
+    const existing=await agent.ok('take_snapshot',args);
+    assert(existing.controls.length);
+    const expectedTitle=await tab.title();
+    await agent.refused('close_page',{...args,expectedTitle},/target_changed/);
+    const other=await a.context.newPage();
+    await other.bringToFront();
+    await agent.ok('take_snapshot',args);
+    await agent.refused('close_page',{...args,expectedTitle:expectedTitle+' changed'},/target_changed/);
+    for(const choice of ['deny','once']){
+      await agent.ok('take_snapshot',args);
+      const prompt=showReview(),close=agent.call('close_page',{...args,expectedTitle});
+      await chooseReview(await Promise.race([prompt,close.then(r=>{throw Error('Expected close review, got '+r.text)})]),choice);
+      const reply=await close;
+      assert.equal(reply.error,choice==='deny',reply.text);
+      if(choice==='deny')assert(!tab.isClosed());
+    }
+    await until('owner-approved tab closure',()=>tab.isClosed());
+    await other.close();
   });
 
   await step('ten clients work in parallel while an approval waits, then its client disconnects', async () => {

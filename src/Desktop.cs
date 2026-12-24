@@ -449,6 +449,7 @@ sealed class DesktopDriver {
     public DesktopDriver(Owner owner){this.owner=owner;}
     delegate bool Visitor(IntPtr window,IntPtr data);
     [DllImport("user32.dll")]static extern bool EnumWindows(Visitor visit,IntPtr data);
+    [DllImport("user32.dll")]static extern bool EnumChildWindows(IntPtr parent,Visitor visit,IntPtr data);
     [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr window,int command);
@@ -550,23 +551,22 @@ sealed class DesktopDriver {
         if(!QueryFullProcessImageName(process,0,path,ref size))return null;
         return Path.GetFileNameWithoutExtension(path.ToString());
     }
-    static void CheckCapture(){
-        // A configured list extends the mandatory capture denylist. Never send
-        // another window's pixels, even if it appears between these checks.
-        bool clear=EnumWindows((h,_)=>{
-            if(!IsWindowVisible(h)||IsIconic(h))return true;
+    static void CheckCapture(Window win){
+        // PrintWindow paints only this HWND and its children. Validate the root
+        // separately and refuse any visible embedded protected process.
+        bool clear=true;
+        EnumChildWindows(win.handle,(h,_)=>{
+            if(!IsWindowVisible(h))return true;
             int pid;
-            if(GetWindowThreadProcessId(h,out pid)==0)return false;
-            if(pid==Process.GetCurrentProcess().Id)return true;
+            if(GetWindowThreadProcessId(h,out pid)==0)return clear=false;
+            if(pid==win.pid)return true;
             var process=OpenProcess(0x1000,false,pid);
-            if(process==IntPtr.Zero)return false;
+            if(process==IntPtr.Zero)return clear=false;
             try{
-                var name=Image(process);
                 int current;
-                return name!=null&&GetWindowThreadProcessId(h,out current)!=0&&current==pid&&
-                    !Protection.passwordApps.Contains(name.ToLowerInvariant())&&
-                    (configuredProtected==null||!configuredProtected.Contains(name.ToLowerInvariant()));
-            }catch{return false;}finally{CloseHandle(process);}
+                clear=!IsProtected(Image(process))&&GetWindowThreadProcessId(h,out current)!=0&&current==pid;
+                return clear;
+            }catch{return clear=false;}finally{CloseHandle(process);}
         },IntPtr.Zero);
         if(!clear)throw new Exception("sensitive_desktop");
     }
@@ -727,7 +727,7 @@ sealed class DesktopDriver {
             using(var bmp=new Bitmap(width,height))
             using(var g=Graphics.FromImage(bmp)){
                 var before=Generation();
-                CheckCapture();Validate(key);owner.Check(epoch);
+                CheckCapture(win);Validate(key);owner.Check(epoch);
                 var dc=g.GetHdc();
                 try{
                     if(!PrintWindow(win.handle,dc,2))throw new Exception("window_unavailable");
@@ -742,7 +742,7 @@ sealed class DesktopDriver {
                     if(!painted)throw new Exception("window_unavailable");
                     bmp.Save(ms,ImageFormat.Png);
                     if(before!=Generation())throw new Exception(WindowChanged);
-                    Validate(key);CheckCapture();owner.Check(epoch);
+                    Validate(key);CheckCapture(win);owner.Check(epoch);
                     return new {window=key,app=win.app,title=win.title,width=width,height=height,image=Convert.ToBase64String(ms.ToArray())};
                 }
             }
