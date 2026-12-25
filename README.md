@@ -194,7 +194,7 @@ The [full manual](docs/reference.md) covers browser and Windows actions, batch f
 
 Choose **Watch → Custom → Releases** for updates.
 
-If your agents also edit the same codebase, [Mineframe](https://github.com/skigsy/Mineframe) coordinates file claims and handoffs between them.
+If your agents also edit the same codebase, [Okhema](https://github.com/skigsy/Okhema) coordinates file claims and handoffs between them.
 
 ## License
 
