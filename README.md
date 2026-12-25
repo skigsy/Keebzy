@@ -198,4 +198,4 @@ If your agents also edit the same codebase, [Okhema](https://github.com/skigsy/O
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[MIT](LICENSE) © 2026 Micah Robertson. [Font license](docs/reference.md#license).

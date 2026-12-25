@@ -2,7 +2,7 @@
 name = "keebzy"
 version = "0.5.12"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 publish = false
 description = "Set up local browser and desktop control for an agent"
 

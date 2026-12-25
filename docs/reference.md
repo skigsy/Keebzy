@@ -408,6 +408,6 @@ See [AGENTS.md](../AGENTS.md) for how to add a client, browser or operating syst
 
 ## License
 
-Keebzy is licensed under the [Apache License, Version 2.0](../LICENSE).
+Keebzy is licensed under the [MIT License](../LICENSE).
 
 The extension and the desktop helper include the [Inter](https://rsms.me/inter/) typeface by The Inter Project Authors, subset to Latin, under the SIL Open Font License 1.1 ([assets/fonts/OFL.txt](../assets/fonts/OFL.txt), shipped as `extension/inter-OFL.txt`).
