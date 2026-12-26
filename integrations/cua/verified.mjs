@@ -135,12 +135,20 @@ export function view(s){
  };
 }
 
+// Windows can serialize an HWND as an integer or its decimal string. Compare
+// to the requested integer exactly, without rounding or parsing other formats.
+export function windowState(state,target){
+ if(!state||state.pid!==target.pid||!Number.isSafeInteger(target.window_id)||target.window_id<=0||
+    ![target.window_id,String(target.window_id)].includes(state.window_id))
+   throw Error('Window changed. Inspect again.');
+ return state.window_id===target.window_id?state:{...state,window_id:target.window_id};
+}
+
 export async function readWindow(call,target){
  const request={...target,tree_format:'elements',include_accessibility_tree:true,include_screenshot:false};
  const read=async options=>{
   const state=await call('get_window_state',{...request,...options});
-  if(state?.pid!==target.pid||state.window_id!==target.window_id)throw Error('Window changed. Inspect again.');
-  return state;
+  return windowState(state,target);
  };
  const first=await read({max_elements:500});
  if(!first.truncated&&first.elements_complete!==false)return first;

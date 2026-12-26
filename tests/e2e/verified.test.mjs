@@ -5,6 +5,16 @@ const target={pid:8,window_id:9};
 const raw=(elements=[])=>({...target,snapshot_id:'s',elements_complete:true,window_title:'Work',app_name:'app',elements});
 const button=label=>({role:'Button',label,enabled:true});
 const step={action:'click',role:'Button',name:'Next',expect:{role:'Button',name:'Ready'}};
+test('window reads accept only the same canonical HWND across partial and full reads',async()=>{
+ for(const id of [9,'9','09','9.0','0x9','9 ',10,null]){
+  for(const partial of [false,true]){
+   const request=readWindow(async(_,args)=>({...raw(),truncated:partial&&!args.full_output,
+     window_id:partial&&!args.full_output?'9':id}),target);
+   if(id===9||id==='9')assert.deepEqual((await request).window_id,9);
+   else await assert.rejects(request,/changed/);
+  }
+ }
+});
 test('late effects, ambiguity, cancellation, timeout and window changes dispatch once',async()=>{
  for(const scenario of [1,2,4,'duplicate','window','stop','timeout','disabled','enables']){
   let clicks=0,reads=0;

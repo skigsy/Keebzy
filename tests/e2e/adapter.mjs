@@ -101,6 +101,27 @@ assert.throws(()=>check({result:'sensitive_desktop'}),error=>{
 const window={window_id:1,pid:8,session:'verified',tree_format:'elements'};
 const button={role:'Button',element_index:2,label:'Send',frame:{x:30,y:40,width:40,height:22},enabled:true,element_token:'control'};
 const recipient={role:'Edit',element_index:1,label:'To',value:'one',element_token:'address'};
+{
+ const bindings=new WindowBindings();
+ const tree={...window,snapshot_id:'before',elements:[button]};
+ const image={...window,display_only:true};
+ const request={...window,include_accessibility_tree:false};
+ const resolve=()=>bindings.resolve('click',{element_token:button.element_token},window);
+ bindings.remember(tree,window);
+ const entry=[...bindings.windows.values()][0];
+ bindings.remember(image,request);
+ assert.equal(resolve().pid,window.pid);
+ assert.equal([...bindings.windows.values()][0],entry);
+ entry.at-=120001;
+ bindings.remember(image,request);
+ assert.throws(resolve,/expired/);
+ bindings.remember(tree,window);
+ bindings.remember({...image,invalidated_snapshot_ids:['before']},request);
+ assert.throws(resolve,/expired/);
+ bindings.remember(tree,window);
+ bindings.remember({...image,snapshot_id:'replacement',elements:[]},window);
+ assert.throws(resolve,/expired/);
+}
 const bind=(fields={},entry={},request={},args={},name='click')=>{
  const bindings=new WindowBindings(),observed={...window,...request};
  bindings.remember({...observed,snapshot_id:'fixture',elements_complete:true,window_title:'Compose',
@@ -285,6 +306,84 @@ const offerSource=readFileSync(new URL('../../src/mcp.rs',import.meta.url),'utf8
 const ops=offerSource.match(/"validForMs":120000,"operations":(\[[^\]]+\])/);
 assert(ops);assert.deepEqual(JSON.parse(ops[1]),handoffOperations);
 const session='tc-'+randomUUID().replaceAll('-','');
+// A verified read immediately followed by a desktop request. The controller
+// chooses the narrower scope before any image exists, never after a refusal.
+{
+  const {previewFor,windowImage}=await load('desk');
+  const prior={pid:123,window_id:321,at:performance.now(),session,epoch:'epoch'};
+  const args={session,max_image_dimension:720};
+  assert(permitted('get_desktop_state',args));
+  for(const extra of [{display:'other'},{windowAlternative:true},{window_id:321},{hwnd:321,pid:123}])
+    assert(!permitted('get_desktop_state',{...args,...extra}));
+  assert.equal(previewFor(prior,{}),undefined);
+  assert.equal(previewFor(prior,args,prior.at+60001),undefined);
+  assert.equal(previewFor({...prior,pid:0},args),undefined);
+  const preview=previewFor(prior,args);
+  assert.deepEqual(preview,{pid:123,window_id:321,session,max_image_dimension:720,
+    include_accessibility_tree:false,include_screenshot:true,display_only:true});
+  assert(handoff('get_window_state',preview)&&permitted('get_window_state',preview));
+  const png={type:'image',data:'fixture',mimeType:'image/png'};
+  const value={pid:123,window_id:321,display_only:true,display:'primary',capture_id:'stale',window_title:'PRIVATE'};
+  const response={content:[{type:'text',text:'PRIVATE'},png],structuredContent:value};
+  const image=windowImage(preview,response);
+  assert.equal(image.structuredContent.scope,'window');
+  assert.match(image.content[0].text,/Window-only/);
+  assert.equal(image.content[1],png);
+  assert.doesNotMatch(JSON.stringify(image),/capture_id|PRIVATE|primary/);
+  const [tool]=publicTools([{name:'get_desktop_state',inputSchema:{properties:{}},description:'Primary',outputSchema:{type:'object',required:['display']}}]);
+  const [original,alternative]=tool.outputSchema.anyOf;
+  assert.deepEqual(original.required,['display']);
+  assert.deepEqual(alternative.required.sort(),Object.keys(image.structuredContent).sort());
+  assert.equal(alternative.properties.scope.const,image.structuredContent.scope);
+  assert.deepEqual(windowImage(preview,{...response,structuredContent:{...value,window_id:'321'}}),image);
+  for(const patch of [{pid:1},{window_id:2},{window_id:'0321'},{ok:false},{display_only:false}])
+    assert.throws(()=>windowImage(preview,{...response,structuredContent:{...value,...patch}}));
+  assert.throws(()=>windowImage(preview,{...response,content:[]}));
+  const {createServer}=await import('node:net');
+  const calls=[];
+  let scope='window_only',target='ok';
+  const server=createServer(socket=>{
+    let data='';
+    socket.on('data',chunk=>{
+      data+=chunk;
+      if(!data.endsWith('\n'))return;
+      const q=JSON.parse(data);calls.push(q);
+      const result=q.op!=='enter'?'ok':q.action==='get_desktop_state'?scope:target;
+      socket.end(JSON.stringify({...gate,result,generation:'test',authorizationEpoch:'epoch'})+'\n');
+    });
+  });
+  await new Promise(resolve=>server.listen('\\\\.\\pipe\\'+pipe,resolve));
+  try{
+    const start=previous=>begin('get_desktop_state',args,'Cua',err=>{throw err},
+      undefined,'',randomUUID(),undefined,undefined,undefined,previous);
+    const narrow=await start(prior);
+    assert.deepEqual(narrow.preview,preview);
+    assert.equal(calls[0].windowAlternative,true);
+    assert.deepEqual(calls.map(c=>c.action),['get_desktop_state','get_window_state']);
+    assert.equal(calls[1].pid,123);assert.equal(calls[1].hwnd,321);
+    assert(calls.every(c=>c.transfer===session&&c.observe&&!c.input));
+    await narrow.verify();
+    prior.at-=60001;
+    await assert.rejects(narrow.verify(),/expired/);
+    prior.at=performance.now();
+    await narrow.end(false);
+    calls.length=0;
+    await assert.rejects(start({...prior,epoch:'old'}),/expired/);
+    assert.equal(calls.length,1);
+    target='blocked_target';
+    await assert.rejects(start(prior),/blocked_target/);
+    assert.equal(calls.length,3);
+    for(scope of ['stopped','withdrawn','sensitive_desktop','permission_revoked']){
+      calls.length=0;
+      await assert.rejects(start(prior));
+      assert.equal(calls.length,1);
+    }
+    scope='ok';calls.length=0;
+    const full=await start(prior);
+    assert.equal(full.preview,undefined);assert.equal(calls.length,1);
+    await full.end(true);
+  }finally{await new Promise(resolve=>server.close(resolve))}
+}
 assert.ok(handoff('list_windows',{session}));
 assert.throws(()=>handoff('bring_to_front',{session}),/focusWindow/);
 assert.throws(()=>handoff('list_windows',{session,observe_title:'other'}));

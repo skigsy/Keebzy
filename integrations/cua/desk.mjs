@@ -78,6 +78,10 @@ export class WindowBindings{
   if(!Number.isSafeInteger(hwnd)||!Number.isSafeInteger(pid)||hwnd<=0||pid<=0||
      hwnd!==Number(request.window_id)||pid!==Number(request.pid))
    throw Error('Window identity changed during observation. Re-observe the requested PID and HWND.');
+  for(const [id,v] of this.windows)if(v.session===session&&state.invalidated_snapshot_ids?.includes(v.snapshot))this.windows.delete(id);
+  // A screenshot-only read leaves the driver's UIA tree intact. Do not
+  // replace or extend an existing token's lifetime with an image timestamp.
+  if(request.include_accessibility_tree===false&&!state.snapshot_id&&!state.elements&&!state.tree_markdown&&state.ok!==false)return;
   const tokens=new Map(),snapshot=state.snapshot_id;
   // Partial or ambiguous trees still carry risk hints, never a reusable
   // permission. Omit volatile snapshot tokens from the keyed comparison.
@@ -109,7 +113,6 @@ export class WindowBindings{
   }
   const key=JSON.stringify([session,pid,hwnd]);
   this.windows.delete(key);
-  for(const [id,v] of this.windows)if(v.session===session&&state.invalidated_snapshot_ids?.includes(v.snapshot))this.windows.delete(id);
   if(tokens.size)this.windows.set(key,{hwnd,pid,tokens,session,snapshot,bounds:state.window_bounds,at:performance.now(),revision:state.ui_tree_revision});
   if(this.windows.size>64)this.windows.delete(this.windows.keys().next().value);
  }
@@ -305,7 +308,26 @@ export function displayTitle(value){
     /:\/\/|\b(?:password|passcode|token|secret|api[_ -]?key)\s*[:=]|\bbearer\s+\S+|(?:sk-|ghp_|github_pat_)[\w-]{12,}|[\w-]{36,}/i.test(value))return '';
  return Array.from(value.replace(/\s+/gu,' ').trim()).slice(0,120).join('');
 }
-export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task,title,ask){
+// Only the immediately preceding successful window observation can offer an
+// alternative. Never infer a window from focus or a caller-supplied desktop ID.
+export function previewFor(previous,args,now=performance.now()){
+ if(!previous||!previous.epoch||previous.session!==args.session||now-previous.at>60000||
+    ![previous.pid,previous.window_id].every(n=>Number.isSafeInteger(n)&&n>0))return;
+ return {pid:previous.pid,window_id:previous.window_id,session:args.session,
+  include_screenshot:true,include_accessibility_tree:false,display_only:true,
+  max_image_dimension:args.max_image_dimension};
+}
+export function windowImage(expected,result){
+ const value=result?.structuredContent;
+ const images=result?.content?.filter(item=>item.type==='image');
+ if(!value||value.pid!==expected.pid||![expected.window_id,String(expected.window_id)].includes(value.window_id)||
+    value.display_only!==true||value.ok===false||images?.length!==1||!images[0].data)
+  throw Error('Window preview unavailable or changed. Check the target again. No desktop image taken.');
+ const {pid,window_id}=expected;
+ const text='Window-only preview of the last verified window (PID '+pid+', window '+window_id+'). Other windows excluded. No desktop capture ID. Use window controls, never desktop coordinates from this image.';
+ return {content:[{type:'text',text},images[0]],structuredContent:{scope:'window',pid,window_id,display_only:true}};
+}
+export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomUUID(),task,title,ask,previous){
  const info=classify(name,args,route);
  // Chrome checks the actual focused document immediately before Enter.
  if(route==='Chrome'&&name==='press_key'&&/(^|[+])enter$/i.test(args.key))info.risk='';
@@ -315,9 +337,26 @@ export async function begin(name,args,route,onStop,onShow,riskHint='',id=randomU
  if(route==='Cua'&&Number.isSafeInteger(args.hwnd)&&Number.isSafeInteger(args.pid)&&args.hwnd>0&&args.pid>0){base.hwnd=args.hwnd;base.pid=args.pid}
  if(route==='Cua'&&args.session?.startsWith?.('tc-'))base.transfer=args.session;
  const request={...base,op:'enter'};
+ const preview=route==='Cua'&&name==='get_desktop_state'&&previewFor(previous,args);
+ if(preview)request.windowAlternative=true;
  if(name==='vault_rename')request.rename=[args.vault,args.item,args.newTitle];
  if(ask)request.ownerForm=true;
  const reply=await dispatch(request,ask);
+ // Scope selection is not a lease. Authorize the exact window independently
+ // before the driver sees a single request. A refusal never takes this path.
+ if(preview&&reply?.result==='window_only'){
+  if(reply.authorizationEpoch!==previous.epoch||!previewFor(previous,args))
+   throw Error('Window observation expired. Observe the target again.');
+  const lease=await begin('get_window_state',{...preview,hwnd:preview.window_id},route,onStop,onShow,'',id,undefined,title);
+  if(lease.options.authorizationEpoch!==previous.epoch||!previewFor(previous,args)){
+   await lease.end(false);
+   throw Error('Window observation changed. Observe the target again.');
+  }
+  return {...lease,preview,async verify(){
+   await lease.verify();
+   if(!previewFor(previous,args))throw Error('Window observation expired. Observe the target again.');
+  }};
+ }
  if(route==='Cua'&&name==='get_window_state'&&base.hwnd&&reply?.result==='target_changed'){
   const error=Error('Keebzy target_changed. No input sent. Call list_windows in the same session, then verify the intended window before continuing.');
   error.code='stale_window_observation';

@@ -687,7 +687,12 @@ try {
     await agent.refused('close_page', { pageId }, /handoff_required/);
     await agent.ok('desktop_handoff', { to: 'browser' });
     await agent.refused('close_page', { pageId }, /Observe/);
-    await agent.ok('list_pages', {});
+    // A browser wait is itself a fresh observation, even from the desktop route.
+    await agent.ok('list_windows');
+    const ready = await agent.ok('wait_for', { pageId, control: 'Save', role: 'button' });
+    assert.equal(ready.pageId, pageId);
+    const save = ready.controls.find(c => c.name === 'Save');
+    await agent.ok('click', { pageId, uid: save.uid });
     await agent.ok('close_page', { pageId });
   });
 

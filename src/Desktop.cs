@@ -1017,7 +1017,7 @@ sealed class DesktopDriver {
             }
             Validate(key);owner.Check(epoch);
             if(generation!=Generation())throw new Exception("stale_element");
-            if(observations.Count>=6){
+            if(observations.Count>=6&&!observations.ContainsKey(key)){
                 string oldestKey=null;long oldest=long.MaxValue;
                 foreach(var entry in observations)if(entry.Value.observed<oldest){oldest=entry.Value.observed;oldestKey=entry.Key;}
                 if(oldestKey!=null)observations.Remove(oldestKey);

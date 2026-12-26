@@ -340,30 +340,36 @@ pub fn browser_info(root: &Root) -> io::Result<Value> {
 }
 
 impl Bridge {
-    /// A host restart is normal: Chrome relaunches it within a second. When a
-    /// rendezvous file exists but refuses connections, retry briefly before
-    /// reporting that the browser is unavailable.
-    fn connect(root: &Root) -> io::Result<Self> {
+    /// On a clean restart the old host removes the rendezvous before the new
+    /// one publishes it. Only a reconnecting read waits through that gap.
+    fn connect(
+        root: &Root,
+        reconnect_read: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_millis(2000);
         loop {
-            let stale = root.state("bridge.json").exists();
-            match Self::connect_once(root) {
-                Ok(bridge) => return Ok(bridge),
-                Err(error)
-                    if stale
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::ConnectionRefused
-                                | io::ErrorKind::TimedOut
-                                | io::ErrorKind::WouldBlock
-                                | io::ErrorKind::UnexpectedEof
-                        )
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(80));
-                }
-                Err(error) => return Err(error),
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
+            let stale = root.state("bridge.json").exists();
+            let error = match Self::connect_once(root) {
+                Ok(bridge) => return Ok(bridge),
+                Err(error) => error,
+            };
+            let retry = match error.kind() {
+                io::ErrorKind::NotFound => reconnect_read,
+                io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::UnexpectedEof => stale,
+                _ => false,
+            };
+            let delay = Duration::from_millis(80);
+            if !retry || Instant::now() + delay > deadline {
+                return Err(error);
+            }
+            thread::sleep(delay);
         }
     }
 
@@ -722,7 +728,10 @@ impl Server {
         // desktop_handoff followed by that read. Writes still need a switch.
         if both
             && desktop != self.desktop_active
-            && matches!(name, "list_windows" | "list_pages" | "take_snapshot")
+            && matches!(
+                name,
+                "list_windows" | "list_pages" | "take_snapshot" | "wait_for"
+            )
         {
             self.desktop_active = desktop;
             self.desktop = None;
@@ -837,10 +846,13 @@ impl Server {
         let wait = Duration::from_secs(if observe { 30 } else { 60 });
         // A read may be repeated once on a fresh connection. A write never is.
         let mut result = Err(UNCERTAIN.to_string());
-        for _ in 0..if observe { 2 } else { 1 } {
-            if cancel.load(Ordering::Acquire) {
+        let cancelled = || cancel.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire);
+        for attempt in 0..if observe { 2 } else { 1 } {
+            if cancelled() {
                 return Err(CANCELLED.into());
             }
+            let reconnect_read =
+                observe && (attempt > 0 || self.bridge.is_some() || self.observed_epoch.is_some());
             if self.bridge.as_ref().is_some_and(|b| !b.alive()) {
                 self.bridge = None;
                 // Reconnecting creates a new peer, without the former peer's
@@ -852,7 +864,11 @@ impl Server {
                 }
             }
             if self.bridge.is_none() {
-                self.bridge = Some(Bridge::connect(&self.root).map_err(|error| {
+                let connection = Bridge::connect(&self.root, reconnect_read, cancelled);
+                if cancelled() {
+                    return Err(CANCELLED.into());
+                }
+                self.bridge = Some(connection.map_err(|error| {
                     if error.kind() == io::ErrorKind::QuotaExceeded {
                         "client_limit: All Keebzy connections are in use. No action was sent."
                             .to_owned()
@@ -1551,6 +1567,33 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
+    #[test]
+    fn missing_rendezvous_only_waits_on_reconnecting_reads() {
+        let root = Root(std::env::temp_dir().join(state::random_hex(16)));
+        for (reconnect_read, expected) in [
+            (false, io::ErrorKind::NotFound),
+            (true, io::ErrorKind::Interrupted),
+        ] {
+            // Cancel before the second attempt. No wall-clock assertion or live host.
+            let mut attempts = 0;
+            let result = Bridge::connect(&root, reconnect_read, || {
+                attempts += 1;
+                attempts > 1
+            });
+            assert_eq!(result.err().unwrap().kind(), expected);
+        }
+        fs::create_dir_all(root.state("")).unwrap();
+        fs::write(root.state("bridge.json"), "{}").unwrap();
+        let mut probes = 0;
+        let invalid = Bridge::connect(&root, true, || {
+            probes += 1;
+            false
+        });
+        fs::remove_dir_all(root.0).unwrap();
+        assert_eq!(invalid.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(probes, 1);
+    }
+
     #[test]
     fn authenticated_reply_after_handshake_timeout() {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

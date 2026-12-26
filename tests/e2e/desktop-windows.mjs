@@ -99,6 +99,11 @@ const fixtureSource = readFileSync(fileURLToPath(new URL('WindowFixture.cs', imp
   .replace('f.Controls.Add(flow);', `var export=new Button{Text="Export Budget.pdf",Left=115,Top=105,Width=140};
         export.Click+=(s,e)=>File.AppendAllText("exported","1");
         f.Controls.Add(export);
+        if(args.Length==1&&args[0]=="cache"){
+            for(int i=0;i<6;i++)
+                new WindowFixture{Text="Cache "+i,ShowInTaskbar=false,Width=120,Height=70,
+                    StartPosition=FormStartPosition.Manual,Left=30,Top=80}.Show();
+        }
         pub.TextChanged+=(s,e)=>{
             if(pub.Text=="drop-access"){
                 File.WriteAllText("before-downgrade",notes.Text);
@@ -143,10 +148,10 @@ async function button(session, window) {
   assert.ok(b);
   return { window, element: b.element, action: 'invoke' };
 }
-async function openFixture() {
+async function openFixture(args = []) {
   const ready = join(work, 'ready');
   rmSync(ready, { force: true });
-  fixture = spawn(target, [], { cwd: work, stdio: 'ignore' });
+  fixture = spawn(target, args, { cwd: work, stdio: 'ignore' });
   for (let i = 0; i < 80 && !existsSync(ready); i++) await sleep(100);
   assert.ok(existsSync(ready));
 }
@@ -220,6 +225,27 @@ try {
   await waitOverlay(o=>o.phase==='All done'&&o.visible,'final completion');
   await waitOverlay(o=>o.hidden&&!o.visible&&!o.agents&&o.hwnd===idle.hwnd,'same controller back in tray');
   console.log('ok  sleeping adapter, overlapping tasks, cancelled dismissal and return to tray');
+  await openFixture(['cache']);
+  {
+    const lane = 'window-cache';
+    const { windows } = await call(lane, 'list_windows');
+    const ours = windows.filter(w => w.pid === fixture.pid);
+    const first = ours.find(w => w.title === 'Keebzy test target').window;
+    const others = ours.filter(w => /^Cache [0-5]$/.test(w.title)).map(w => w.window);
+    assert.equal(others.length, 6);
+    const { element } = await button(lane, first);
+    const read = window => call(lane, 'get_window_state', { window });
+    for (const window of others.slice(0, 5)) await read(window);
+    await read(others[4]);
+    // A button cannot be filled. Field validation proves the token survived without sending input.
+    const probe = { window: first, fields: [{ element, value: 'unused' }] };
+    await call(lane, 'desktop_fill', probe, /unsupported_field/);
+    await read(others[5]);
+    await call(lane, 'desktop_fill', probe, /stale_element/);
+    closeLane(lane);
+  }
+  await closeFixture();
+  console.log('ok  refreshing one of six windows keeps its peers until a seventh is observed');
   await openFixture();
   await call('a', 'list_pages', {}, /Unknown tool/);
   const [a, b] = await Promise.all([find('a'), find('b')]);

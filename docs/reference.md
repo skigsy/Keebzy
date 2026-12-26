@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.12. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.13. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -274,7 +274,9 @@ Independent apps that send no recognizable signal can go undetected. A foregroun
 
 ## Windows apps
 
-A `sensitive_desktop` refusal means Keebzy could not rule out a protected window in the full display. Windows credential prompts, password managers, apps you blocked and windows whose owners cannot be identified can all trigger it. Stop that capture. The refusal does not identify a specific app.
+The managed Windows driver captures the primary display. Windows entirely outside it, minimized windows and hidden surfaces do not prevent capture. If a protected or unidentified window could appear in the image, Keebzy can return a **window-only preview** instead. Read the intended window with `get_window_state` first, then call `get_desktop_state` in the same session within one minute. Keebzy checks access again for that exact PID and window ID before asking the driver for an image.
+
+A preview is marked `scope: "window"` and `display_only: true`. It has no desktop capture ID. Use the observed window controls. Never use preview coordinates for desktop input. If there is no suitable window or a protected surface appears during capture, Keebzy withholds the full image. A `sensitive_desktop` refusal ends that capture and does not identify any particular app.
 
 - In the managed Windows adapter, `list_windows` accepts `observe_title` outside a browser handoff. If several windows have that title, use the verified `pid` and `observe_window_id` from the list along with the title. Only a unique match returns the controls. Never guess between windows.
 - Start with `list_windows`, then use `get_window_state` on a returned window. Use `desktop_action` on one fresh element, or `desktop_fill` to set several plain text fields and optionally press one button (such as Save) in a single operation. Both return the window afterwards in `after`, with fresh element tokens for the next step, so no extra read is needed. Window and element tokens belong to that conversation. Observations for up to six windows can stay current at once (each for a minute). Elevated windows, protected apps, password controls and inaccessible UI are unavailable. Password managers are protected by default; customize the list with `keebzy config set protected-apps NAME,...`.
@@ -282,7 +284,7 @@ A `sensitive_desktop` refusal means Keebzy could not rule out a protected window
 - Desktop actions are `invoke`, `set_value`, `click` and `scroll` (on a scrollable element, or use the window token as the element to scroll the window). Physical `click` and `press_key` require the target window to be in the foreground; use `focus_window` first. `screenshot` captures the observed window as an MCP image block.
 - One controller stays on the selected display. Windows actions run one at a time. Copilot can offer task permission for matching actions on a verified target. A review has no countdown. The calling app can still cancel its request.
 - After `input_busy`, a stale token or an interrupted action, inspect the window again. Never replay an uncertain action. If the helper exits, start again with `list_windows`.
-- Combined mode starts in the browser. `list_windows` switches that conversation to the desktop, and `list_pages` or `take_snapshot` switch it back; `desktop_handoff` with `to` set to `desktop` or `browser` also switches explicitly. Every switch invalidates the earlier route's observations, so read again before acting there. Changing routes grants no access and never clears a Stop.
+- Combined mode starts in the browser. `list_windows` switches that conversation to the desktop, and `list_pages`, `take_snapshot` or `wait_for` switch it back. `desktop_handoff` with `to` set to `desktop` or `browser` also switches explicitly. Every switch invalidates the earlier route's observations, so read again before acting there. Changing routes grants no access and never clears a Stop.
 
 ### Managed 1Password actions
 
@@ -312,7 +314,7 @@ Use `after` before requesting another snapshot. For a changing Chrome page use `
 ]
 ```
 
-The next control must appear uniquely and be enabled. Text checks match a new complete line. Use only familiar, non-consequential controls. Never use a plan to authorize a submission or handle a secret. On Windows, supply a window token and first element instead. Single actions remain preferable for uncertain targets. For static forms, use `fill_form` or `desktop_fill`. If the result is partial, `completed` counts confirmed steps and `stoppedAt` is one-based. Never replay uncertain input. Stop or Esc ends the turn.
+The next control must appear uniquely and be enabled. If it starts disabled, the same control must become enabled. A replacement with the same label stops the plan. Text checks match a new complete line. Use only familiar, non-consequential controls. Never use a plan to authorize a submission or handle a secret. On Windows, supply a window token and first element instead. Single actions remain preferable for uncertain targets. For static forms, use `fill_form` or `desktop_fill`. If the result is partial, `completed` counts confirmed steps and `stoppedAt` is one-based. Never replay uncertain input. Stop or Esc ends the turn.
 
 ### Clipboard
 

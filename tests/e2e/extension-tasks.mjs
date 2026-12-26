@@ -125,11 +125,16 @@ function popup(msg,url='popup.html') {
 }
 async function queue() {
   const start=reviews().length, actions=[],pages=[];
+  // Build the six tabs before starting the first pending click. Browser
+  // startup on a busy machine must not consume the review watchdog.
+  const uids=[];
   for (let id=4;id<10;id++) {
-    const p=await fixture(id,2);
-    pages.push(p);
+    pages.push(await fixture(id,2));
     const snap=await tool(id,'snapshot');
-    actions.push(tool(id,'click',{uid:uidFor(snap.result,'Skill 0'),task:requested(2)}));
+    uids.push(uidFor(snap.result,'Skill 0'));
+  }
+  for (let id=4;id<10;id++) {
+    actions.push(tool(id,'click',{uid:uids[id-4],task:requested(2)}));
     await pending(start+id-4);
   }
   const frozen=reviews().slice(start,start+5).map(e=>e.id);
@@ -496,6 +501,14 @@ async function captureRecovery() {
   assert.equal(frames.length,4);
   assert.equal(listeners+attached,0);
   delete chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
+  let requested=0,reads=0;
+  chrome.tabs.captureVisibleTab=async()=>{requested++;return 'data:image/png;base64,current'};
+  assert.equal((await tool(23,'screenshot')).error?.code,'background_tab');
+  assert.equal(requested,0);
+  chrome.tabs.get=async id=>({...await get(id),active:++reads>1});
+  assert.equal((await tool(23,'screenshot')).result?.image,'current');
+  assert.equal(requested,1);
+  assert.equal(listeners+attached,0);
   chrome.tabs.get=get;
   chrome.tabs.onUpdated=event;
   env.revoke('p23',true);
@@ -762,6 +775,62 @@ async function nestedChoices(){
   assert.equal((await snapshot('Deep choice')).match,'ambiguous');
   console.log('nested option text, protected descendants and large shadow scope');
 }
+async function verifiedEnable(){
+  const id=214,p=await fixture(id,0);
+  try{
+    for(const scenario of ['enable','enabled','duplicate','replace','stays']){
+      await p.evaluate(scenario=>{
+        document.body.innerHTML='<label>Name<input></label><button disabled>Ready</button>';
+        const button=document.querySelector('button');
+        if(scenario==='enabled')button.disabled=false;
+        if(scenario==='duplicate')button.after(button.cloneNode(true));
+        window.writes=[];
+        document.querySelector('input').oninput=()=>{
+          writes.push('fill');
+          if(scenario==='enable')setTimeout(()=>button.disabled=false,60);
+          if(scenario==='replace'){
+            const copy=button.cloneNode(true);copy.disabled=false;button.replaceWith(copy);
+          }
+        };
+      },scenario);
+      const first=(await tool(id,'snapshot')).result.controls.find(c=>c.name==='Name').uid;
+      const reply=await tool(id,'verified',{first,steps:[{action:'fill',name:'Name',value:'Test',expect:'Ready'}]});
+      const reason={enabled:'condition_already_true',duplicate:'ambiguous_target',replace:'target_changed',stays:'condition_timeout'}[scenario];
+      assert.equal(reply.result.reason,reason,scenario+' '+JSON.stringify(reply.result));
+      assert.equal(reply.result.completed,scenario==='enable'?1:0);
+      assert.deepEqual(await p.evaluate(()=>writes),['enabled','duplicate'].includes(scenario)?[]:['fill']);
+    }
+    console.log('verified disabled result, delayed enable, duplicate, replacement and timeout without replay');
+  }finally{await p.close()}
+}
+async function shadowObservation(){
+  const id=213,p=await fixture(id,0);
+  try{
+    await p.evaluate(()=>{
+      document.body.innerHTML='<main>Profile</main><div id="shown" style="display:contents"></div><div aria-hidden="true" id="copy"></div><iframe inert></iframe>';
+      const root=document.querySelector('#shown').attachShadow({mode:'open'});
+      root.innerHTML='Ready <span>Saved</span><button>Continue</button><button disabled>Later</button>'+
+        '<textarea>private draft</textarea><div contenteditable>private note</div><input type="password" value="private key">';
+      root.querySelector('button').onclick=()=>document.body.dataset.clicked='yes';
+      const duplicate='<button>Continue</button>private copy';
+      document.querySelector('#copy').attachShadow({mode:'open'}).innerHTML=duplicate;
+      document.querySelector('iframe').contentDocument.body.innerHTML=duplicate;
+    });
+    const view=(await tool(id,'snapshot')).result;
+    assert.match(view.text,/Ready Saved/);
+    assert.doesNotMatch(view.text,/private/);
+    assert.equal(view.controls.find(c=>c.name==='Later').disabled,true);
+    assert.equal((await tool(id,'snapshot',{controlQuery:'Continue',controlExact:true})).result.match,'unique');
+    assert.ok((await tool(id,'wait',{text:'Saved',timeout:500})).result);
+    const ready=(await tool(id,'wait',{control:'Continue',timeout:500})).result;
+    const clicked=await tool(id,'click',{uid:ready.controls.find(c=>c.name==='Continue').uid});
+    assert.ok(clicked.result,JSON.stringify(clicked.error));
+    assert.equal(await p.evaluate(()=>document.body.dataset.clicked),'yes');
+    await p.evaluate(()=>document.querySelector('iframe').inert=false);
+    assert.equal((await tool(id,'wait',{control:'Continue',timeout:500})).error.code,'ambiguous_target');
+    console.log('visible shadow text, hidden scopes, disabled controls and duplicate matches');
+  }finally{await p.close()}
+}
 async function singleConfirmation(){
   for(const action of ['accepted','changed','declined','stray']){
     const id=110+['accepted','changed','declined','stray'].indexOf(action),p=await fixture(id,0);
@@ -976,6 +1045,8 @@ try {
   await recoveryBoundaries();
   await delayedConfirmation();
   await nestedChoices();
+  await shadowObservation();
+  await verifiedEnable();
   await controlRecovery();
   await singleConfirmation();
   await suspendedWake();

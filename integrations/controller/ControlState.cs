@@ -37,6 +37,7 @@ internal sealed class ControlRequest {
     public long hwnd {get;set;}
     public int pid {get;set;}
     public bool observe;
+    public bool windowAlternative {get;set;}
     public bool input {get;set;}
     public bool physicalPointer {get;set;}
 }
@@ -180,7 +181,7 @@ internal sealed class ControlState {
     internal readonly Stopwatch clock=Stopwatch.StartNew();
     internal long Now {get{return clock.ElapsedMilliseconds;}}
     internal ControlState(string dir){
-        privateDesktop=VisibleVault;
+        privateDesktop=PrivatePixels;
         root=dir;Directory.CreateDirectory(root);
         settings=new Preferences();
         try {
@@ -681,19 +682,35 @@ internal sealed class ControlState {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
-    internal Func<bool> privateDesktop;
-    bool VisibleVault(){
+    [StructLayout(LayoutKind.Sequential)]
+    struct Bounds {internal int left,top,right,bottom;}
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window,out Bounds bounds);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    internal Func<bool,bool> privateDesktop;
+    // The pinned Cua driver captures the primary display, whose origin is (0,0).
+    // Workstation may capture other monitors. Never infer scope from the largest overlap.
+    internal static bool OnPrimary(int left,int top,int right,int bottom,int width,int height){
+        if(width<=0||height<=0||right<left||bottom<top)return true;
+        return left<right&&top<bottom&&right>0&&bottom>0&&left<width&&top<height;
+    }
+    static bool CanAppear(IntPtr window,int width,int height){
+        if(!IsWindowVisible(window)||IsIconic(window))return false;
+        int cloaked;
+        if(DwmGetWindowAttribute(window,14,out cloaked,sizeof(int))==0&&cloaked!=0)return false;
+        Bounds b;
+        return width<=0||!GetWindowRect(window,out b)||OnPrimary(b.left,b.top,b.right,b.bottom,width,height);
+    }
+    bool PrivatePixels(bool primary){
         try{
+            int width=primary?GetSystemMetrics(0):0,height=primary?GetSystemMetrics(1):0;
+            int self=Process.GetCurrentProcess().Id;
             return !EnumWindows(delegate(IntPtr window,IntPtr unused){
-                if(!IsWindowVisible(window)||IsIconic(window))return true;
-                // DWM can keep a background window WS_VISIBLE while excluding it from the desktop.
-                int cloaked;
-                if(DwmGetWindowAttribute(window,14,out cloaked,sizeof(int))==0&&cloaked!=0)return true;
+                if(!CanAppear(window,width,height))return true;
                 int pid;
-                if(GetWindowThreadProcessId(window,out pid)==0)return false;
-                if(pid==Process.GetCurrentProcess().Id)return true;
                 string image;
-                if(WindowIdentity(window.ToInt64(),pid,out image)!="ok")return false;
+                if(GetWindowThreadProcessId(window,out pid)==0)return !CanAppear(window,width,height);
+                if(pid==self)return true;
+                if(WindowIdentity(window.ToInt64(),pid,out image)!="ok")return !CanAppear(window,width,height);
                 string name=Path.GetFileNameWithoutExtension(image).ToLowerInvariant(),decision;
                 return !Protection.builtinProtected.Contains(name)&&!Protection.passwordApps.Contains(name)&&
                     !(settings.permissions.TryGetValue(image,out decision)&&decision=="block");
@@ -1134,7 +1151,7 @@ internal sealed class ControlState {
             if(!jobs.Values.Any(j=>j.client==r.client&&j.active))runningSince[r.client]=DateTime.UtcNow.ToString("o");
             if(r.op=="failed"||item.lost){item.activity=-Math.Abs(item.activity);item.until=Now+2500;}
             // The adapter withholds the response until the final desk check.
-            if(r.op=="leave"&&item.fullDisplay&&privateDesktop()){
+            if(r.op=="leave"&&item.fullDisplay&&privateDesktop(item.route=="Cua")){
                 jobs.Remove(key);Forget();Change();return "sensitive_desktop";
             }
             if(r.op=="leave"&&item.lost){Change();return "expired";}
@@ -1152,7 +1169,7 @@ internal sealed class ControlState {
                    image!=item.subject||started!=item.vaultStarted)return "target_changed";
             }
             if(item.input&&Peer!=""){RevokeForPeer();return "peer_control";}
-            if(item.active&&item.fullDisplay&&privateDesktop())return "sensitive_desktop";
+            if(item.active&&item.fullDisplay&&privateDesktop(item.route=="Cua"))return "sensitive_desktop";
             if(r.sites!=null){
                 // Only the current observation lease can ask for an inventory. This never
                 // grants access, mutates item.siteChecked, or replaces dispatch checks.
@@ -1250,7 +1267,12 @@ internal sealed class ControlState {
         if((physical||r.input)&&Peer!="")return "peer_control";
         if(r.op=="enter")item.fullDisplay=(r.route=="Cua"&&r.action=="get_desktop_state")||
             (r.route=="Desktop"&&item.action=="Reading screen");
-        if(item.fullDisplay&&privateDesktop())return "sensitive_desktop";
+        if(item.fullDisplay&&privateDesktop(item.route=="Cua")){
+            // Choose a scope before granting any lease or taking any pixels. A
+            // window read must still pass its own normal PID, HWND and app checks.
+            if(r.op=="enter"&&r.route=="Cua"&&r.windowAlternative&&Inspection(r))return "window_only";
+            return "sensitive_desktop";
+        }
         if(r.transfer!=null&&Transfer(r,source,item)!="ok")return "withdrawn";
         if(physical){
             if(!SeatFree(key))return Contend(r,source,key);

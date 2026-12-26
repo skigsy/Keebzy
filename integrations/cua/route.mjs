@@ -1,7 +1,7 @@
 // Transparent newline JSON-RPC transport. Only the tool kind, origin, and optional target identity go to the desk.
 import {handoff} from './handoff.mjs';
 import {renameTool,renameVaultItem,ownerForm,vaultTool,selectVaultSection,driverCommand,permitted,publicTools,matchingWindows} from './driver.mjs';
-import {desktopTool,valid,executeVerified,signature,view,readWindow,protectedLabel} from './verified.mjs';
+import {desktopTool,valid,executeVerified,signature,view,readWindow,windowState,protectedLabel} from './verified.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -9,7 +9,7 @@ import {CuaMotion,DesktopVisual,chromeNotice} from './cua-pointer.mjs';
 import {createInterface} from 'node:readline';
 import {profile} from './profile.mjs';
 import path from 'node:path';
-import {driverFailure,recordFailure,dispatch,currentTurn,taskScope,installed,bindThread,threadField,begin,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
+import {driverFailure,recordFailure,dispatch,currentTurn,taskScope,installed,bindThread,threadField,begin,windowImage,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
 const pauseTool={name:'pause_control',description:'Pause this thread\'s desktop and Chrome control in Keebzy when the owner asks in chat to pause or stop. Pass all:true only when the owner asks to pause or stop everyone. Sets the same hold as the Keebzy desk Pause button.',inputSchema:{type:'object',properties:{all:{type:'boolean'},t3ThreadId:threadField},additionalProperties:false}};
 const resumeTool={name:'resume_control',description:'Clear an active Keebzy Pause/Stop/Esc hold ONLY when the owner explicitly directs you in a new chat message to resume or take back control. Never call on your own in the same turn as a Pause or Stop. Follow with a fresh list_windows before acting.',inputSchema:{type:'object',properties:{t3ThreadId:threadField},additionalProperties:false}};
 let audit;
@@ -35,10 +35,10 @@ if(!profile||!installed)throw Error('An enrolled owner controller is required.')
 const args=driverCommand(profile);
 const child=spawn(args[0],args.slice(1),{stdio:['pipe','pipe','inherit'],windowsHide:true});
 const outstanding=new Map();
-let plan,witness,generation;
+let plan,witness,generation,lastWindow;
 const observations=new Map(),listedWindows=new Map();
 const wire=new Map(),active=new Map();
-function invalidate(){witness=undefined;bindings.clear();motion.clear();observations.clear();listedWindows.clear();generation=undefined;}
+function invalidate(){lastWindow=witness=undefined;bindings.clear();motion.clear();observations.clear();listedWindows.clear();generation=undefined;}
 function releaseId(id){
  if(!wire.has(id))return;
  const original=wire.get(id);wire.delete(id);active.delete(original);return original;
@@ -121,7 +121,7 @@ async function singleCursor(params,meta){
 }
 const activity=new WorkInterval(route,{
  onWait:()=>visual.wait(),onClear:()=>visual.stop(),
- onEnd:()=>{visual.stop();bindings.clear();motion.clear();suppressed.clear()}
+ onEnd:()=>{lastWindow=undefined;visual.stop();bindings.clear();motion.clear();suppressed.clear()}
 });
 setInterval(()=>void activity.tick(),1000).unref();
 const error=(id,reason)=>toAgent({jsonrpc:'2.0',id,result:{isError:true,content:[{type:'text',text:reason}]}});
@@ -239,6 +239,8 @@ async function request(msg,owner){
   return;
  }
  const {name,arguments:params={}}=msg.params;
+ const previous=lastWindow;
+ lastWindow=undefined;
  let guarded;try{guarded=handoff(name,params)}catch(e){
   try{record({name},'refused','handoff_unsupported')}catch{}
   return error(msg.id,e.message)
@@ -270,7 +272,11 @@ async function request(msg,owner){
   }catch(e){return error(msg.id,e.message)}
  }
  if(route==='Cua'&&name==='run_verified')return verifiedDesktop(msg,params);
- if(!owner)witness=undefined;
+ const imageOnly=name==='get_window_state'&&params.include_accessibility_tree===false;
+ // An image of this same window neither replaces the tree nor renews it.
+ const imageTarget=imageOnly?params:name==='get_desktop_state'?previous:undefined;
+ if(!owner&&witness&&(!imageTarget||witness.pid!==imageTarget.pid||witness.window_id!==imageTarget.window_id||
+    witness.session!==imageTarget.session))witness=undefined;
  if(route==='Cua'&&name==='list_windows'){
   try{bindThread(params.t3ThreadId)}catch(e){return error(msg.id,e.message)}
   delete params.t3ThreadId;
@@ -310,9 +316,10 @@ async function request(msg,owner){
   const run=c.target?.operation?await currentTurn():undefined;
   const task=taskScope(run,c.target);
   if(c.cancelled||!outstanding.has(msg.id))return;
-  const lease=await begin(name==='vault_navigate'?'vault_'+params.section:name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task,msg.params?._meta?.['keebzy.dev/taskTitle'],vault&&chatForms?forms.ask:undefined);
+  const lease=await begin(name==='vault_navigate'?'vault_'+params.section:name,attributes,route,e=>void cancel(msg.id,e.message),undefined,riskHint,c.deskId,task,msg.params?._meta?.['keebzy.dev/taskTitle'],vault&&chatForms?forms.ask:undefined,previous);
   if(c.cancelled||!outstanding.has(msg.id)){await lease.end(false);return}
   c.lease=lease;
+  if(name==='get_desktop_state'&&!lease.preview)witness=undefined;
   if(owner){
    owner.mode??=lease.options.mode;
    owner.modeSource??=lease.options.modeSource;
@@ -355,8 +362,10 @@ async function request(msg,owner){
    if(plan){
     if(!/^(get_|list_)/.test(name))await singleCursor(params,c.meta);
     if(c.cancelled||!outstanding.has(msg.id))return;
-    if(name==='get_window_state'&&c.target){
-     bindings.forget(params);
+    if(lease.preview){
+     c.pointer=visual.startWindow(plan,{pid:lease.preview.pid,hwnd:lease.preview.window_id});
+    }else if(name==='get_window_state'&&c.target){
+     if(!imageOnly)bindings.forget(params);
      c.pointer=visual.startWindow(plan,c.target);
     }else c.pointer=visual.start(plan,name==='get_desktop_state'?'observe':c.physical?'physical':'begin',c.checks);
     const sweep=await c.pointer.prepare(lease,approach||(name==='run_steps'?start=>motion.sequence(params,start):undefined),steps=>travel(c,steps));
@@ -373,6 +382,7 @@ async function request(msg,owner){
   await lease.verify();
   if(c.cancelled||!outstanding.has(msg.id))return;
   if(vault)return await navigateVault(c,msg.id);
+  if(lease.preview)msg={...msg,params:{...msg.params,name:'get_window_state',arguments:lease.preview}};
   if(c.physical)motion.consume(params);
   c.sent=true;toDriver(msg);
  }catch(e){
@@ -396,7 +406,15 @@ async function response(msg){
     msg.result={isError:true,content:[{type:'text',text:e.message}]};
    }
   }
-  const ok=!msg.error&&!msg.result?.isError;
+  // Validate every preview before forwarding any image, even if the
+  // driver only reports failure inside structuredContent.
+  if(c.lease.preview&&!msg.error&&!msg.result?.isError){
+   const preview=windowImage(c.lease.preview,msg.result);
+   bindings.remember(msg.result.structuredContent,c.lease.preview);
+   if(witness&&msg.result.structuredContent.invalidated_snapshot_ids?.includes(witness.id))witness=undefined;
+   msg.result=preview;
+  }
+  const ok=driverFailure(msg)===null;
   if(route==='Cua'&&ok&&['start_session','end_session','set_agent_cursor_enabled'].includes(c.name))suppressed.delete(c.args.session);
   if(route==='Cua'&&ok)motion.observe(c.name,c.args,msg.result?.structuredContent);
   if(c.pointer){
@@ -406,7 +424,7 @@ async function response(msg){
   }
   if(route==='Cua'&&ok){
    if(c.name==='start_session'||c.name==='end_session')bindings.clear(c.args.session??'');
-   const value=msg.result?.structuredContent;
+   const value=c.name==='get_window_state'?windowState(msg.result?.structuredContent,c.args):msg.result?.structuredContent;
    if(c.name==='list_windows'){
     const session=c.args.session??'';
     listedWindows.delete(session);
@@ -419,6 +437,7 @@ async function response(msg){
    }
    if(c.name==='get_window_state'&&value?.window_id){
     bindings.remember(value,c.args);
+    if(witness&&(value.invalidated_snapshot_ids?.includes(witness.id)||value.snapshot_id))witness=undefined;
     if(c.guarded&&Array.isArray(msg.result.content)){
      const note=chromeNotice(value,c.args);
      if(note)msg.result.content.push({type:'text',text:note});
@@ -433,9 +452,13 @@ async function response(msg){
   if(c.cancelled)return;
   await c.lease.end(ok);c.ended=true;
   if(c.cancelled||!outstanding.has(msg.id))return;
+  if(ok&&c.name==='get_window_state'&&msg.result?.structuredContent?.window_id&&msg.result.structuredContent.ok!==false){
+   const {pid,window_id,session}=c.args;
+   lastWindow={pid,window_id,session,epoch:c.lease.options.authorizationEpoch,at:performance.now()};
+  }
   if(msg.result)msg.result._meta={...msg.result._meta,'keebzy.dev/mode':c.lease.options.mode,'keebzy.dev/source':c.lease.options.modeSource};
   if(!ok||c.lease.input||c.name==='end_session'||c.name==='start_session')invalidate();
-  else if(['get_window_state','get_desktop_state'].includes(c.name))observations.set(c.args.session??'',performance.now());
+  else if(!c.lease.preview&&['get_window_state','get_desktop_state'].includes(c.name))observations.set(c.args.session??'',performance.now());
   const failure=driverFailure(msg);
   record(c,failure===null?'ok':'failed',failure);
   outstanding.delete(msg.id);

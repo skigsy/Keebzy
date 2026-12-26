@@ -182,6 +182,7 @@ function supported(args){
 }
 export function permitted(name,args){
   if(!supported(args)||(!allowed.has(name)&&!local.has(name)))return false;
+  if(name==='get_desktop_state')return Object.keys(args).every(k=>k==='session'||k==='max_image_dimension');
   if(name==='vault_navigate'||name==='vault_rename')return (name==='vault_rename'?validRename(args):Object.hasOwn(vaultSections,args.section))&&
     [args.pid,args.window_id].every(n=>Number.isSafeInteger(n)&&n>0)&&
     (args.session==null||typeof args.session==='string'&&args.session.length<=256)&&
@@ -207,6 +208,14 @@ export function publicTools(tools){
     const tool=structuredClone(item);
     const props=tool.inputSchema.properties;
     for(const field of removed)delete props[field];
+    if(tool.name==='get_desktop_state'){
+      tool.description+=' If another window prevents a primary capture, a just-observed window in this session can be returned as a window-only preview. Never use it for desktop coordinates.';
+      if(tool.outputSchema)tool.outputSchema={anyOf:[tool.outputSchema,{
+        type:'object',additionalProperties:false,required:['scope','pid','window_id','display_only'],
+        properties:{scope:{const:'window'},pid:{type:'integer',minimum:1},
+          window_id:{type:'integer',minimum:1},display_only:{const:true}}
+      }]};
+    }
     if(tool.name==='run_steps'){
       delete props.observe;
       props.steps.maxItems=1;

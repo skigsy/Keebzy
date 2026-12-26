@@ -1159,12 +1159,16 @@ async function verified({pageId,first,steps},call) {
     for(const step of steps){
       const control=exact(view,step.name);
       if(!control||control.uid!==uid||control.disabled||control.sensitive) return stop('stale_target');
-      if(step.expect ? exact(view,step.expect) : hasText(view,step.expectText)) return stop('condition_already_true');
+      // An existing disabled result can become ready. Bind that transition
+      // to the same element rather than accepting a replacement by label.
+      const pending=step.expect&&exact(view,step.expect);
+      if(pending?.sensitive)return stop('single_action_required');
+      if(step.expect ? pending&&!pending.disabled : hasText(view,step.expectText))return stop('condition_already_true');
       if(!['click','fill'].includes(step.action)) return stop('unsupported_action');
       if(step.action==='click'&&!/^(?:start|next|back|continue|open|close|expand|collapse|show|hide|ready|increment|compute|calculate|preview|refresh|filter|sort|search)$/i.test(step.name))
          return stop('single_action_required');
       const action={kind:step.action,uid,expectedName:step.name,expectedUrl:origin.url,value:step.value,
-        absent:step.expect,absentText:step.expectText,until};
+        absent:step.expect,disabledUid:pending?.uid,absentText:step.expectText,until};
       current(call);
       await act(pageId,call,action,95);
       uncertain=true;
@@ -1172,6 +1176,7 @@ async function verified({pageId,first,steps},call) {
       for(;;){
         view=await read();
         const hit=step.expect && exact(view,step.expect);
+        if(pending&&hit&&hit.uid!==pending.uid)return stop('target_changed');
         if(step.expect ? hit&&!hit.disabled&&!hit.sensitive : hasText(view,step.expectText)){
           uid=hit?.uid;
           break;
@@ -1511,7 +1516,9 @@ const methods = {
     if (!await chrome.permissions.contains({origins:['<all_urls>']}))
       throw fail('site_permission_required','Tab screenshots need all-sites permission. No capture taken.');
     if (allowDebugger===true) return scopedFallback(tab,call,{kind:'capture'});
-    if (!tab.active) throw fail('background_tab', 'Use take_snapshot for an inactive tab.');
+    // Notice and permission checks can outlive a tab activation. Use the
+    // pre-capture read below, keeping the original URL and window pinned.
+    let active = tab.active;
     if (capturing.has(tab.windowId)) throw fail('capture_busy');
     capturing.add(tab.windowId);
     let changed = false;
@@ -1520,8 +1527,10 @@ const methods = {
     const verify = async () => {
       const now = await target(pageId,call);
       current(call);
-      if (changed || !now.active || now.windowId !== tab.windowId || now.url !== tab.url || now.pendingUrl)
+      if (changed || (active && !now.active) || now.windowId !== tab.windowId || now.url !== tab.url || now.pendingUrl)
         throw fail('target_changed', 'Discarded capture. Observe the intended tab again.');
+      if (!now.active) throw fail('background_tab', 'Use take_snapshot for an inactive tab.');
+      active = true;
     };
     chrome.tabs.onActivated.addListener(switchTab);
     chrome.tabs.onUpdated.addListener(navigate);
@@ -2059,15 +2068,22 @@ function pageAction(a) {
   // Collect text without falling back to the contents of nested editors or
   // option lists. A value can otherwise leak through a label or page text.
   const safeText = (root, limit=300, option=false) => {
-    if (!root || root.closest('textarea,select,[contenteditable],[role=textbox]')) return '';
-    const combo=root.closest('[role=combobox]');
-    if(combo&&(!option||!root.matches('[role=option]')||!root.closest('[role=listbox]')||hidden(combo)))return '';
-    if (!root.querySelector('textarea,select,[contenteditable],[role=textbox],[role=combobox]')) return root.innerText || '';
+    // A ShadowRoot has neither closest() nor innerText. Check its host chain
+    // for enclosing editors and walk only the fragment's filtered children.
+    const shadow=root?.nodeType===Node.DOCUMENT_FRAGMENT_NODE;
+    const anchor=shadow?root.host:root;
+    if (!anchor || anchor.closest('textarea,select,[contenteditable],[role=textbox]')) return '';
+    const combo=anchor.closest('[role=combobox]');
+    if(combo&&(!option||!anchor.matches('[role=option]')||!anchor.closest('[role=listbox]')||hidden(combo)))return '';
+    if(shadow){
+      for(let host=anchor.getRootNode().host;host;host=host.getRootNode().host)
+        if(host.closest('textarea,select,[contenteditable],[role=textbox],[role=combobox]'))return '';
+    }else if (!root.querySelector('textarea,select,[contenteditable],[role=textbox],[role=combobox]')) return root.innerText || '';
     const owner = root.ownerDocument || root;
     const walker = owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-        if (field(node) || node.matches('script,style,template,noscript,[hidden],[inert]') ||
+        if (field(node) || node.matches('script,style,template,noscript,[hidden],[inert],[aria-hidden=true]') ||
             view(node).getComputedStyle(node).display === 'none') return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
@@ -2082,7 +2098,7 @@ function pageAction(a) {
         if(node.tagName==='BR')boundary=true;
         continue;
       }
-      const parent = node.parentElement || root;
+      const parent = node.parentElement || anchor;
       if (view(parent).getComputedStyle(parent).visibility === 'visible') {
         const part = node.textContent.replace(/\s+/g, ' ').trim();
         if (part) {
@@ -2236,7 +2252,24 @@ function pageAction(a) {
       seen.nodes.length===target.nodes.length && seen.nodes.every((node,i)=>node===target.nodes[i]);
   }
   const sameClick=(seen,el)=>seen && seen.revision===a.revision && matchesClick(seen,el);
-  const visibleThrough = el=>{for(let n=el;n;n=n.getRootNode().host||n.ownerDocument.defaultView?.frameElement){if(!visible(n)||disabled(n))return false}return true};
+  // display:contents hosts have no box of their own, even when their
+  // shadow children render. Check visibility at the nearest box instead.
+  const renderedHost = node => {
+    while(node && view(node).getComputedStyle(node).display==='contents'){
+      if(node.matches('[hidden],[inert],[aria-hidden=true]'))return false;
+      node=node.parentElement||node.getRootNode().host;
+    }
+    return node&&visible(node);
+  };
+  const visibleThrough = el=>{
+    if(!visible(el)||disabled(el))return false;
+    for(;;){
+      const host=el.getRootNode().host;
+      el=host||el.ownerDocument.defaultView?.frameElement;
+      if(!el)return true;
+      if(disabled(el)||!(host?renderedHost(el):visible(el)))return false;
+    }
+  };
   const find = (uid) => {
     const el = S.ids.get(uid)?.deref();
     return el?.isConnected ? el : null;
@@ -2436,8 +2469,10 @@ function pageAction(a) {
       const walker=(scope.ownerDocument||scope).createTreeWalker(scope,NodeFilter.SHOW_ELEMENT);
       for(let node=walker.nextNode();node;node=walker.nextNode()){
         if(--remaining<0||scopes.length>=200){incomplete=true;break;}
-        if (node.shadowRoot && node.localName !== 'keebzy-cursor') scopes.push(node.shadowRoot);
-        if (node.localName === 'iframe') {
+        // A hidden host can still have descendants with nonempty DOM rects.
+        // Disabled controls remain discoverable, with their disabled state.
+        if (node.shadowRoot && node.localName !== 'keebzy-cursor' && renderedHost(node)) scopes.push(node.shadowRoot);
+        if (node.localName === 'iframe' && visible(node)) {
           try { if (node.contentDocument) scopes.push(node.contentDocument); } catch {}
         }
       }
@@ -2533,7 +2568,7 @@ function pageAction(a) {
     for (const scope of scopes) {
       const root = scope === document ? document.body : (scope.body || scope.documentElement || scope);
       if (!root) continue;
-      try { combined += (combined ? ' ' : '') + safeText(root, wanted); } catch {}
+      try { combined += (combined ? '\n' : '') + safeText(root, wanted); } catch {}
       if (combined.length > wanted) break;
     }
     const lines=a.verified ? combined.split(/\r?\n/).map(s=>s.trim()).filter(Boolean) : null;
@@ -2676,9 +2711,12 @@ function pageAction(a) {
   const verifiedTarget = () => {
     const check=pageAction({kind:'snapshot',limit:300,textLimit:4000,verified:true});
     const matches=check.controls.filter(c=>c.name===a.expectedName);
+    const expected=a.absent&&check.controls.filter(c=>c.name===a.absent);
+    if(a.disabledUid){
+      if(expected.length!==1||expected[0].uid!==a.disabledUid||!expected[0].disabled||expected[0].sensitive)return false;
+    }else if(a.absent?expected.length:check.lines.includes(a.absentText))return false;
     if(check.incomplete||check.controlsTruncated||matches.length!==1||matches[0].uid!==a.uid||
-        matches[0].sensitive||matches[0].disabled||location.href!==a.expectedUrl||
-        (a.absent?check.controls.some(c=>c.name===a.absent):check.lines.includes(a.absentText)))return false;
+        matches[0].sensitive||matches[0].disabled||location.href!==a.expectedUrl)return false;
     const el=find(a.uid);
     if(!el||!visible(el)||el.ownerDocument!==document||hidden(el)||el.disabled||el.readOnly)return false;
     if(a.kind==='click'&&(el.localName!=='button'||(el.form&&el.type!=='button')))return false;
