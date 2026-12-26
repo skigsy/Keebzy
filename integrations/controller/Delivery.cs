@@ -117,7 +117,7 @@ internal static class Delivery {
         try{
             var doc=new JavaScriptSerializer{MaxJsonLength=262144}.DeserializeObject(output) as System.Collections.Generic.Dictionary<string,object>;
             var t=doc!=null&&doc.ContainsKey("thread")?doc["thread"] as System.Collections.Generic.Dictionary<string,object>:null;
-            if(t==null||!(t["threadId"] as string??"").Equals(thread,StringComparison.OrdinalIgnoreCase))return s;
+            if(t==null||ModePolicy.ThreadKey(t["threadId"] as string)!=ModePolicy.ThreadKey(thread))return s;
             object pending;s.pending=t.TryGetValue("pendingRequestCount",out pending)&&pending is int?(int)pending:0;
             object link;s.link=t.TryGetValue("link",out link)?link as string??"":"";
             object title,turn;

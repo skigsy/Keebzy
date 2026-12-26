@@ -36,7 +36,7 @@ process.env.T3CODE_THREAD_ID=randomUUID();
 const load=name=>import(pathToFileURL(join(root,name+'.mjs')));
 // A cold connection may prepare an idle renderer only after an attributed
 // controller gate. No frame or input commands are part of this optimization.
-const {DesktopVisual}=await load('cua-pointer');
+const {DesktopVisual,CuaMotion}=await load('cua-pointer');
 const visual=new DesktopVisual(root);
 let launches=0;
 visual.startRenderer=()=>{launches++;visual.child={exitCode:0}};
@@ -298,7 +298,18 @@ assert.ok(!permitted('get_window_state',{pid:1,window_id:2,capture_mode:'x'}));
 const step={tool:'click',args:{delivery_mode:'background'}};
 const one={steps:[step],foreground_fallback:false};
 assert.ok(permitted('run_steps',one));
-for(const patch of [{observe:{}},{steps:[step,step]},{foreground_fallback:true},{steps:[{...step,args:{observe:{}}}]}])
+assert.equal(classify('run_steps',{steps:[{tool:'hotkey',args:{keys:['Ctrl','V']}}]}).risk,'paste');
+const motion=new CuaMotion();
+const drag={scope:'desktop',capture_id:'frame',from_x:10,from_y:5,to_x:40,to_y:20};
+motion.observe('get_desktop_state',{}, {capture_id:'frame',display:'primary',screen_width:200,screen_height:100,screenshot_width:100,screenshot_height:50});
+assert.deepEqual(motion.checkPoints('run_steps',{steps:[{tool:'drag',args:drag}]}),[200,100,20,10,80,40]);
+assert.throws(()=>motion.checkPoints('drag',{...drag,to_x:100}),/outside/);
+assert.throws(()=>motion.checkPoints('drag',{...drag,capture_id:'old'}),/Fresh primary/);
+assert.ok(motion.approach('drag',drag)([0,0]).params.steps.every(s=>s.tool==='move_cursor'));
+assert.ok(permitted('run_steps',{steps:[step]}));
+const [batch]=publicTools([{name:'run_steps',inputSchema:{properties:{steps:{}},required:['steps']}}]);
+assert.deepEqual(batch.inputSchema.required,['steps']);
+for(const patch of [{observe:{}},{steps:[step,step]},{foreground_fallback:true},{foreground_fallback:null},{steps:[{...step,args:{observe:{}}}]}])
   assert.ok(!permitted('run_steps',{...one,...patch}));
 assert.equal(publicTools([{name:'run_script'}]).length,0);
 const {handoff,handoffOperations}=await load('handoff');

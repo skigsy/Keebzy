@@ -2,7 +2,7 @@
 
 Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
 
-**Status:** development preview 0.5.13. Commands, tool names and local file formats may change between previews.
+**Status:** development preview 0.5.15. Commands, tool names and local file formats may change between previews.
 
 This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
 
@@ -141,10 +141,10 @@ keebzy settings show --json
 # Change mode immediately (default, integration, or session)
 keebzy mode set autopilot default
 keebzy mode set copilot integration t3
-keebzy mode set autopilot session t3:<uuid>
-keebzy mode set inherit session t3:<uuid>
+keebzy mode set autopilot session t3:<thread-id>
+keebzy mode set inherit session t3:<thread-id>
 
-# In a managed T3 shell, omitting the scope targets that thread automatically
+# Managed T3 uses the full launcher thread ID automatically, including namespaced IDs
 keebzy mode show
 keebzy mode set autopilot
 
@@ -153,7 +153,7 @@ keebzy settings set ask false
 keebzy settings set transfers true
 keebzy settings set minimal true
 keebzy settings set color Blue
-keebzy settings badge t3:<uuid> cyan
+keebzy settings badge t3:<thread-id> cyan
 keebzy settings permission https://example.com allow
 keebzy settings permission https://example.com forget
 keebzy settings shuffle

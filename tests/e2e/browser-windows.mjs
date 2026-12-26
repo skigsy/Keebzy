@@ -413,6 +413,7 @@ try {
     await tab.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button>Row</button>'.repeat(310)+'<button>Last row</button><button>Name</button>'));
     assert.equal((await query('Last row')).match,'unique');
     assert.equal((await query('Name')).match,'ambiguous');
+    assert.ok(Array.isArray((await agent.ok('take_snapshot',{pageId,controlExact:false})).controls));
     const compact=(controlQuery,filters)=>agent.ok('take_snapshot',{pageId,controlQuery,...filters});
     assert.equal((await compact(' Save ',{controlExact:true})).controls[0].name,'Save');
     assert.equal((await compact('Name',{controlExact:true})).match,'ambiguous');
@@ -564,7 +565,7 @@ try {
       await active.bringToFront();
       const miss=await agent.ok('take_snapshot',{pageId,controlQuery:'unavailable-fixture-control'});
       assert.equal(miss.match,'missing');
-      const link=await agent.ok('desktop_handoff',{pageId,reason:'native_dialog'});
+      const link=await agent.ok('desktop_handoff',{pageId});
       assert(link.operations.includes('click')&&!link.operations.includes('bring_to_front'));
       assert.equal(link.validForMs,120000);
       assert.match(link.session,/^tc-[0-9a-f]{32}$/);
@@ -680,6 +681,11 @@ try {
     assert.ok(Array.isArray((await agent.ok('list_windows')).windows));
     await agent.refused('close_page', { pageId }, /handoff_required/);
     await agent.refused('click', { pageId, uid: controls[0].uid }, /handoff_required/);
+    const window='0'.repeat(32); // No matching token, so no real desktop input.
+    await agent.refused('screenshot',{window,allowDebugger:false},/observe_windows_first/i);
+    await agent.refused('press_key',{window,key:'Escape',trusted:false},/observe_windows_first/i);
+    await agent.refused('screenshot',{window,allowDebugger:true},/debugger fallback is browser-only/);
+    await agent.refused('press_key',{window,key:'Escape',trusted:true},/debugger fallback is browser-only/);
     // list_pages switches back, but old page observations stay invalid.
     await agent.ok('list_pages', {});
     await agent.refused('click', { pageId, uid: controls.find(t => t.name === 'Save').uid }, /stale_uid/);

@@ -9,9 +9,9 @@ import {CuaMotion,DesktopVisual,chromeNotice} from './cua-pointer.mjs';
 import {createInterface} from 'node:readline';
 import {profile} from './profile.mjs';
 import path from 'node:path';
-import {driverFailure,recordFailure,dispatch,currentTurn,taskScope,installed,bindThread,threadField,begin,windowImage,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings,unpackStep} from './desk.mjs';
-const pauseTool={name:'pause_control',description:'Pause this thread\'s desktop and Chrome control in Keebzy when the owner asks in chat to pause or stop. Pass all:true only when the owner asks to pause or stop everyone. Sets the same hold as the Keebzy desk Pause button.',inputSchema:{type:'object',properties:{all:{type:'boolean'},t3ThreadId:threadField},additionalProperties:false}};
-const resumeTool={name:'resume_control',description:'Clear an active Keebzy Pause/Stop/Esc hold ONLY when the owner explicitly directs you in a new chat message to resume or take back control. Never call on your own in the same turn as a Pause or Stop. Follow with a fresh list_windows before acting.',inputSchema:{type:'object',properties:{t3ThreadId:threadField},additionalProperties:false}};
+import {driverFailure,recordFailure,dispatch,currentTurn,taskScope,installed,bindThread,begin,windowImage,pause as pauseDesk,resume as resumeDesk,WorkInterval,WindowBindings} from './desk.mjs';
+const pauseTool={name:'pause_control',description:'Pause this thread\'s desktop and Chrome control in Keebzy when the owner asks in chat to pause or stop. Pass all:true only when the owner asks to pause or stop everyone. Sets the same hold as the Keebzy desk Pause button.',inputSchema:{type:'object',properties:{all:{type:'boolean'}},additionalProperties:false}};
+const resumeTool={name:'resume_control',description:'Clear an active Keebzy Pause/Stop/Esc hold ONLY when the owner explicitly directs you in a new chat message to resume or take back control. Never call on your own in the same turn as a Pause or Stop. Follow with a fresh list_windows before acting.',inputSchema:{type:'object',properties:{},additionalProperties:false}};
 let audit;
 function record(c,outcome,reason){
  if(route!=='Cua')return;
@@ -151,10 +151,10 @@ async function cancel(id,message){
 // Each child uses the ordinary audited controller, cancellation and visual path.
 async function verifiedDesktop(msg,args){
  const prior=witness;
- witness=undefined;
  if(!valid(args,desktopTool.inputSchema)||!prior||prior.id!==args.snapshot_id||
     args.pid!==prior.pid||args.window_id!==prior.window_id||args.session!==prior.session||
     performance.now()-prior.at>120000)return error(msg.id,'Snapshot mismatch or invalid plan. No input sent.');
+ witness=undefined;
  const {pid,window_id,session,steps}=args;
  return desktopSequence(msg,async (send,signal)=>{
   const call=(name,extra)=>send(name,{pid,window_id,session,...extra});
@@ -246,6 +246,7 @@ async function request(msg,owner){
   return error(msg.id,e.message)
  }
  if(!permitted(name,params))return error(msg.id,'Unsupported driver request. Nothing sent.');
+ if(name==='run_steps')params.foreground_fallback=false;
  const vault=name==='vault_navigate'||name==='vault_rename';
  const c={sent:false,name,args:params,meta:vault?undefined:msg.params._meta};
  // A separate audit row keeps the in-flight lease and its outcome intact.
@@ -275,7 +276,8 @@ async function request(msg,owner){
  const imageOnly=name==='get_window_state'&&params.include_accessibility_tree===false;
  // An image of this same window neither replaces the tree nor renews it.
  const imageTarget=imageOnly?params:name==='get_desktop_state'?previous:undefined;
- if(!owner&&witness&&(!imageTarget||witness.pid!==imageTarget.pid||witness.window_id!==imageTarget.window_id||
+ if(!owner&&witness&&(name==='get_window_state'||name==='get_desktop_state')&&
+    (!imageTarget||witness.pid!==imageTarget.pid||witness.window_id!==imageTarget.window_id||
     witness.session!==imageTarget.session))witness=undefined;
  if(route==='Cua'&&name==='list_windows'){
   try{bindThread(params.t3ThreadId)}catch(e){return error(msg.id,e.message)}
@@ -289,6 +291,7 @@ async function request(msg,owner){
   const attributes={...params};
   let riskHint='';
 
+  const step=name==='run_steps'?params.steps[0]:null;
   if(route==='Cua'){
    if(vault){
     const listed=listedWindows.get(params.session??'');
@@ -296,14 +299,11 @@ async function request(msg,owner){
      throw Error('Use list_windows in this session first. No vault access attempted.');
     c.listed=listed;
    }
-   c.physical=motion.validate(name,params);
-   attributes.physicalPointer=!!c.physical;
-   if(c.physical)c.checks=motion.checkPoints(name,params);
+   c.checks=motion.checkPoints(name,params);
+   attributes.physicalPointer=!!c.checks;
    if(name==='get_desktop_state'||name==='bring_to_front')motion.consume(params);
-   if(params.foreground_fallback===true)throw Error('Automatic foreground fallback is disabled. Verify background effects before choosing explicit foreground input.');
    // run_steps contains exactly one allowed primitive. Resolve its real
    // token before the first desk request, not just its outer window fields.
-   const step=name==='run_steps'?unpackStep(params.steps[0]):null;
    const target=c.target=step?bindings.resolve(step.tool,step.args,params):bindings.resolve(name,params);
    if(target||params.window_id&&params.pid){
     attributes.hwnd=target?.hwnd??Number(params.window_id);attributes.pid=target?.pid??Number(params.pid);
@@ -338,27 +338,23 @@ async function request(msg,owner){
    if(performance.now()-(c.listed?.at??observations.get(session)??-Infinity)>60000)throw Error('Observe the target in this session first. Nothing sent.');
    observations.clear();listedWindows.clear();
   }
-  if(name==='run_steps'&&Array.isArray(params.steps)){
-   const seen=new Set();
-   if(attributes.hwnd)seen.add(attributes.pid+'-'+attributes.hwnd);
-   for(const step of params.steps){
-    const {tool,args={}}=unpackStep(step);
-    const target=route==='Cua'?bindings.resolve(tool,args,params):undefined;
-    if(route==='Cua'&&params.steps.length===1&&target)c.target=target;
-    if(route==='Cua'&&(target||args.window_id!=null||args.pid!=null)){
-     const hwnd=target?.hwnd??Number(args.window_id??params.window_id),pid=target?.pid??Number(args.pid??params.pid);
-     const key=pid+'-'+hwnd;
-     if(!seen.has(key)||target?.risk){await lease.window(hwnd,pid,target?.risk);seen.add(key)}
-    }
-    if(args.url)await lease.target(args.url);
+  if(step){
+   // Recheck the token after any wait for an owner decision.
+   const {tool,args}=step;
+   const target=c.target=bindings.resolve(tool,args,params);
+   if(target||args.window_id!=null||args.pid!=null){
+    const hwnd=target?.hwnd??Number(args.window_id??params.window_id),pid=target?.pid??Number(args.pid??params.pid);
+    if(!attributes.hwnd||attributes.hwnd!==hwnd||attributes.pid!==pid||target?.risk)
+     await lease.window(hwnd,pid,target?.risk);
    }
+   if(args.url)await lease.target(args.url);
   }
   await lease.verify();
   if(c.cancelled||!outstanding.has(msg.id))return;
   if(route==='Cua'){
-   const approach=c.physical&&motion.approach(name,params);
+   const approach=c.checks&&motion.approach(name,params);
    const plan=motion.visual(name,params,lease.options);
-   if(c.physical&&!plan)throw Error('Conflicting desktop targeting. No input sent. Re-observe.');
+   if(c.checks&&!plan)throw Error('Conflicting desktop targeting. No input sent. Re-observe.');
    if(plan){
     if(!/^(get_|list_)/.test(name))await singleCursor(params,c.meta);
     if(c.cancelled||!outstanding.has(msg.id))return;
@@ -367,13 +363,8 @@ async function request(msg,owner){
     }else if(name==='get_window_state'&&c.target){
      if(!imageOnly)bindings.forget(params);
      c.pointer=visual.startWindow(plan,c.target);
-    }else c.pointer=visual.start(plan,name==='get_desktop_state'?'observe':c.physical?'physical':'begin',c.checks);
-    const sweep=await c.pointer.prepare(lease,approach||(name==='run_steps'?start=>motion.sequence(params,start):undefined),steps=>travel(c,steps));
-    if(sweep){
-     c.expanded=params.steps.length;
-     c.finalClick=sweep.steps.length===1&&sweep.steps[0].tool==='click';
-     msg={...msg,params:{...msg.params,arguments:sweep}};
-    }
+    }else c.pointer=visual.start(plan,name==='get_desktop_state'?'observe':c.checks?'physical':'begin',c.checks);
+    await c.pointer.prepare(lease,approach,steps=>travel(c,steps));
     if(c.cancelled||!outstanding.has(msg.id))return;
    }
   }
@@ -383,7 +374,7 @@ async function request(msg,owner){
   if(c.cancelled||!outstanding.has(msg.id))return;
   if(vault)return await navigateVault(c,msg.id);
   if(lease.preview)msg={...msg,params:{...msg.params,name:'get_window_state',arguments:lease.preview}};
-  if(c.physical)motion.consume(params);
+  if(c.checks)motion.consume(params);
   c.sent=true;toDriver(msg);
  }catch(e){
   if(e.code==='stale_window_observation'){
@@ -462,9 +453,6 @@ async function response(msg){
   const failure=driverFailure(msg);
   record(c,failure===null?'ok':'failed',failure);
   outstanding.delete(msg.id);
-  if(c.expanded&&Array.isArray(msg.result?.content)){
-   msg.result.content.push({type:'text',text:c.finalClick?'Keebzy completed the movement path and rechecked the destination. Driver counts describe the final click.':'Keebzy interpolated '+c.expanded+' requested pointer destinations. Driver counts include intermediate moves.'});
-  }
   toAgent(msg);
   if(!outstanding.size){
    if(!ok)activity.clear();
@@ -523,7 +511,6 @@ downstream.on('line',async line=>{
   if(listing?.inputSchema?.properties){
     const state=msg.result.tools.find(t=>t.name==='get_window_state');
     if(state)state.description='Always pass both pid and window_id from the same verified window. For a known title outside browser handoff, list_windows with observe_title can already return this state. Reuse a current, complete observation. '+state.description;
-   listing.inputSchema.properties.t3ThreadId=threadField;
    listing.description='If you know the exact title and need the window contents, pass observe_title with the title and pid if known. A single match returns observation with fresh elements. Verify title, PID and window_id. Reuse that observation if complete and current. Omit observe_title for browser handoff. '+listing.description+' For multiple authorized edits on a stable form with unique labels, prefer run_verified with that snapshot_id. It checks each value before continuing. Inspect incomplete or ambiguous results separately.';
    listing.inputSchema.properties.observe_window_id={type:'integer',minimum:1,
     description:'For duplicate titles, pass the observed window_id together with pid and observe_title. Never guess an ID.'};

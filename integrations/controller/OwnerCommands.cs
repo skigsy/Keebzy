@@ -64,8 +64,7 @@ internal sealed class OwnerCommands {
             var job=state.jobs.Values.FirstOrDefault(j=>j.modeKey==key&&Integration(j.modeIntegration));
             return job==null?null:job.modeIntegration;
         }
-        if(!Integration(parts[0])||ModePolicy.ThreadKey(parts[1])!=parts[1]||
-            (parts[1].Length!=36&&parts[0]!="t3"))return null;
+        if(!Integration(parts[0])||ModePolicy.ThreadKey(parts[1],parts[0]=="t3")!=parts[1])return null;
         return parts[0];
     }
     bool ParsePermission(string command,out string target,out string action){
@@ -258,7 +257,7 @@ internal sealed class OwnerCommands {
     internal string NativeGate(string command){
         var p=(command??"").Split(' ');
         if(p.Length!=3||(p[0]!="default"&&p[0]!="session"&&p[0]!="integration")||
-            command.Length>160||command.Any(Char.IsControl)||!ValidCommand(command))return "invalid_command";
+            !ValidCommand(command))return "invalid_command";
         if(!state.valid||state.hold!=""||File.Exists(Path.Combine(state.root,"pending-stop"))||
             File.Exists(Path.Combine(state.root,"hold"))||File.Exists(Path.Combine(state.root,"recovery.blocked")))return "stopped";
         if(state.Stopped){

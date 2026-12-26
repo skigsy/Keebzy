@@ -24,6 +24,7 @@ export function driverCommand(profile){
 }
 
 const actions=new Set(['click','double_click','right_click','move_cursor','drag','scroll','press_key','hotkey','type_text','set_value']);
+export const isAction=tool=>actions.has(tool);
 const allowed=new Set([...actions,'list_windows','get_window_state','get_desktop_state','get_screen_size','bring_to_front',
   'clipboard_read','clipboard_write','start_session','end_session','get_session','run_steps',
   'get_agent_cursor_state','set_agent_cursor_enabled','set_agent_cursor_motion','set_agent_cursor_theme','set_agent_cursor_badge']);
@@ -178,7 +179,7 @@ const local=new Set(['vault_rename','vault_navigate','run_verified','pause_contr
 const removed=new Set(['capture_mode','max_dimension','capture_scope','screenshot_out_file']);
 const plain=o=>o!==null&&typeof o==='object'&&!Array.isArray(o);
 function supported(args){
-  return plain(args)&&args.foreground_fallback!==true&&!Object.keys(args).some(k=>removed.has(k));
+  return plain(args)&&[undefined,false].includes(args.foreground_fallback)&&!Object.keys(args).some(k=>removed.has(k));
 }
 export function permitted(name,args){
   if(!supported(args)||(!allowed.has(name)&&!local.has(name)))return false;
@@ -190,9 +191,9 @@ export function permitted(name,args){
   if(name==='get_window_state'&&(!Number.isSafeInteger(args.pid)||args.pid<=0||!Number.isSafeInteger(args.window_id)||args.window_id<=0))return false;
   if(name==='run_steps'){
     // Raw batches have no conditions. Do not speculate about later inputs.
-    if(Object.hasOwn(args,'observe')||!Array.isArray(args.steps)||args.steps.length!==1||args.foreground_fallback!==false)return false;
+    if(Object.hasOwn(args,'observe')||!Array.isArray(args.steps)||args.steps.length!==1)return false;
     const s=args.steps[0];
-    return plain(s)&&Object.keys(s).every(k=>k==='tool'||k==='args')&&actions.has(s.tool)&&
+    return plain(s)&&Object.keys(s).every(k=>k==='tool'||k==='args')&&isAction(s.tool)&&
       supported(s.args)&&!Object.hasOwn(s.args,'observe')&&!Object.hasOwn(s.args,'steps')&&(!s.args.session||s.args.session===args.session);
   }
   if(name==='clipboard_write'){
@@ -219,9 +220,8 @@ export function publicTools(tools){
     if(tool.name==='run_steps'){
       delete props.observe;
       props.steps.maxItems=1;
-      props.foreground_fallback={type:'boolean',enum:[false]};
-      tool.inputSchema.required=[...new Set([...(tool.inputSchema.required||[]),'foreground_fallback'])];
-      tool.description='One observed input only, using steps:[{tool,args}] and foreground_fallback:false. Verify the effect. Never replay uncertain input.';
+      delete props.foreground_fallback;
+      tool.description='One observed input using steps:[{tool,args}]. Verify the effect. Never replay uncertain input.';
     }
     if(tool.name==='clipboard_write')tool.description='Supply exactly one format. Agent-supplied plain text needs no prompt. File and image transfers require separate review. Pasting is a separate action.';
     return tool;

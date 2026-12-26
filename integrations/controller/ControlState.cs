@@ -151,7 +151,7 @@ internal sealed class ControlState {
     // Launcher-provided thread per client and display facts per thread.
     internal readonly Dictionary<string,string> clientThread=new Dictionary<string,string>();
     readonly Dictionary<string,int> adapterPids=new Dictionary<string,int>();
-    internal readonly Dictionary<string,ThreadMeta> threads=new Dictionary<string,ThreadMeta>(StringComparer.OrdinalIgnoreCase);
+    internal readonly Dictionary<string,ThreadMeta> threads=new Dictionary<string,ThreadMeta>(StringComparer.Ordinal);
     // When the last stop landed. Resume ignores clicks inside the following 0.9 s.
     internal long stoppedAt=-100000;
     sealed class Probe {
@@ -335,11 +335,11 @@ internal sealed class ControlState {
         var next=scoped.Copy();
         bool changed=false;
         foreach(var p in next.parked.Where(p=>keys.Contains(p.key)||clients.Contains(p.client)||
-            (!String.IsNullOrEmpty(thread)&&String.Equals(p.thread,thread,StringComparison.OrdinalIgnoreCase)))){
+            (!String.IsNullOrEmpty(thread)&&p.thread==thread))){
             p.ended=true;p.last="";changed=true;
         }
         // Ending a roster entry never authorizes this or another agent to resume.
-        foreach(var k in jobs.Where(x=>clients.Contains(x.Value.client)||(!String.IsNullOrEmpty(thread)&&String.Equals(ThreadOf(x.Value.client),thread,StringComparison.OrdinalIgnoreCase))).Select(x=>x.Key).ToList()){
+        foreach(var k in jobs.Where(x=>clients.Contains(x.Value.client)||(!String.IsNullOrEmpty(thread)&&ThreadOf(x.Value.client)==thread)).Select(x=>x.Key).ToList()){
             jobs.Remove(k);changed=true;
         }
         foreach(var k in contenders.Where(x=>clients.Contains(x.Value.client)).Select(x=>x.Key).ToList()){
@@ -589,8 +589,8 @@ internal sealed class ControlState {
         clientSource[client]=source;
     }
     void Bind(ControlRequest r,Source source){
-        string thread=ModePolicy.ThreadKey(r.thread);
-        if(thread==null||r.client=="workstation"||(thread.Length!=36&&source.id!="t3"))return;
+        string thread=ModePolicy.ThreadKey(r.thread,source.id=="t3");
+        if(thread==null||r.client=="workstation")return;
         if(clientThread.Count>=256&&!clientThread.ContainsKey(r.client)){
             // A new stdio process gets a new client UUID. Only reclaim bindings
             // whose pipe peer has exited and which carry no outstanding work.
@@ -1004,7 +1004,7 @@ internal sealed class ControlState {
         if(r==null||!Safe(r.client)||!Safe(r.id)||!Safe(r.route))return "invalid_request";
         string key=r.client+"."+r.id;
         Work item; jobs.TryGetValue(key,out item);
-        if(r.thread!=null&&ThreadOf(r.client)!=null&&!String.Equals(r.thread,ThreadOf(r.client),StringComparison.OrdinalIgnoreCase))return "unattributed_source";
+        if(r.thread!=null&&ThreadOf(r.client)!=null&&ModePolicy.ThreadKey(r.thread)!=ThreadOf(r.client))return "unattributed_source";
         if(source!=Sources.Unknown&&r.op!="witness"&&(SourceOf(r.client)==Sources.Unknown||SourceOf(r.client)==source)){
             Bind(r,source);
             if(!String.IsNullOrEmpty(r.thread)&&ThreadOf(r.client)==null&&r.client!="workstation")return "unattributed_source";
@@ -1056,7 +1056,7 @@ internal sealed class ControlState {
             Seen(r.client,source);
             string thread=ThreadOf(r.client);
             if(!String.IsNullOrEmpty(thread)){
-                var matching=jobs.Values.Concat(contenders.Values).Where(j=>String.Equals(ThreadOf(j.client),thread,StringComparison.OrdinalIgnoreCase)).Select(j=>new{j.client,j.route}).Distinct().ToList();
+                var matching=jobs.Values.Concat(contenders.Values).Where(j=>ThreadOf(j.client)==thread).Select(j=>new{j.client,j.route}).Distinct().ToList();
                 if(matching.Count>0){
                     foreach(var m in matching)StopSession(m.client,m.route,"Chat Pause",source.name);
                     if(!matching.Any(m=>Family(m.route)==Family(r.route)))StopSession(r.client,r.route,"Chat Pause",source.name);

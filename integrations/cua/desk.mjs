@@ -23,14 +23,10 @@ export function taskScope(run,target){
     !Number.isSafeInteger(target.pid)||target.pid<=0)return;
  return scopeDigest([client,run,target.hwnd,target.pid,target.subject,target.operation]);
 }
-// Some Codex stdio launches filter T3's environment. A UUID can identify
-// a thread's session but authorizes nothing. Bind once per transport.
-export const threadField={type:'string',minLength:36,maxLength:36,pattern:'^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$',description:'Optional session label. Use only the current T3CODE_THREAD_ID from this task shell. Omit when unavailable.'};
+// Older clients can echo the launcher label. A tool cannot choose the thread.
 export function bindThread(id){
  if(id===undefined)return;
- if(typeof id!=='string'||!new RegExp(threadField.pattern).test(id)||
-    id!==process.env.T3CODE_THREAD_ID)throw Error('Thread identity mismatch. No action sent.');
- // Only the launcher binds delivery. A tool argument can corroborate it.
+ if(!id||id!==process.env.T3CODE_THREAD_ID)throw Error('Thread identity mismatch. No action sent.');
 }
 // A pooled MCP process can have the thread ID without T3's shell environment.
 // Use the same per-user launcher for both explicit and inherited bindings.
@@ -53,11 +49,6 @@ export function clickRisk(label,context={}){
     (/^(?:go to|open|view|proceed to|continue to) checkout$/i.test(text)||
      (text.toLowerCase()==='buy a number'&&context.inventory)))return '';
  return /\b(submit|send|pay|buy|order|checkout|publish|delete|purchase|transfer|confirm payment|post now|remove permanently|place bid|subscribe now)\b/i.test(text)?'possible_submit':'';
-}
-export function unpackStep(step){
- if(!step||typeof step!=='object')return {};
- const tool=step.tool||Object.keys(step).find(k=>/^(click|double_click|right_click|press_key|hotkey|type_text|set_value|scroll|drag|move_cursor)$/.test(k));
- return {tool,args:{...step,...(step[tool]||{}),...(step.args||{})}};
 }
 // Keep only opaque tokens, identity, geometry and decision hints. Never match by title.
 export class WindowBindings{
@@ -158,12 +149,9 @@ export function classify(name,args={},route=''){
          Object.keys(args).every(k=>['text','session','physicalPointer'].includes(k)))risk='clipboard_text';
  else if(/clipboard/.test(name))risk='clipboard';
  else if(/kill_app|run_script|run_code/.test(name))risk='advanced_control';
- else if(name==='run_steps'&&Array.isArray(args.steps)){
-  for(const step of args.steps){const sub=unpackStep(step);if(sub.tool==='run_steps'){risk='advanced_control';break}
-   const nested=classify(String(sub.tool),sub.args);
-   // A shortcut early in the batch must never mask a concrete transfer later.
-   if(nested.risk){risk=nested.risk;if(risk!=='possible_submit')break}
-  }
+ else if(name==='run_steps'){
+  const [step]=args.steps;
+  risk=classify(step.tool,step.args).risk;
  }
  else if(['press_key','hotkey'].includes(name)&&/(?:ctrl|control|meta)\+v|shift\+insert/i.test([...(args.modifiers||[]),...(args.keys||[]),args.key].filter(Boolean).join('+').replace(/\s/g,'')))risk='paste';
  else if(/history/.test(name))risk='history';
@@ -418,14 +406,14 @@ export function threadMeta(thread){
  if(env)meta.environment=env;
  return meta;
 }
-// The launcher can supply a scoped thread ID. Validate each UUID before
-// interpolating the ID into the CLI command. Never accept this via bindThread.
-const launcherUuid=new RegExp(threadField.pattern);
+// Keep launcher arguments safe for the CLI. The desk verifies the caller.
+const launcherUuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 export function launcherThread(id){
- if(typeof id!=='string')return false;
- if(checkName(id))return true;
+ if(typeof id!=='string'||id.length>240)return false;
+ if(!/^thread:project:/i.test(id))
+  return launcherUuid.test(id)||/^[a-z0-9_.-]+(?::(?:[a-z0-9_.-]|%3a|%25)+)+$/i.test(id);
  const parts=id.split(':');
- return parts.length===4&&parts[0]==='thread'&&parts[1]==='project'&&
+ return parts.length===4&&
   launcherUuid.test(parts[2].replace(/^mcp%3A/i,''))&&launcherUuid.test(parts[3]);
 }
 // Query only the launcher-provided thread. Never derive an owner from foreground focus.
@@ -476,7 +464,6 @@ export class WorkInterval {
   if(this.read)return {run:await this.read(),at};
   const thread=process.env.T3CODE_THREAD_ID,cli=launcherPath();
   if(!installed||!cli||!existsSync(cli)||!launcherThread(thread))return;
-  if(!launcherUuid.test(thread))return {run:await currentTurn(),at};
   const sample=await sampleTurn(this.route);
   if(sample)return {run:sample.run,at:Math.min(at,this.now()-sample.age)};
  }

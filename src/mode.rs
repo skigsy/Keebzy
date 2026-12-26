@@ -27,15 +27,31 @@ fn is_uuid(text: &str) -> bool {
 }
 
 fn launcher_key(text: &str) -> Option<String> {
+    if text.len() > 240 {
+        return None;
+    }
     if is_uuid(text) {
         return Some(format!("t3:{}", text.to_ascii_lowercase()));
     }
     let lower = text.to_ascii_lowercase();
-    let (project, thread) = lower
-        .strip_prefix("thread:project:mcp%3a")?
-        .split_once(':')?;
-    (is_uuid(project) && is_uuid(thread))
-        .then(|| format!("t3:thread:project:mcp%3A{project}:{thread}"))
+    if let Some(scope) = lower.strip_prefix("thread:project:") {
+        let (project, thread) = scope.split_once(':')?;
+        let id = project.strip_prefix("mcp%3a").unwrap_or(project);
+        return (is_uuid(id) && is_uuid(thread))
+            .then(|| format!("t3:{}", lower.replace("%3a", "%3A")));
+    }
+    // Mirror ModePolicy.ThreadKey. Preserve the original, still-encoded label.
+    let (namespace, id) = text.split_once(':')?;
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    let safe = id
+        .replace("%3A", "_")
+        .replace("%3a", "_")
+        .replace("%25", "_");
+    (segment(namespace) && safe.split(':').all(segment)).then(|| format!("t3:{text}"))
 }
 
 fn valid_scope_id(text: &str) -> bool {
@@ -623,6 +639,14 @@ mod tests {
         }
         fs::write(root.join(state::CONFIG), cfg.to_string()).unwrap();
         root
+    }
+
+    #[test]
+    fn launched_thread_keeps_its_own_mode() {
+        let id = format!("mcp:launch:{}", "a".repeat(64));
+        let scope = resolve_scope(&[], true, None, Some(&id)).unwrap();
+        assert_eq!(scope, ("session".into(), format!("t3:{id}")));
+        assert!(launcher_key(&format!("{id}|Desktop")).is_none());
     }
 
     #[test]

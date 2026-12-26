@@ -1,23 +1,30 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using Map=System.Collections.Generic.Dictionary<string,object>;
 
 // Set requires hardware owner input or a verified, revision-bound owner command.
 // The key and integration come from authenticated transport state, never tool arguments.
 internal sealed class ModePolicy {
-    // Preserve the project boundary when a replacement transport enrolls.
-    // A thread key identifies a session, never the calling process.
-    internal static string ThreadKey(string value){
+    // Caller identity comes from the pipe. Keep T3 labels intact across reconnects.
+    // Only the historical UUID forms need canonicalization for persisted holds.
+    internal static string ThreadKey(string value,bool allowQualified=true){
         Guid id,project;
-        if(String.IsNullOrEmpty(value))return null;
+        if(String.IsNullOrEmpty(value)||value.Length>240)return null;
         if(value.Length==36&&Guid.TryParseExact(value,"D",out id))return id.ToString("D");
-        const string prefix="thread:project:mcp%3A";
-        if(value.Length!=prefix.Length+73||!value.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)||
-           value[prefix.Length+36]!=':'||!Guid.TryParseExact(value.Substring(prefix.Length,36),"D",out project)||
-           !Guid.TryParseExact(value.Substring(prefix.Length+37),"D",out id))return null;
-        return prefix+project.ToString("D")+":"+id.ToString("D");
+        if(!allowQualified)return null;
+        const string prefix="thread:project:";
+        if(value.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)){
+            string scope=value.StartsWith(prefix+"mcp%3A",StringComparison.OrdinalIgnoreCase)?prefix+"mcp%3A":prefix;
+            if(value.Length!=scope.Length+73||value[scope.Length+36]!=':'||
+               !Guid.TryParseExact(value.Substring(scope.Length,36),"D",out project)||
+               !Guid.TryParseExact(value.Substring(scope.Length+37),"D",out id))return null;
+            return scope+project.ToString("D")+":"+id.ToString("D");
+        }
+        // Restrict delimiters and command characters, not the launcher's ID format.
+        return Regex.IsMatch(value,@"\A[A-Za-z0-9_.-]+(?::(?:[A-Za-z0-9_.-]|%3[Aa]|%25)+)+\z")?value:null;
     }
 
     internal string mode="passenger",source="invalid",revision="";

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorkInterval, displayTitle, launcherThread } from '../../integrations/cua/desk.mjs';
+import { WorkInterval, bindThread, displayTitle, launcherThread } from '../../integrations/cua/desk.mjs';
 import { CuaMotion } from '../../integrations/cua/cua-pointer.mjs';
 
 test('T3 launcher accepts a qualified project without widening tool identity', () => {
@@ -10,6 +10,15 @@ test('T3 launcher accepts a qualified project without widening tool identity', (
   assert.ok(launcherThread('thread:project:'+id+':'+id));
   for(const invalid of [thread+':extra', thread.replace('%3A','%20'),thread+' "',thread.replace('mcp','unknown')])
     assert.equal(launcherThread(invalid),false);
+});
+
+test('launcher IDs need no tool argument', () => {
+  const launch='mcp:launch:'+'a'.repeat(64);
+  assert.ok(launcherThread(launch));
+  assert.ok(launcherThread('thread:delegated-task:command%3Amcp%3Achild'));
+  assert.ok(!launcherThread(launch+' &'));
+  bindThread();
+  assert.throws(()=>bindThread(launch+'|Desktop'),/mismatch/);
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));

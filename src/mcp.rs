@@ -171,7 +171,7 @@ fn key_field() -> Value {
 pub fn installed_tools(routes: &[String], managed: bool) -> Vec<Value> {
     let mut out = tools(routes);
     if managed {
-        out.push(json!({"name":"desktop_handoff","description":"For a technical gap only. Snapshot the active tab, then supply its pageId. For a verified technical need, focusWindow requests Chrome focus on that window before transfer. Never infer a native window ID from it. Use the returned session on every enrolled Cua call, starting with list_windows. Verify title, PID and window ID. The next browser call withdraws it. Never bypass a denial, Stop or security prompt.","inputSchema":object(json!({"pageId":{"type":"integer","minimum":1},"focusWindow":{"type":"boolean"},"reason":{"type":"string","enum":["browser_ui","native_dialog","pointer_gesture","unsupported_control"]}}),&["pageId","reason"])}));
+        out.push(json!({"name":"desktop_handoff","description":"For a technical gap only. Snapshot the active tab, then supply its pageId. For a verified technical need, focusWindow requests Chrome focus on that window before transfer. Never infer a native window ID from it. Use the returned session on every enrolled Cua call, starting with list_windows. Verify title, PID and window ID. The next browser call withdraws it. Never bypass a denial, Stop or security prompt.","inputSchema":object(json!({"pageId":{"type":"integer","minimum":1},"focusWindow":{"type":"boolean"},"reason":{"type":"string","enum":["browser_ui","native_dialog","pointer_gesture","unsupported_control"]}}),&["pageId"])}));
     }
     out
 }
@@ -231,21 +231,23 @@ pub fn tools(routes: &[String]) -> Vec<Value> {
     // Clients may use this distinction when presenting permission requests.
     // Route changes and resume alter state even when they send no app input.
     for tool in &mut result {
-        let read = matches!(
-            tool["name"].as_str(),
-            Some(
-                "wait_for"
-                    | "list_pages"
-                    | "take_snapshot"
-                    | "list_windows"
-                    | "get_window_state"
-                    | "screenshot"
-                    | "take_screenshot"
-            )
-        );
+        let read = is_read(tool["name"].as_str().unwrap_or_default());
         tool["annotations"] = json!({"readOnlyHint": read});
     }
     result
+}
+
+fn is_read(name: &str) -> bool {
+    matches!(
+        name,
+        "wait_for"
+            | "list_pages"
+            | "take_snapshot"
+            | "list_windows"
+            | "get_window_state"
+            | "screenshot"
+            | "take_screenshot"
+    )
 }
 
 fn browser_tools(desktop: bool) -> Vec<Value> {
@@ -596,7 +598,7 @@ impl Server {
         if let Err(detail) = validate_args(args, &definition["inputSchema"]) {
             return Err(format!("invalid_arguments: {detail}. Nothing sent."));
         }
-        if ((args.get("controlExact").is_some() || args.get("controlRole").is_some())
+        if ((args["controlExact"] == true || args.get("controlRole").is_some())
             && args.get("controlQuery").is_none())
             || args["controlRole"]
                 .as_str()
@@ -632,18 +634,7 @@ impl Server {
             if crate::policy::suspended(&self.root, &self.desk_client) {
                 return Err("session_suspended: No input sent.".into());
             }
-            if policy["mode"] == "passenger"
-                && (!matches!(
-                    name,
-                    "list_pages"
-                        | "take_snapshot"
-                        | "wait_for"
-                        | "list_windows"
-                        | "get_window_state"
-                        | "screenshot"
-                        | "take_screenshot"
-                ) || args["allowDebugger"] == true)
-            {
+            if policy["mode"] == "passenger" && (!is_read(name) || args["allowDebugger"] == true) {
                 return Err(crate::policy::READ_ONLY.into());
             }
         }
@@ -744,12 +735,10 @@ impl Server {
                     .into(),
             );
         }
-        let combined = self.routes.iter().any(|r| r == "browser")
-            && self.routes.iter().any(|r| r == "desktop");
-        if desktop && (args.get("trusted").is_some() || args.get("allowDebugger").is_some()) {
+        if desktop && (args["trusted"] == true || args["allowDebugger"] == true) {
             return Err("invalid_arguments: debugger fallback is browser-only".into());
         }
-        if combined && (name == "screenshot" || name == "press_key") {
+        if both && (name == "screenshot" || name == "press_key") {
             if desktop && args.get("window").is_none() {
                 return Err(
                     "invalid_arguments: window is required on the desktop route. Nothing sent."
@@ -797,26 +786,27 @@ impl Server {
                 Ok(v) => Ok(v),
             };
         }
-        let (method, observe) = match name {
-            "desktop_handoff" if self.desk.is_some() => ("handoff", false),
-            "wait_for" => ("wait", true),
-            "type_text" => ("append", false),
-            "presence_finish" => ("finish", false),
-            "list_pages" => ("pages", true),
-            "take_snapshot" => ("snapshot", true),
-            "screenshot" | "take_screenshot" => ("screenshot", true),
-            "new_page" => ("open", false),
-            "navigate_page" => ("navigate", false),
-            "click" => ("click", false),
-            "fill" => ("fill", false),
-            "fill_form" => ("fill_form", false),
-            "run_verified" => ("verified", false),
-            "hover" => ("hover", false),
-            "scroll" => ("scroll", false),
-            "go_back" => ("back", false),
-            "reload_page" => ("reload", false),
-            "press_key" => ("key", false),
-            "close_page" => ("close", false),
+        let observe = is_read(name);
+        let method = match name {
+            "desktop_handoff" if self.desk.is_some() => "handoff",
+            "wait_for" => "wait",
+            "type_text" => "append",
+            "presence_finish" => "finish",
+            "list_pages" => "pages",
+            "take_snapshot" => "snapshot",
+            "screenshot" | "take_screenshot" => "screenshot",
+            "new_page" => "open",
+            "navigate_page" => "navigate",
+            "click" => "click",
+            "fill" => "fill",
+            "fill_form" => "fill_form",
+            "run_verified" => "verified",
+            "hover" => "hover",
+            "scroll" => "scroll",
+            "go_back" => "back",
+            "reload_page" => "reload",
+            "press_key" => "key",
+            "close_page" => "close",
             _ => return Err(format!("Unknown tool {name}.")),
         };
         if name == "fill_form" {

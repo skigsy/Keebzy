@@ -464,6 +464,18 @@ sealed class ControllerChecks {
         var thread="thread:project:mcp%3A"+project+":"+leaf;
         Func<string,ControlRequest> read=id=>new ControlRequest{route="Chrome",id="op",
             client=Guid.NewGuid().ToString("D"),action="list_pages",op="enter",observe=true,thread=id};
+        var launch="mcp:launch:"+new string('a',64);
+        var launched=new ControlState(Path.Combine(root,"launch"));
+        var windows=read(launch);windows.route="Cua";windows.action="list_windows";
+        var result=launched.Handle(windows,t3);
+        Assert(result=="ok"&&windows.modeKey=="t3:"+launch,"T3 list_windows returned "+result);
+        launched.StopSession(windows.client,"Cua");
+        windows.client=Guid.NewGuid().ToString("D");
+        var reopened=new ControlState(Path.Combine(root,"launch"));
+        Assert(reopened.Handle(windows,t3)=="stopped","launcher inherits Windows Stop");
+        Assert(reopened.Handle(read(launch),t3)=="ok","Windows Stop leaves Chrome independent");
+        Assert(reopened.Handle(read("mcp:"+new string('x',32)),fixture)=="unattributed_source","length alone cannot prove UUID");
+        Assert(ModePolicy.ThreadKey(launch+"|Desktop")==null,"no route delimiter in label");
         var desk=new ControlState(path);
         var a=read(thread);
         Assert(desk.Handle(a,t3)=="ok"&&a.modeKey=="t3:"+thread,"qualified T3 enrollment");
