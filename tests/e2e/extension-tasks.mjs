@@ -856,6 +856,90 @@ async function nestedChoices(){
   assert.equal((await snapshot('Deep choice')).match,'ambiguous');
   console.log('nested option text, protected descendants and large shadow scope');
 }
+async function reportWizard(){
+  const id=375,p=await fixture(id,0);
+  try{
+    const steps=[
+      {action:'click',name:'Search',expect:'Region'},
+      {action:'fill',name:'Region',value:'North',expect:'Preview'},
+      {action:'click',name:'Preview',expect:'Next'},
+      {action:'click',name:'Next',expectText:'Report prepared'}
+    ];
+    for(const mode of ['long','busy','grid','slow','duplicate','existing','incomplete']){
+      await p.evaluate(mode=>{
+        writes.length=0;
+        const rows=mode==='grid'||mode==='duplicate'?360:0;
+        const size=mode==='busy'||mode==='slow'?0:mode==='incomplete'?210000:24000;
+        document.body.innerHTML='<button>Search</button><article>'+'x'.repeat(size)+'</article>'+
+          Array.from({length:rows},(_,i)=>'<button>Record '+i+'</button>').join('')+
+          '<main></main><p>Report prepared yesterday</p>'+
+          (mode==='duplicate'?'<button>Search</button>':mode==='existing'?'<p>Report prepared</p>':'');
+        const panel=document.querySelector('main');
+        document.querySelector('button').onclick=()=>{
+          writes.push('search');
+          panel.innerHTML='<label>Region<input></label><button disabled>Preview</button>';
+          panel.querySelector('input').oninput=e=>{
+            writes.push(e.target.value);
+            setTimeout(()=>panel.querySelector('button').disabled=false,90);
+          };
+          panel.querySelector('button').onclick=()=>{
+            writes.push('preview');
+            panel.innerHTML='<button>Next</button>';
+            if(mode==='busy'||mode==='grid'){
+              const mask=document.createElement('aside');
+              mask.style.cssText='position:fixed;inset:0;z-index:100';
+              panel.append(mask);
+              setTimeout(()=>mask.remove(),400);
+            }
+            panel.querySelector('button').onclick=()=>{
+              writes.push('next');
+              setTimeout(()=>panel.innerHTML='<p>Report prepared</p>',mode==='slow'?2600:80);
+            };
+          };
+        };
+      },mode);
+      const first=(await tool(id,'snapshot')).result.controls[0].uid;
+      const plan=['existing','incomplete'].includes(mode)?[{action:'click',name:'Search',expectText:'Report prepared'}]:steps;
+      const {result}=await tool(id,'verified',{first,steps:plan});
+      const events=await p.evaluate(()=>writes);
+      console.log('report wizard',mode,result.completed,result.reason||'ok',events);
+      const reason={duplicate:'ambiguous_target',existing:'condition_already_true',incomplete:'incomplete_or_changed_document'}[mode];
+      assert.equal(result.reason,reason,mode);
+      assert.equal(result.completed,reason?0:4);
+      assert.deepEqual(events,reason?[]:['search','North','preview','next']);
+    }
+  }finally{env.revoke('p'+id,true);await p.close()}
+}
+async function validatedForm(){
+  const id=376,p=await fixture(id,0);
+  try{
+    for(const mode of ['ready','changed','replaced']){
+      await p.evaluate(mode=>{
+        writes.length=0;
+        document.body.innerHTML='<form><label>City<input></label><label>Region<input></label>'+
+          '<label>Postal code<input></label><button type="button" disabled>Apply</button></form>';
+        const form=document.querySelector('form'),button=form.querySelector('button');
+        form.onclick=e=>{if(e.target.matches('button'))writes.push('apply')};
+        form.oninput=e=>{
+          writes.push(e.target.value);
+          if(writes.length===3)setTimeout(()=>{
+            if(mode==='changed')form.elements[0].value='Changed';
+            button.disabled=false;
+            if(mode==='replaced')button.replaceWith(button.cloneNode(true));
+          },180);
+        };
+      },mode);
+      const {controls}=(await tool(id,'snapshot')).result;
+      const fields=['Portland','OR','97201'].map((value,i)=>({value,uid:controls[i].uid}));
+      const reply=await tool(id,'fill_form',{fields,submit:controls[3].uid});
+      const events=await p.evaluate(()=>writes);
+      console.log('validated form',mode,reply.error?.code||'ok',events);
+      if(mode==='ready')assert.equal(reply.result?.submitted,true);
+      else assert.equal(reply.error?.code,mode==='changed'?'value_mismatch':'stale_uid');
+      assert.deepEqual(events,['Portland','OR','97201',...(mode==='ready'?['apply']:[])]);
+    }
+  }finally{env.revoke('p'+id,true);await p.close()}
+}
 async function verifiedEnable(){
   const id=214,p=await fixture(id,0);
   try{
@@ -1127,6 +1211,8 @@ try {
   await delayedConfirmation();
   await nestedChoices();
   await shadowObservation();
+  await reportWizard();
+  await validatedForm();
   await verifiedEnable();
   await controlRecovery();
   await singleConfirmation();

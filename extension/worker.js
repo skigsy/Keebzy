@@ -7,6 +7,7 @@ const VERSION = chrome.runtime.getManifest().version;
 const POPUP = chrome.runtime.getURL('popup.html');
 const MODES = ['copilot','autopilot','passenger'];
 const WORKING_MS = 15000;
+const DEFAULT_WAIT_MS = 5000;
 const OWNER_TTL_MS = 10 * 60 * 1000;
 
 let config = null;
@@ -899,8 +900,9 @@ async function act(pageId, call, action, glide = 160) {
   invalidateOthers(pageId, call.session);
   if (!call.task && (action.kind === 'click' || action.kind === 'fill')) {
     // Glide the owner-visible pointer to the target before dispatching.
-    const probe = call.session.method === 'click' && action.kind === 'click' && !action.trusted;
-    const pointRequest = { kind:'point', uid:action.uid, probe, revision:action.revision };
+    const probe = action.kind === 'click' && !action.trusted;
+    const pointRequest = { kind:'point', uid:action.uid, probe, revision:action.revision,
+      waitForEnable:!!action.fieldProofs?.length };
     let point = await page(pageId, pointRequest);
     if (probe && point.documentId !== snapshots.documentId) throw fail('target_changed');
     if (probe && point.waitForOriginal) {
@@ -1152,12 +1154,15 @@ async function verified({pageId,first,steps},call) {
       !call.session.snapshots.get(pageId)?.has(first)) return stop('observe_first');
   const origin=await target(pageId,call);
   const doc=first.split('-')[0];
+  // Check every matching control across the document, including duplicates
+  // beyond the first page. Only the terminal step can expect a text line.
+  const verified={names:steps.flatMap(s=>[s.name,s.expect]).filter(Boolean),line:steps.at(-1).expectText};
   async function read() {
     current(call);
     if (performance.now()>deadline) throw fail('deadline');
     const tab=await target(pageId,call);
     if(tab.pendingUrl||tab.url!==origin.url) throw fail('navigation');
-    const view=await measure(call,'snapshot',()=>page(pageId,{kind:'snapshot',limit:300,textLimit:4000,verified:true}));
+    const view=await measure(call,'snapshot',()=>page(pageId,{kind:'snapshot',verified}));
     current(call);
     if(view.doc!==doc||view.controlsTruncated||view.incomplete) throw fail('incomplete_or_changed_document');
     call.session.snapshots.set(pageId,remember(view));
@@ -1168,7 +1173,6 @@ async function verified({pageId,first,steps},call) {
     if(hits.length>1) throw fail('ambiguous_target');
     return hits[0];
   }
-  const hasText=(view,text)=>view.lines?.includes(text);
   try {
     let view=await read();
     for(const step of steps){
@@ -1178,7 +1182,7 @@ async function verified({pageId,first,steps},call) {
       // to the same element rather than accepting a replacement by label.
       const pending=step.expect&&exact(view,step.expect);
       if(pending?.sensitive)return stop('single_action_required');
-      if(step.expect ? pending&&!pending.disabled : hasText(view,step.expectText))return stop('condition_already_true');
+      if(step.expect ? pending&&!pending.disabled : view.linePresent)return stop('condition_already_true');
       if(!['click','fill'].includes(step.action)) return stop('unsupported_action');
       if(step.action==='click'&&!/^(?:start|next|back|continue|open|close|expand|collapse|show|hide|ready|increment|compute|calculate|preview|refresh|filter|sort|search)$/i.test(step.name))
          return stop('single_action_required');
@@ -1187,12 +1191,12 @@ async function verified({pageId,first,steps},call) {
       current(call);
       await act(pageId,call,action,95);
       uncertain=true;
-      const end=Math.min(performance.now()+2000,deadline);
+      const end=Math.min(performance.now()+DEFAULT_WAIT_MS,deadline);
       for(;;){
         view=await read();
         const hit=step.expect && exact(view,step.expect);
         if(pending&&hit&&hit.uid!==pending.uid)return stop('target_changed');
-        if(step.expect ? hit&&!hit.disabled&&!hit.sensitive : hasText(view,step.expectText)){
+        if(step.expect ? hit&&!hit.disabled&&!hit.sensitive : view.linePresent){
           uid=hit?.uid;
           break;
         }
@@ -1273,7 +1277,7 @@ const methods = {
     }
     return out;
   },
-  async wait({pageId,text,control,role,timeout=5000},call){
+  async wait({pageId,text,control,role,timeout=DEFAULT_WAIT_MS},call){
     if(!!text===!!control||role&&!control)throw fail('invalid_arguments');
     const start=performance.now();
     const initial=await target(pageId,call);
@@ -2498,8 +2502,9 @@ function pageAction(a) {
       let matches;
       try { matches = scope.querySelectorAll(selector); } catch { incomplete = true; continue; }
       for (const el of matches) {
-        if (++inspected > 4000 && (query || (a.waitControl && more))) { incomplete=true; break outer; }
+        if (++inspected > 4000 && (query || a.verified || (a.waitControl && more))) { incomplete=true; break outer; }
         if (!visible(el)) continue;
+        if (a.verified && !a.verified.names.includes(label(el))) continue;
         if (a.waitControl && (!a.controlRole || role(el)===a.controlRole) && label(el)===a.waitControl) {
           if (hit) return {match:'ambiguous',route:location.href};
           hit=el;
@@ -2527,17 +2532,17 @@ function pageAction(a) {
     const single = a.waitControl && more;
     let textOffset = Math.max(0, Number(a.textOffset) || 0);
     const textLimit = Math.max(100, Math.min(20000, Number(a.textLimit) || 6000));
-    const wanted = a.waitText ? 200000 : textOffset + textLimit + 1;
+    const wanted = a.waitText || a.verified?.line ? 200000 : textOffset + textLimit + 1;
     let combined = '';
-    if (!query && !single) for (const scope of scopes) {
+    if (!query && !single && (!a.verified || a.verified.line)) for (const scope of scopes) {
       const root = scope === document ? document.body : (scope.body || scope.documentElement || scope);
       if (!root) continue;
-      try { combined += (combined ? '\n' : '') + safeText(root, wanted); } catch {}
+      try { combined += (combined ? '\n' : '') + safeText(root, wanted); } catch { if(a.verified)incomplete=true; }
       if (combined.length > wanted) break;
     }
     const searchClipped=!!a.waitText && combined.length>wanted;
     if (searchClipped) combined=combined.slice(0,wanted);
-    const text = combined.replace(/\s+/g, ' ').trim();
+    const text = a.verified ? '' : combined.replace(/\s+/g, ' ').trim();
     if (a.waitText) {
       const start=text.indexOf(a.waitText);
       if (start<0) return {match:'missing',route:location.href};
@@ -2604,12 +2609,18 @@ function pageAction(a) {
       return { focus,hints,match, ...(!unique?{next:'Refresh the full snapshot before acting or requesting handoff. Previous controls are stale.'}:{}), controls: unique ? controls : [], inventory: unique ? inventory : [],
         partial: true, route: location.href, context: contextFor(document.body || document.documentElement) };
     }
-    const lines=a.verified ? combined.split(/\r?\n/).map(s=>s.trim()).filter(Boolean) : null;
+    if (a.verified) {
+      // A clipped line cannot prove either absence before input or success
+      // afterward. Keep the document text in the isolated world.
+      const complete=!incomplete && scopes.length<200 && combined.length<=wanted;
+      const linePresent=complete && !!a.verified.line && combined.split(/\r?\n/).some(s=>s.trim()===a.verified.line);
+      return {doc:S.doc,focus,controls,controlsTruncated:more,incomplete:!complete,linePresent};
+    }
     const slice = text.slice(textOffset, textOffset + textLimit);
     const textTruncated = searchClipped || text.length > textOffset + textLimit;
     const context=contextFor(document.body || document.documentElement);
     const proofs=[],notices=[];
-    if (!a.verified) for (const el of document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')) {
+    for (const el of document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')) {
       if (contextFor(el).scope!==context.scope || !visible(el)) continue;
       const text=named(el).replace(/[.!]$/,'').trim().toLowerCase();
       if (text && text.length<300) notices.push(text);
@@ -2623,7 +2634,7 @@ function pageAction(a) {
       const match=title.match(/\s*\((\d+)\)$/);
       if (match) total=Number(match[1]);
     }
-    if (!a.verified) for (const node of document.querySelectorAll('[data-deleted-id],[data-archive] [data-item-id]')) {
+    for (const node of document.querySelectorAll('[data-deleted-id],[data-archive] [data-item-id]')) {
       if (!visible(node)) continue;
       const archived=node.closest('[data-archive]');
       const id=clean(node.dataset.deletedId || node.dataset.itemId);
@@ -2633,8 +2644,7 @@ function pageAction(a) {
     }
     const partial=!!offset || more || incomplete || !!document.querySelector('[aria-busy=true],a[rel=next],[aria-label="Next page"]:not([disabled]),[aria-rowcount],[data-virtualized=true],[role=searchbox]:not(:placeholder-shown),input[type=search]:not(:placeholder-shown)');
     return {
-      ...(a.verified ? {doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated} :
-        {inventory,context,partial,proofs,total,notices,route:location.href,incomplete:incomplete||scopes.length>=200}),
+      inventory,context,partial,proofs,total,notices,route:location.href,incomplete:incomplete||scopes.length>=200,
       focus,hints,...(a.waitText&&textOffset?{textOffset}:{}),
       text:slice, textTruncated, nextTextOffset:textTruncated ? textOffset + slice.length : null,
       controls, controlsTruncated:more, nextOffset:more ? offset + controls.length : null
@@ -2667,7 +2677,7 @@ function pageAction(a) {
       // with identical markup, cannot inherit its uid or approval.
       if(!el.isConnected)return {...stale,waitForOriginal:seen.enabled};
       if(!sameClick(seen,el))return stale;
-      if(disabled(el))return {error:'disabled',beforeInput:true,waitForOriginal:seen.enabled};
+      if(disabled(el))return {error:'disabled',beforeInput:true,waitForOriginal:seen.enabled||a.waitForEnable};
       if(!visibleThrough(el))return {error:'not_visible',beforeInput:true,waitForOriginal:seen.enabled};
     }
     if (!el.isConnected) return stale;
@@ -2747,12 +2757,12 @@ function pageAction(a) {
     return {ok:(el.isContentEditable?el.textContent:el.value)===a.value};
   }
   const verifiedTarget = () => {
-    const check=pageAction({kind:'snapshot',limit:300,textLimit:4000,verified:true});
+    const check=pageAction({kind:'snapshot',verified:{names:[a.expectedName,a.absent],line:a.absentText}});
     const matches=check.controls.filter(c=>c.name===a.expectedName);
     const expected=a.absent&&check.controls.filter(c=>c.name===a.absent);
     if(a.disabledUid){
       if(expected.length!==1||expected[0].uid!==a.disabledUid||!expected[0].disabled||expected[0].sensitive)return false;
-    }else if(a.absent?expected.length:check.lines.includes(a.absentText))return false;
+    }else if(a.absent?expected.length:check.linePresent)return false;
     if(check.incomplete||check.controlsTruncated||matches.length!==1||matches[0].uid!==a.uid||
         matches[0].sensitive||matches[0].disabled||location.href!==a.expectedUrl)return false;
     const el=find(a.uid);

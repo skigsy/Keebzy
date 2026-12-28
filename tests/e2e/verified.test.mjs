@@ -56,6 +56,55 @@ test('a disabled button alone or an unchanged fill cannot trigger input',async()
   assert.equal(sent,0);
  }
 });
+test('a large order form can revalidate Next between edits without losing the selected window',async()=>{
+ const edits=['Company','Contact','Street','City','Region','Postcode','Notes'].map((name,i)=>({...fill,name,value:'entry '+i}));
+ for(const fault of [null,'sibling','replaced','overwritten','duplicate','unrelated','stopped']){
+  const sent=[],limits=[],cancel=new AbortController();
+  let count=0,checks=0;
+  const plan=executeVerified([...edits,step],{
+   async act(item,s){
+    assert.equal(item.token,s.name+limits.length,'each dispatch uses its latest token');
+    sent.push(s.name);
+   },
+   async read(){
+    const state=await readWindow(async(_,args)=>{
+     limits.push(args.max_elements);
+     const last=sent.length===edits.length;
+     if(last)checks++;
+     // Next briefly disables after Street. Notes appears one read before Next is ready.
+     const applied=last&&checks===1?sent.length-1:sent.length;
+     const fields=edits.map(({name,value},i)=>({...city(i<applied?value:''),label:name}));
+     const next={...button('Next'),enabled:sent.at(-1)!=='Street'&&(!last||checks>=3)};
+     const help=button('Help');
+     const elements=[...fields,next,help,...Array(1200-fields.length-2).fill({role:'Text',label:'Line'})];
+     if(last){
+      if(fault==='replaced')next.frame='different';
+      if(fault==='overwritten')fields[0].value='';
+      if(fault==='duplicate')elements.push(next);
+      if(fault==='unrelated')help.enabled=false;
+      if(fault==='stopped')cancel.abort(Error('stopped'));
+     }
+     if(sent.at(-1)==='Next')elements.push(button('Ready'));
+     const slice=elements.slice(0,args.max_elements).map((el,i)=>({...el,element_index:i,element_token:el.label+limits.length}));
+     return {...raw(slice),window_id:last&&fault==='sibling'?10:'9',truncated:slice.length<elements.length};
+    },target,count);
+    count=state.elements.length;
+    return view(state);
+   }
+  },cancel.signal);
+  if(!fault){
+   assert.equal((await plan).verified,8);
+   assert.equal(checks,3);
+   assert.deepEqual(sent,[...edits.map(s=>s.name),'Next']);
+  }else{
+   await assert.rejects(plan,/6 verified\. Step 7 effect uncertain/);
+   assert.deepEqual(sent,edits.map(s=>s.name));
+   assert.equal(checks,1);
+  }
+  assert.equal(limits[0],500);
+  assert.ok(limits.slice(1).every(limit=>limit===1500));
+ }
+});
 test('a known large window needs one complete read on each verification',async()=>{
  const calls=[];
  const state=await readWindow(async(_,args)=>{
@@ -64,6 +113,32 @@ test('a known large window needs one complete read on each verification',async()
  },target,900);
  assert.deepEqual(calls,[1500]);
  assert.equal(state.truncated,false);
+});
+test('a slow initial snapshot gets one fresh check, never another click',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ for(const scenario of ['late','missing','changed','stop']){
+  const cancel=new AbortController();
+  let sent=0,reads=0;
+  const plan=executeVerified([step],{
+   async act(){sent++},
+   async read(){
+    const data=raw([button('Next')]);
+    if(sent){
+     now+=1600;
+     reads++;
+     if(scenario==='late'&&reads===2)data.elements.push(button('Ready'));
+     if(scenario==='changed')data.window_id++;
+     if(scenario==='stop')cancel.abort(Error('stopped'));
+    }
+    return view(data);
+   }
+  },cancel.signal);
+  if(scenario==='late')assert.equal((await plan).verified,1);
+  else await assert.rejects(plan,/effect uncertain/);
+  assert.equal(sent,1);
+  assert.equal(reads,['changed','stop'].includes(scenario)?1:2);
+ }
 });
 test('window reads accept only the same canonical HWND across partial and full reads',async()=>{
  for(const id of [9,'9','09','9.0','0x9','9 ',10,null]){

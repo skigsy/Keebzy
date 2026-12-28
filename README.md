@@ -18,7 +18,7 @@
 
 > Set up https://github.com/skigsy/Keebzy for me. Verify it works in this chat and use it for browser and desktop tasks.
 
-Windows x64 · Chrome 116+ for browser control · Local MCP or terminal access · [Windows download 0.5.17](docs/setup.md#requirements) · Source 0.5.18
+Windows x64 · Chrome 116+ for browser control · Local MCP or terminal access · [Windows download 0.5.17](docs/setup.md#requirements) · Source 0.5.19
 
 <a id="features"></a>
 <a id="compare"></a>

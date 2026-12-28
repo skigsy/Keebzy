@@ -52,8 +52,8 @@ function evidence(item){
  const {role,name,checked,selected,expanded,disabled}=item;
  return {role,name,checked,selected,expanded,disabled,value:item.readable?item.value:undefined};
 }
-// The value and the final button can update in either order. Compare the
-// whole form with just those two changes projected onto the original read.
+// Validation can disable and re-enable the same button after each edit.
+// Only the requested value and that button's readiness may change.
 function checkFill(before,target,step,click,lastFill){
  const originalButton=click&&find(before,click);
  return state=>{
@@ -62,7 +62,7 @@ function checkFill(before,target,step,click,lastFill){
   const button=click&&find(state,click);
   const expected=before.items.map(item=>{
    if(item===target&&applied)return {...item,value:step.value};
-   if(item===originalButton&&!button.disabled)return {...item,disabled:false};
+   if(item===originalButton)return {...item,disabled:button.disabled};
    return item;
   });
   if(signature({...before,items:expected})!==signature(state))throw Error('Unexpected form change.');
@@ -102,9 +102,10 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
     uncertain=true;
     await io.act(target,s);
     check();
-    // Repeat observations, never input.
+    // A slow first snapshot can span the whole polling window. Give it
+    // one fresh observation if the expected change is still pending.
     const deadline=performance.now()+1500;
-    for(;;){
+    for(let reads=1;;reads++){
      state=await io.read(s.expect);
      check();
      if(state.identity!==initial)throw Error('Document or window changed.');
@@ -115,8 +116,9 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
       if(found.length>1)throw Error('Ambiguous result.');
       if(found.length&&!(found[0].role==='Button'&&found[0].disabled))break;
      }
-     if(performance.now()>=deadline)throw Error('Expected result unavailable.');
-     await delay(75,undefined,{signal});
+     const remaining=deadline-performance.now();
+     if(remaining<=0&&reads>1)throw Error('Expected result unavailable.');
+     if(remaining>0)await delay(Math.min(75,remaining),undefined,{signal});
     }
    }
    if(s.action==='fill')edits.push(s);
