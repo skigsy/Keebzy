@@ -5,6 +5,66 @@ const target={pid:8,window_id:9};
 const raw=(elements=[])=>({...target,snapshot_id:'s',elements_complete:true,window_title:'Work',app_name:'app',elements});
 const button=label=>({role:'Button',label,enabled:true});
 const step={action:'click',role:'Button',name:'Next',expect:{role:'Button',name:'Ready'}};
+const fill={action:'fill',role:'Edit',name:'City',value:'Paris'};
+const city=value=>({role:'Edit',label:'City',enabled:true,is_password:false,value});
+test('a fill without a click waits for the value without resending it',async()=>{
+ let reads=0,sent=0;
+ const result=await executeVerified([fill],{
+  async act(){sent++},
+  async read(){return view(raw([city(++reads===3?'Paris':'')]))}
+ });
+ assert.deepEqual([result.verified,reads,sent],[1,3,1]);
+});
+test('one edit can enable the observed final button, even after a delayed readback',async()=>{
+ for(const scenario of ['immediate','late','button first','replaced','unrelated','duplicate','wrong value','cancelled']){
+  let reads=0;
+  const sent=[],cancel=new AbortController();
+  const result=executeVerified([fill,step],{
+   async act(target,s){sent.push([s.action,target.token])},
+   async read(){
+    const edited=sent.length>0;
+    if(edited)reads++;
+    const enabled=edited&&(scenario!=='late'||reads>=3);
+    const value=edited&&(!['late','button first'].includes(scenario)||reads>=2)?(scenario==='wrong value'?'London':'Paris'):'';
+    const next={...button('Next'),enabled,element_index:edited&&scenario==='replaced'?7:2,element_token:'next'+reads};
+    const fields=[{...city(value),element_token:'city'},next,button('Help')];
+    if(edited&&scenario==='unrelated')fields[2].enabled=false;
+    if(edited&&scenario==='duplicate')fields.push(next);
+    if(edited&&scenario==='cancelled')cancel.abort(Error('stopped'));
+    if(sent.length===2)fields.push(button('Ready'));
+    return view(raw(fields));
+   }
+  },cancel.signal);
+  const expected={immediate:'next1',late:'next3','button first':'next2'}[scenario];
+  if(expected){
+   assert.equal((await result).verified,2);
+   assert.deepEqual(sent,[['fill','city'],['click',expected]]);
+  }else{
+   await assert.rejects(result);
+   assert.deepEqual(sent,[['fill','city']]);
+   assert.equal(reads,1);
+  }
+ }
+});
+test('a disabled button alone or an unchanged fill cannot trigger input',async()=>{
+ for(const steps of [[step],[fill,step]]){
+  let sent=0;
+  await assert.rejects(executeVerified(steps,{
+   async read(){return view(raw([city('Paris'),{...button('Next'),enabled:false}]))},
+   async act(){sent++}
+  }),/disabled/i);
+  assert.equal(sent,0);
+ }
+});
+test('a known large window needs one complete read on each verification',async()=>{
+ const calls=[];
+ const state=await readWindow(async(_,args)=>{
+  calls.push(args.max_elements);
+  return {...raw(),truncated:args.max_elements<900};
+ },target,900);
+ assert.deepEqual(calls,[1500]);
+ assert.equal(state.truncated,false);
+});
 test('window reads accept only the same canonical HWND across partial and full reads',async()=>{
  for(const id of [9,'9','09','9.0','0x9','9 ',10,null]){
   for(const partial of [false,true]){

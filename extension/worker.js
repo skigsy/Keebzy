@@ -1282,25 +1282,19 @@ const methods = {
       current(call);
       const tab=await target(pageId,call);
       if(tab.url!==initial.url||tab.windowId!==initial.windowId||tab.pendingUrl)throw fail('target_changed');
-      let view=await measure(call,'snapshot',()=>page(pageId,{kind:'snapshot',waitingForControl:!!control,limit:300,textLimit:20000}));
+      const view=await measure(call,'snapshot',()=>page(pageId,{
+        kind:'snapshot',waitControl:control,controlRole:role,waitText:text,limit:300,textLimit:20000
+      }));
       current(call);
-      // A paginated list cannot establish uniqueness, even for a match on
-      // the first page. Search the bounded inventory with wait's exact case.
-      if(control&&view.controlsTruncated){
-        view=await measure(call,'snapshot',()=>page(pageId,{kind:'snapshot',waitControl:control,controlRole:role}));
-        current(call);
-      }
       const now=await target(pageId,call);
       current(call);
       if(now.url!==initial.url||now.windowId!==initial.windowId||now.pendingUrl||view.route!==initial.url)
         throw fail('target_changed');
       if(view.match==='ambiguous')throw fail('ambiguous_target');
       if(view.match==='incomplete')throw fail('incomplete_observation','Cannot verify a unique control in this document.');
-      catalogView(view,call.session,pageId);
-      if(!view.match)await reconcile(call,pageId);
-      const hits=control?view.controls.filter(c=>c.name===control&&(!role||c.role===role)):[];
-      if(hits.length>1)throw fail('ambiguous_target');
-      if(text?view.text.includes(text):hits.length===1&&!hits[0].disabled&&!view.controlsTruncated){
+      if(view.controls){
+        catalogView(view,call.session,pageId);
+        if(!view.match)await reconcile(call,pageId);
         call.session.snapshots.set(pageId,remember(view));
         return {...await info(now,call.session),...view};
       }
@@ -2489,10 +2483,67 @@ function pageAction(a) {
         }
       }
     }
-    if(a.waitingForControl&&(incomplete||scopes.length>=200))
+    if(a.waitControl&&(incomplete||scopes.length>=200))
       return {match:'incomplete',route:location.href};
     const offset = Math.max(0, Number(a.offset) || 0);
     const limit = Math.max(1, Math.min(300, Number(a.limit) || 300));
+
+    // Resolve the wait in the same document as the returned controls. Avoid
+    // building witnesses and action inventories on every unsuccessful poll.
+    const query = a.controlQuery?.trim().toLowerCase();
+    const requiredRole = a.controlRole?.trim().toLowerCase();
+    const candidates=[];
+    let index=0, more=false, inspected=0, hit;
+    outer: for (const scope of scopes) {
+      let matches;
+      try { matches = scope.querySelectorAll(selector); } catch { incomplete = true; continue; }
+      for (const el of matches) {
+        if (++inspected > 4000 && (query || (a.waitControl && more))) { incomplete=true; break outer; }
+        if (!visible(el)) continue;
+        if (a.waitControl && (!a.controlRole || role(el)===a.controlRole) && label(el)===a.waitControl) {
+          if (hit) return {match:'ambiguous',route:location.href};
+          hit=el;
+        }
+        if (query) {
+          if (requiredRole && role(el).toLowerCase() !== requiredRole) continue;
+          const name = label(el).toLowerCase();
+          if (a.controlExact ? name !== query : !name.includes(query)) continue;
+          if (candidates.length) { more = true; break outer; }
+        }
+        if (index++ < offset) continue;
+        if (candidates.length < limit) candidates.push(el);
+        else {
+          more=true;
+          if (!a.waitControl) break outer;
+        }
+      }
+    }
+    if (a.waitControl) {
+      if (incomplete || (more && inspected>4000)) return {match:'incomplete',route:location.href};
+      if (!hit || disabled(hit)) return {match:'missing',route:location.href};
+    }
+    // Keep a full small-page observation. On a paginated page only the
+    // unique match is useful, even when it was on the first page.
+    const single = a.waitControl && more;
+    let textOffset = Math.max(0, Number(a.textOffset) || 0);
+    const textLimit = Math.max(100, Math.min(20000, Number(a.textLimit) || 6000));
+    const wanted = a.waitText ? 200000 : textOffset + textLimit + 1;
+    let combined = '';
+    if (!query && !single) for (const scope of scopes) {
+      const root = scope === document ? document.body : (scope.body || scope.documentElement || scope);
+      if (!root) continue;
+      try { combined += (combined ? '\n' : '') + safeText(root, wanted); } catch {}
+      if (combined.length > wanted) break;
+    }
+    const searchClipped=!!a.waitText && combined.length>wanted;
+    if (searchClipped) combined=combined.slice(0,wanted);
+    const text = combined.replace(/\s+/g, ' ').trim();
+    if (a.waitText) {
+      const start=text.indexOf(a.waitText);
+      if (start<0) return {match:'missing',route:location.href};
+      // A late match needs context without sending the entire document.
+      if (start+a.waitText.length>textLimit) textOffset=start-Math.floor(textLimit/2);
+    }
 
     const controls = [], inventory=[], hints=[];
     const active=deep();
@@ -2508,85 +2559,54 @@ function pageAction(a) {
         hints.push({kind:'generic',focused:active===node,bounds:[x,y,width,height]});
       }
     }
-    const query = a.waitControl || a.controlQuery?.trim().toLowerCase();
-    const requiredRole = a.waitControl ? a.controlRole : a.controlRole?.trim().toLowerCase();
-    let index = 0, more = false, inspected = 0;
-    outer: for (const scope of scopes) {
-      let matches = [];
-      try { matches = scope.querySelectorAll(selector); } catch { incomplete = true; continue; }
-      for (const el of matches) {
-        if (query && ++inspected > 4000) { incomplete = true; break outer; }
-        if (!visible(el)) continue;
-        if (query) {
-          if (requiredRole && (a.waitControl ? role(el) : role(el).toLowerCase()) !== requiredRole) continue;
-          const name = a.waitControl ? label(el) : label(el).toLowerCase();
-          if ((a.waitControl || a.controlExact) ? name !== query : !name.includes(query)) continue;
-          if (controls.length) { more = true; break outer; }
-        }
-        if (index >= offset && controls.length >= limit) { more = true; break outer; }
-        if (index >= offset) {
-          const uid=issued(el);
-          const control = { uid, role: role(el), name: label(el) };
+    for (const el of single ? [hit] : candidates) {
+      const uid=issued(el);
+      const control = { uid, role: role(el), name: label(el) };
 
-          if(el.localName==='canvas'&&control.role==='canvas'&&el.getRootNode()===document){
-            const r=el.getBoundingClientRect();
-            control.bounds=[r.x,r.y,r.width,r.height];
-          }
-          if(active===el)control.focused=true;
-          const enabled=!disabled(el);
-          const prior=witnesses.get(el),target=clickIdentity(el);
-          const revision=matchesClick(prior,el,target)?prior.revision:(S.revision=(S.revision||0)+1);
-          control.revision=revision;
-          witnesses.set(el,{root:el.getRootNode(),enabled,revision,...target});
-          if(!enabled)control.disabled=true;
-          if(el.hasAttribute('aria-expanded'))control.expanded=el.getAttribute('aria-expanded')==='true';
-          if(el.hasAttribute('aria-selected'))control.selected=el.getAttribute('aria-selected')==='true';
-          const owner=el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
-          const popup=owner&&el.getRootNode().getElementById(owner);
-          if(popup && popup.matches('[role=listbox],[role=menu],[role=tree],[role=grid]'))control.popup=issued(popup);
-          const parent=el.closest('[role=listbox],[role=menu],[role=tree],[role=grid]');
-          if(parent && parent!==el)control.parent=issued(parent);
-
-          if (el instanceof view(el).HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) control.checked = el.checked;
-          else if (el instanceof view(el).HTMLSelectElement) control.value = hidden(el) ? '(hidden)' : clean(el.selectedOptions[0]?.label);
-          else if (el.matches('input,textarea')) control.value = hidden(el) ? (el.value ? '(hidden)' : '') : clean(el.value);
-          if (payment(el)) control.sensitive = 'payment';
-          else if (secret(el)) control.sensitive = 'private';
-          if (!a.verified && el.matches(buttons)) {
-            const subject=subjectFor(el);
-            if (subject) {
-              inventory.push({uid,...subject});
-              if (subject.name) control.item=subject.name;
-              if (subject.operation==='send' && subject.destination) control.destination=subject.destination;
-            }
-          }
-          controls.push(control);
-        }
-        index++;
+      if(el.localName==='canvas'&&control.role==='canvas'&&el.getRootNode()===document){
+        const r=el.getBoundingClientRect();
+        control.bounds=[r.x,r.y,r.width,r.height];
       }
+      if(active===el)control.focused=true;
+      const enabled=!disabled(el);
+      const prior=witnesses.get(el),target=clickIdentity(el);
+      const revision=matchesClick(prior,el,target)?prior.revision:(S.revision=(S.revision||0)+1);
+      control.revision=revision;
+      witnesses.set(el,{root:el.getRootNode(),enabled,revision,...target});
+      if(!enabled)control.disabled=true;
+      if(el.hasAttribute('aria-expanded'))control.expanded=el.getAttribute('aria-expanded')==='true';
+      if(el.hasAttribute('aria-selected'))control.selected=el.getAttribute('aria-selected')==='true';
+      const owner=el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+      const popup=owner&&el.getRootNode().getElementById(owner);
+      if(popup && popup.matches('[role=listbox],[role=menu],[role=tree],[role=grid]'))control.popup=issued(popup);
+      const parent=el.closest('[role=listbox],[role=menu],[role=tree],[role=grid]');
+      if(parent && parent!==el)control.parent=issued(parent);
+
+      if (el instanceof view(el).HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) control.checked = el.checked;
+      else if (el instanceof view(el).HTMLSelectElement) control.value = hidden(el) ? '(hidden)' : clean(el.selectedOptions[0]?.label);
+      else if (el.matches('input,textarea')) control.value = hidden(el) ? (el.value ? '(hidden)' : '') : clean(el.value);
+      if (payment(el)) control.sensitive = 'payment';
+      else if (secret(el)) control.sensitive = 'private';
+      if (!a.verified && el.matches(buttons)) {
+        const subject=subjectFor(el);
+        if (subject) {
+          inventory.push({uid,...subject});
+          if (subject.name) control.item=subject.name;
+          if (subject.operation==='send' && subject.destination) control.destination=subject.destination;
+        }
+      }
+      controls.push(control);
     }
-    if(a.waitingForControl&&incomplete)return {match:'incomplete',route:location.href};
-    if (query) {
-      const match = more ? 'ambiguous' : incomplete || scopes.length >= 200 ? 'incomplete' :
+    if (query || single) {
+      const match = query && more ? 'ambiguous' : incomplete || scopes.length >= 200 ? 'incomplete' :
         controls.length ? 'unique' : 'missing';
       const unique = match === 'unique';
       return { focus,hints,match, ...(!unique?{next:'Refresh the full snapshot before acting or requesting handoff. Previous controls are stale.'}:{}), controls: unique ? controls : [], inventory: unique ? inventory : [],
         partial: true, route: location.href, context: contextFor(document.body || document.documentElement) };
     }
-    const textOffset = Math.max(0, Number(a.textOffset) || 0);
-    const textLimit = Math.max(100, Math.min(20000, Number(a.textLimit) || 6000));
-    const wanted = textOffset + textLimit + 1;
-    let combined = '';
-    for (const scope of scopes) {
-      const root = scope === document ? document.body : (scope.body || scope.documentElement || scope);
-      if (!root) continue;
-      try { combined += (combined ? '\n' : '') + safeText(root, wanted); } catch {}
-      if (combined.length > wanted) break;
-    }
     const lines=a.verified ? combined.split(/\r?\n/).map(s=>s.trim()).filter(Boolean) : null;
-    const text = combined.replace(/\s+/g, ' ').trim();
     const slice = text.slice(textOffset, textOffset + textLimit);
-    const textTruncated = text.length > textOffset + textLimit;
+    const textTruncated = searchClipped || text.length > textOffset + textLimit;
     const context=contextFor(document.body || document.documentElement);
     const proofs=[],notices=[];
     if (!a.verified) for (const el of document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]')) {
@@ -2612,7 +2632,13 @@ function pageAction(a) {
         operation:archived?'archive':'delete',destination:clean(archived?.dataset.archive)});
     }
     const partial=!!offset || more || incomplete || !!document.querySelector('[aria-busy=true],a[rel=next],[aria-label="Next page"]:not([disabled]),[aria-rowcount],[data-virtualized=true],[role=searchbox]:not(:placeholder-shown),input[type=search]:not(:placeholder-shown)');
-    return { ...(a.verified?{}:{inventory,context,partial,proofs,total,notices,route:location.href}), ...(a.verified?{doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated}:{}),focus,hints,...(!a.verified?{incomplete:incomplete||scopes.length>=200}:{}),text: slice, textTruncated, nextTextOffset: textTruncated ? textOffset + textLimit : null, controls, controlsTruncated: more, nextOffset: more ? offset + controls.length : null };
+    return {
+      ...(a.verified ? {doc:S.doc,lines,incomplete:incomplete||scopes.length>=200||textTruncated} :
+        {inventory,context,partial,proofs,total,notices,route:location.href,incomplete:incomplete||scopes.length>=200}),
+      focus,hints,...(a.waitText&&textOffset?{textOffset}:{}),
+      text:slice, textTruncated, nextTextOffset:textTruncated ? textOffset + slice.length : null,
+      controls, controlsTruncated:more, nextOffset:more ? offset + controls.length : null
+    };
   }
 
   function obstruction(t) {

@@ -37,6 +37,16 @@ const LOST_CONTROL: &str = "control_offline: Keebzy lost contact with the contro
 const CANCELLED: &str = "request_cancelled";
 const OWNER_DECLINED: &str = "The owner declined this action. Nothing was sent. Do not retry it.";
 
+fn control_error(control: state::Control) -> Option<&'static str> {
+    control
+        .stopped
+        .then_some(if control.changed_ms == u64::MAX {
+            CONTROL_OFFLINE
+        } else {
+            STOPPED
+        })
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
 }
@@ -345,33 +355,31 @@ pub fn browser_info(root: &Root) -> io::Result<Value> {
 }
 
 impl Bridge {
-    /// On a clean restart the old host removes the rendezvous before the new
-    /// one publishes it. Only a reconnecting read waits through that gap.
-    fn connect(
-        root: &Root,
-        reconnect_read: bool,
-        mut cancelled: impl FnMut() -> bool,
-    ) -> io::Result<Self> {
+    /// A new client can arrive between the old host exiting and the paired
+    /// profile publishing its replacement, even on the very first read.
+    fn connect(root: &Root, read: bool, mut cancelled: impl FnMut() -> bool) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_millis(2000);
         loop {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let stale = root.state("bridge.json").exists();
             let error = match Self::connect_once(root) {
                 Ok(bridge) => return Ok(bridge),
                 Err(error) => error,
             };
             let retry = match error.kind() {
-                io::ErrorKind::NotFound => reconnect_read,
+                io::ErrorKind::NotFound => read && matches!(root.paired(), Ok(Some(_))),
                 io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::TimedOut
-                | io::ErrorKind::WouldBlock
-                | io::ErrorKind::UnexpectedEof => stale,
+                | io::ErrorKind::WouldBlock => true,
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof => read,
                 _ => false,
             };
             let delay = Duration::from_millis(80);
-            if !retry || Instant::now() + delay > deadline {
+            if !retry || Instant::now() + delay > deadline || root.control().stopped {
                 return Err(error);
             }
             thread::sleep(delay);
@@ -456,8 +464,8 @@ impl Bridge {
         if cancel.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
         }
-        let line = command.to_string();
-        if line.len() > 900_000 {
+        let mut line = command.to_string();
+        if line.len() > host::MAX_COMMAND {
             return Err(
                 "request_too_large: argument data exceeds the browser message limit. Nothing sent."
                     .into(),
@@ -468,7 +476,8 @@ impl Bridge {
             Some("pages" | "wait" | "snapshot" | "screenshot" | "status")
         );
         let disconnected = if read { READ_LOST } else { UNCERTAIN };
-        if writeln!(self.writer, "{line}").is_err() {
+        line.push('\n');
+        if self.writer.write_all(line.as_bytes()).is_err() {
             return Err(disconnected.into());
         }
         let mut deadline = Instant::now() + wait;
@@ -570,6 +579,7 @@ struct Server {
     root: Root,
     closed: Arc<AtomicBool>,
     routes: Vec<String>,
+    definitions: Arc<[Value]>,
     client: Option<String>,
     bridge: Option<Bridge>,
     /// Control epoch of the last successful observation. Writes require the
@@ -597,6 +607,9 @@ impl Server {
             .clone()
             .unwrap_or_else(|| state::DEFAULT_LABEL.into())
     }
+    fn definition(&self, name: &str) -> Option<&Value> {
+        self.definitions.iter().find(|tool| tool["name"] == name)
+    }
 
     fn call(&mut self, name: &str, args: &Value, cancel: &AtomicBool) -> Result<Value, String> {
         if self.closed.load(Ordering::Acquire) {
@@ -606,8 +619,7 @@ impl Server {
             return Err(CANCELLED.into());
         }
         self.transfer = None;
-        let definitions = installed_tools(&self.routes, self.desk.is_some());
-        let Some(definition) = definitions.iter().find(|t| t["name"] == name) else {
+        let Some(definition) = self.definition(name) else {
             return Err(format!("Unknown tool {name}."));
         };
         if let Err(detail) = validate_args(args, &definition["inputSchema"]) {
@@ -680,14 +692,9 @@ impl Server {
             );
         }
         let control = self.root.control();
-        if control.stopped {
+        if let Some(reason) = control_error(control) {
             self.desktop = None;
-            return Err(if control.changed_ms == u64::MAX {
-                CONTROL_OFFLINE
-            } else {
-                STOPPED
-            }
-            .into());
+            return Err(reason.into());
         }
         if name == "run_verified" {
             let native = args.get("window").is_some();
@@ -857,12 +864,10 @@ impl Server {
         // A read may be repeated once on a fresh connection. A write never is.
         let mut result = Err(UNCERTAIN.to_string());
         let cancelled = || cancel.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire);
-        for attempt in 0..if observe { 2 } else { 1 } {
+        for _ in 0..if observe { 2 } else { 1 } {
             if cancelled() {
                 return Err(CANCELLED.into());
             }
-            let reconnect_read =
-                observe && (attempt > 0 || self.bridge.is_some() || self.observed_epoch.is_some());
             if self.bridge.as_ref().is_some_and(|b| !b.alive()) {
                 self.bridge = None;
                 // Reconnecting creates a new peer, without the former peer's
@@ -874,12 +879,14 @@ impl Server {
                 }
             }
             if self.bridge.is_none() {
-                let connection = Bridge::connect(&self.root, reconnect_read, cancelled);
+                let connection = Bridge::connect(&self.root, observe, cancelled);
                 if cancelled() {
                     return Err(CANCELLED.into());
                 }
                 self.bridge = Some(connection.map_err(|error| {
-                    if error.kind() == io::ErrorKind::QuotaExceeded {
+                    if let Some(reason) = control_error(self.root.control()) {
+                        reason.to_owned()
+                    } else if error.kind() == io::ErrorKind::QuotaExceeded {
                         "client_limit: All Keebzy connections are in use. No action was sent."
                             .to_owned()
                     } else if matches!(
@@ -1087,7 +1094,9 @@ impl Server {
                 if !check() || control.stopped || control.changed_ms != epoch {
                     return Ok(partial("control_changed", true));
                 }
-                if read["window"] != *window || read["truncated"] != false {
+                // A successful action may have missed its optional immediate
+                // view. Poll the same window below, never repeat the action.
+                if !read.is_null() && (read["window"] != *window || read["truncated"] != false) {
                     return Ok(partial("no_complete_readback", true));
                 }
                 let elements = read["elements"]
@@ -1182,7 +1191,7 @@ impl Server {
                         .unwrap_or_default(),
                     None => crate::policy::selected(&self.root, &self.desk_client),
                 };
-                json!({"tools":installed_tools(&self.routes,self.desk.is_some()),"_meta":{"keebzy.dev/mode":selected["mode"],"keebzy.dev/source":selected["modeSource"]}})
+                json!({"tools":self.definitions.as_ref(),"_meta":{"keebzy.dev/mode":selected["mode"],"keebzy.dev/source":selected["modeSource"]}})
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
@@ -1222,10 +1231,7 @@ impl Server {
                 }
                 let elapsed = started.elapsed();
                 // Restrict names to our own inventory. Clients may send arbitrary strings.
-                if installed_tools(&self.routes, self.desk.is_some())
-                    .iter()
-                    .any(|t| t["name"] == name)
-                {
+                if self.definition(name).is_some() {
                     let label = self.label();
                     self.metrics.record(
                         &self.root,
@@ -1373,16 +1379,18 @@ fn reject(id: &Value, text: &str) -> io::Result<()> {
 
 pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
     let _guard = state::installation_guard(&root.0, false)?;
-    let routes = root
-        .config()
-        .ok()
-        .and_then(|c| c["routes"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
+    let config = root.config()?;
+    let routes: Vec<String> = config["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|r| r.as_str().map(str::to_owned))
         .collect();
-    let desk = crate::authority::Desk::configured(&root.config()?)?;
+    let desk = crate::authority::Desk::configured(&config)?;
     let mut transport = Server {
+        // Routes and schemas are fixed for this process. Each call still
+        // checks its own live mode, controller and access.
+        definitions: installed_tools(&routes, desk.is_some()).into(),
         mode: Value::Null,
         transfer: None,
         desk,
@@ -1407,7 +1415,6 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
         metrics: Default::default(),
         board: None,
     };
-    let config = transport.root.config()?;
     let board = (transport.desk.is_none() && config["profile"] != "managed").then(|| {
         Arc::new(crate::activity::Board::new(
             &transport.root,
@@ -1525,6 +1532,7 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
                     fresh_browser: false,
                     root: transport.root.clone(),
                     routes: transport.routes.clone(),
+                    definitions: transport.definitions.clone(),
                     client: if key.is_empty() {
                         None
                     } else {
@@ -1611,21 +1619,34 @@ mod bridge_tests {
     }
 
     #[test]
-    fn missing_rendezvous_only_waits_on_reconnecting_reads() {
+    fn missing_rendezvous_only_waits_on_paired_reads() {
         let root = Root(std::env::temp_dir().join(state::random_hex(16)));
-        for (reconnect_read, expected) in [
-            (false, io::ErrorKind::NotFound),
-            (true, io::ErrorKind::Interrupted),
+        fs::create_dir_all(root.state("")).unwrap();
+        for (paired, read, expected) in [
+            (false, true, io::ErrorKind::NotFound),
+            (true, false, io::ErrorKind::NotFound),
+            (true, true, io::ErrorKind::Interrupted),
         ] {
+            if paired {
+                root.pair(&state::random_hex(32), true).unwrap();
+            }
             // Cancel before the second attempt. No wall-clock assertion or live host.
             let mut attempts = 0;
-            let result = Bridge::connect(&root, reconnect_read, || {
+            let result = Bridge::connect(&root, read, || {
                 attempts += 1;
                 attempts > 1
             });
             assert_eq!(result.err().unwrap().kind(), expected);
         }
-        fs::create_dir_all(root.state("")).unwrap();
+        root.set_control(true, "test").unwrap();
+        let mut attempts = 0;
+        let stopped = Bridge::connect(&root, true, || {
+            attempts += 1;
+            attempts > 1
+        });
+        assert_eq!(stopped.err().unwrap().kind(), io::ErrorKind::NotFound);
+        assert_eq!(control_error(root.control()), Some(STOPPED));
+        root.set_control(false, "test").unwrap();
         fs::write(root.state("bridge.json"), "{}").unwrap();
         let mut probes = 0;
         let invalid = Bridge::connect(&root, true, || {
@@ -1638,17 +1659,17 @@ mod bridge_tests {
     }
 
     #[test]
-    fn authenticated_reply_after_handshake_timeout() {
+    fn paired_read_survives_late_publication_disconnect_and_slow_reply() {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let root = Root(std::env::temp_dir().join(state::random_hex(16)));
         let key = state::random_hex(32);
         fs::create_dir_all(root.state("")).unwrap();
-        fs::write(
-            root.state("bridge.json"),
-            json!({"key":key,"port":socket.local_addr().unwrap().port()}).to_string(),
-        )
-        .unwrap();
+        root.pair(&state::random_hex(32), true).unwrap();
+        let address = json!({"key":key,"port":socket.local_addr().unwrap().port()}).to_string();
         let host = thread::spawn(move || {
+            // The first host exits before its handshake. Its replacement
+            // must complete authentication before receiving any command.
+            drop(socket.accept().unwrap());
             let (mut stream, _) = socket.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let challenge = state::random_hex(32);
@@ -1670,7 +1691,15 @@ mod bridge_tests {
             thread::sleep(Duration::from_millis(5350));
             let _ = writeln!(stream, "{}", json!({"id":"slow","result":"done"}));
         });
-        let mut bridge = Bridge::connect_once(&root).unwrap();
+        let mut probes = 0;
+        let mut bridge = Bridge::connect(&root, true, || {
+            probes += 1;
+            if probes == 2 {
+                fs::write(root.state("bridge.json"), &address).unwrap();
+            }
+            false
+        })
+        .unwrap();
         let never = AtomicBool::new(false);
         let frame = bridge.call(
             &json!({"id":"frame","method":"screenshot"}),

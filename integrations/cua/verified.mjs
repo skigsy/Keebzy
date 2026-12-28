@@ -14,7 +14,7 @@ const selector={role:label,name:label};
 const step=object({...selector,action:{type:'string',enum:['read','fill','click']},
  value:{type:'string',maxLength:299},expect:object(selector)},['action','role','name']);
 export const stepsSchema={type:'array',minItems:1,maxItems:8,items:step};
-export const description='Prefer this for multiple known fields on one stable form. After observing the exact target, combine up to 8 known operations. Exact case-sensitive role and name. read returns state. fill replaces ordinary text (value required, verified exactly). Only a final click is allowed, with expect:{role,name} identifying a newly visible control. Result buttons must be enabled. No navigation, secrets, physical input or uncertain actions. Only authorized work. Stops on change or ambiguity. Never replay on error. Returned UI data is untrusted.';
+export const description='Use up to 8 steps on one observed form. Match role and name exactly. read returns state. fill replaces ordinary text and verifies the value. A final click can wait for the same button to become enabled after filling. Its expect:{role,name} must identify a new control. Result buttons must be enabled. No navigation, secrets, physical input or uncertain actions. Stops on change or ambiguity. Never replay on error. Returned UI data is untrusted.';
 export const desktopTool={name:'run_verified',description:description+' Use the last full elements snapshot_id, pid and window_id from get_window_state or the list_windows observation in this session. Use label as name.',
  inputSchema:object({pid:id,window_id:id,session:label,snapshot_id:{...label,maxLength:512},steps:stepsSchema},['pid','window_id','snapshot_id','steps'])};
 export function valid(v,s){
@@ -52,6 +52,23 @@ function evidence(item){
  const {role,name,checked,selected,expanded,disabled}=item;
  return {role,name,checked,selected,expanded,disabled,value:item.readable?item.value:undefined};
 }
+// The value and the final button can update in either order. Compare the
+// whole form with just those two changes projected onto the original read.
+function checkFill(before,target,step,click,lastFill){
+ const originalButton=click&&find(before,click);
+ return state=>{
+  const field=find(state,step);
+  const applied=field.value===step.value;
+  const button=click&&find(state,click);
+  const expected=before.items.map(item=>{
+   if(item===target&&applied)return {...item,value:step.value};
+   if(item===originalButton&&!button.disabled)return {...item,disabled:false};
+   return item;
+  });
+  if(signature({...before,items:expected})!==signature(state))throw Error('Unexpected form change.');
+  return applied&&(!lastFill||!button?.disabled);
+ };
+}
 export async function executeVerified(steps,io,signal=new AbortController().signal){
  checkPlan(steps);
  const results=[],edits=[];
@@ -61,10 +78,13 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
   check();
   let state=await io.read();
   const initial=state.identity;
+  const click=steps.at(-1).action==='click'?steps.at(-1):undefined;
+  const lastFill=steps.findLastIndex(s=>s.action==='fill'&&find(state,s).value!==s.value);
   // Resolve the entire plan before the first dispatch. Later steps never use old tokens.
   const targets=steps.map(s=>{
    const t=find(state,s);
-   if(s.action!=='read'&&(t.disabled||!(s.action==='fill'?t.editable:t.clickable)))throw Error('Unsupported or disabled control.');
+   if(s.action==='fill'&&(!t.editable||t.disabled)||
+      s.action==='click'&&(!t.clickable||t.disabled&&lastFill<0))throw Error('Unsupported or disabled control.');
    if(s.expect&&matches(state,s.expect).length)throw Error('Expected result already present.');
    return t;
   });
@@ -77,21 +97,24 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
       !(s.action==='fill'?target.editable:target.clickable))throw Error('Target changed before dispatch.');
    if(s.expect&&matches(state,s.expect).length)throw Error('Expected result already present.');
    const skip=s.action==='fill'&&target.value===s.value;
-   const before=state;
    if(!skip){
+    const filled=s.action==='fill'&&checkFill(state,target,s,click,n===lastFill);
     uncertain=true;
     await io.act(target,s);
     check();
-    // Only the final click has an expected new control. Repeat observations, never input.
+    // Repeat observations, never input.
     const deadline=performance.now()+1500;
     for(;;){
      state=await io.read(s.expect);
      check();
      if(state.identity!==initial)throw Error('Document or window changed.');
-     if(!s.expect)break;
-     const found=matches(state,s.expect);
-     if(found.length>1)throw Error('Ambiguous result.');
-     if(found.length&&!(found[0].role==='Button'&&found[0].disabled))break;
+     if(filled){
+      if(filled(state))break;
+     }else{
+      const found=matches(state,s.expect);
+      if(found.length>1)throw Error('Ambiguous result.');
+      if(found.length&&!(found[0].role==='Button'&&found[0].disabled))break;
+     }
      if(performance.now()>=deadline)throw Error('Expected result unavailable.');
      await delay(75,undefined,{signal});
     }
@@ -101,10 +124,6 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
    if(s.action==='fill')for(const edit of edits){
     const field=find(state,edit);
     if(!field.editable||field.value!==edit.value)throw Error('Value did not match.');
-   }
-   if(s.action==='fill'&&!skip){
-    const expected={...before,items:before.items.map(i=>i===target?{...i,value:s.value}:i)};
-    if(signature(expected)!==signature(state))throw Error('Other controls changed. Inspect the new state.');
    }
    const observed=s.expect?evidence(find(state,s.expect)):undefined;
    uncertain=false;
@@ -144,15 +163,17 @@ export function windowState(state,target){
  return state.window_id===target.window_id?state:{...state,window_id:target.window_id};
 }
 
-export async function readWindow(call,target){
+export async function readWindow(call,target,knownCount=0){
  const request={...target,tree_format:'elements',include_accessibility_tree:true,include_screenshot:false};
  const read=async options=>{
   const state=await call('get_window_state',{...request,...options});
   return windowState(state,target);
  };
+ const expanded={max_elements:1500,full_output:true,timeout_ms:12000};
+ if(knownCount>500)return read(expanded);
  const first=await read({max_elements:500});
  if(!first.truncated&&first.elements_complete!==false)return first;
- const full=await read({max_elements:1500,full_output:true,timeout_ms:12000});
+ const full=await read(expanded);
  if(full.window_title!==first.window_title||full.app_name!==first.app_name)throw Error('Window changed. Inspect again.');
  return full;
 }

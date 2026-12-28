@@ -483,6 +483,10 @@ sealed class DesktopDriver {
         public int pid;
         public long born;
         public string title,fullTitle,app,denied;
+        public bool SameTarget(Window current){
+            return current!=null&&handle==current.handle&&pid==current.pid&&born==current.born&&
+                fullTitle==current.fullTitle&&app==current.app;
+        }
     }
     sealed class Target {
         public AutomationElement el;
@@ -600,9 +604,15 @@ sealed class DesktopDriver {
         Window old;
         if(!windows.TryGetValue(token,out old))throw new Exception("observe_windows_first");
         var w=Read(old.handle);
-        if(w==null||w.pid!=old.pid||w.born!=old.born||w.fullTitle!=old.fullTitle)throw new Exception(WindowChanged);
+        if(!old.SameTarget(w))throw new Exception(WindowChanged);
         if(w.denied!=null)throw new Exception(w.denied);
         return w;
+    }
+    Observation CurrentObservation(string key){
+        Observation obs;
+        if(!observations.TryGetValue(key,out obs)||obs.generation!=Generation()||DateTime.UtcNow.Ticks-obs.observed>TimeSpan.TicksPerMinute)
+            throw new Exception("stale_element");
+        return obs;
     }
     static string Arg(Map args,string key){return args.ContainsKey(key)?args[key] as string??"":"";}
     static System.Windows.Rect HandleBounds(IntPtr h){
@@ -645,14 +655,23 @@ sealed class DesktopDriver {
     public object Run(string op,Map args,long epoch){
         if(epoch!=version){windows.Clear();observations.Clear();version=epoch;}
         if(op=="list_windows"){
-            windows.Clear();observations.Clear();
+            // A list refresh is not a new control read. Keep the original
+            // tokens and expiry only for the same accessible windows.
+            var previous=windows.ToDictionary(pair=>pair.Value.handle);
+            windows.Clear();
+            var listed=new HashSet<IntPtr>();
             var items=new List<object>();
             EnumWindows((h,_)=>{
+                if(!listed.Add(h))return true;
                 var w=Read(h);if(w==null||w.app=="KeebzyDesktop")return true;
-                string token=Token();windows[token]=w;
+                KeyValuePair<string,Window> prior;
+                string token=w.denied==null&&previous.TryGetValue(h,out prior)&&prior.Value.denied==null&&
+                    prior.Value.SameTarget(w)?prior.Key:Token();
+                windows[token]=w;
                 items.Add(new {window=token,app=w.app,pid=w.pid,title=w.denied==null?w.title:null,denied=w.denied,foreground=GetForegroundWindow()==h});
                 return items.Count<200;
             },IntPtr.Zero);
+            foreach(var gone in observations.Keys.Where(k=>!windows.ContainsKey(k)).ToArray())observations.Remove(gone);
             return new {windows=items};
         }
         if(op=="clipboard_write"){
@@ -750,9 +769,7 @@ sealed class DesktopDriver {
         if(op=="press_key"){
             string keySpec=Arg(args,"key");
             var keys=ParseKeys(keySpec);
-            Observation pressObs;
-            if(!observations.TryGetValue(key,out pressObs)||pressObs.generation!=Generation())
-                throw new Exception("stale_element");
+            var pressObs=CurrentObservation(key);
             if(GetForegroundWindow()!=win.handle)
                 throw new Exception("foreground_required: Bring the window to the foreground with focus_window before sending keys. No input sent.");
             Action keyWindow=()=>{
@@ -778,9 +795,7 @@ sealed class DesktopDriver {
         if(op!="desktop_action")throw new Exception("unknown_tool");
         string action=Arg(args,"action"),value=Arg(args,"value");
         if(action!="invoke"&&action!="set_value"&&action!="click"&&action!="scroll")throw new Exception("unsupported_action");
-        Observation obs;
-        if(!observations.TryGetValue(key,out obs)||obs.generation!=Generation()||DateTime.UtcNow.Ticks-obs.observed>TimeSpan.TicksPerMinute)
-            throw new Exception("stale_element");
+        var obs=CurrentObservation(key);
         bool rootScroll=action=="scroll"&&Arg(args,"element")==key;
         Target target;
         if(rootScroll){
@@ -807,7 +822,6 @@ sealed class DesktopDriver {
             target.label.LastIndexOf('.')>7&&target.label.LastIndexOf('.')<target.label.Length-1&&
             obs.controls.Values.Count(t=>t.label==target.label)==1;
         string binding=named?win.born+"|"+String.Join(".",target.runtime)+"|"+obs.context:null;
-        obs.controls.Clear();
         if(action=="set_value"){
             if(target.sensitive)throw new Exception("owner_input_required: Ask the owner to enter this private value directly.");
             if(target.kind!="Edit"||!args.ContainsKey("value")||!(args["value"] is string)||value.Length>2000)throw new Exception("unsupported_field");
@@ -831,6 +845,7 @@ sealed class DesktopDriver {
         checkFocus();
         var what=action=="set_value"?"Replace text ("+value.Length+" characters)":action=="click"?"Physical click":action=="scroll"?"Scroll "+value:"Activate";
         if(target.fullLabel.Length>4096)throw new Exception("approval_details_too_large");
+        obs.controls.Clear();
         if(!owner.Review(what+" in "+win.app+" · "+target.kind+" "+Clean(target.fullLabel,4096)+"\n"+Clean(win.fullTitle,4096),
             epoch,target.bounds,win.handle,()=>{CheckReviewWindow(win);checkFocus();},target.sensitive||physical||action=="invoke"&&!Routine(target.label),binding))
             throw new Exception("owner_declined");
@@ -887,14 +902,14 @@ sealed class DesktopDriver {
                 catch(InvalidOperationException){throw new Exception("unsupported_or_uncertain: observe again, never replay");}
                 catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
                 if(action=="click"||action=="invoke")owner.Flash(target.bounds,win.handle);
-                return Sent(key,epoch,null);
+                return Sent(key,epoch,null,verified);
             }finally{gate.ReleaseMutex();}
         }
     }
-    object Sent(string key,long epoch,Map extra){
+    object Sent(string key,long epoch,Map extra,bool verified=false){
         var result=extra??new Map();
         result["sent"]=true;
-        var after=After(key,epoch);
+        var after=After(key,epoch,verified);
         result["after"]=after;
         if(after==null)result["next"]="Observe the window again to verify the result.";
         return result;
@@ -907,9 +922,7 @@ sealed class DesktopDriver {
     object Fill(string key,Window win,Map args,long epoch){
         var raw=args.ContainsKey("fields")?args["fields"] as System.Collections.ArrayList:null;
         if(raw==null||raw.Count==0||raw.Count>30)throw new Exception("unsupported_field");
-        Observation obs;
-        if(!observations.TryGetValue(key,out obs)||obs.generation!=Generation()||DateTime.UtcNow.Ticks-obs.observed>TimeSpan.TicksPerMinute)
-            throw new Exception("stale_element");
+        var obs=CurrentObservation(key);
         var steps=new List<KeyValuePair<Target,string>>();
         foreach(object item in raw){
             var f=item as Map;Target t;
@@ -924,7 +937,6 @@ sealed class DesktopDriver {
         string pressKey=Arg(args,"invoke");
         if(pressKey.Length>0&&!obs.controls.TryGetValue(pressKey,out press))throw new Exception("stale_element");
         if(press!=null&&press.sensitive)throw new Exception("owner_input_required: Ask the owner to activate "+press.label+" directly. Nothing was changed.");
-        obs.controls.Clear();
         foreach(var st in steps)CheckTarget(win,st.Key);
         if(press!=null)CheckTarget(win,press);
         IntPtr start=GetForegroundWindow();
@@ -934,6 +946,7 @@ sealed class DesktopDriver {
         };
         focus();
         if(press!=null&&press.fullLabel.Length>4096||steps.Any(st=>st.Key.fullLabel.Length>4096))throw new Exception("approval_details_too_large");
+        obs.controls.Clear();
         string what="Fill "+steps.Count+(steps.Count==1?" field":" fields")+(press!=null?" and activate "+press.kind+" "+Clean(press.fullLabel,4096):"")+" in "+win.app+"\n"+Clean(win.fullTitle,4096)+"\n"+String.Join(", ",steps.Select(st=>Clean(st.Key.fullLabel,4096)));
         if(!owner.Review(what,epoch,steps[0].Key.bounds,win.handle,()=>{CheckReviewWindow(win);focus();},press!=null&&!Routine(press.label)))
             throw new Exception("owner_declined");
@@ -1035,9 +1048,16 @@ sealed class DesktopDriver {
     }
     // After input, let the app repaint, then observe again so the agent can
     // verify and continue without another round trip. Never fails the action.
-    object After(string key,long epoch){
+    object After(string key,long epoch,bool verified){
         try{
-            System.Threading.Thread.Sleep(120);
+#if KEEBZY_FIXTURE
+            // Simulate one missing post-action view only in the disposable client.
+            var skip=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state","skip-verified-readback");
+            if(verified&&File.Exists(skip)){File.Delete(skip);return null;}
+#endif
+            // Verified steps already poll for their exact result. Read now
+            // so a synchronous update need not pay a fixed repaint delay.
+            if(!verified)System.Threading.Thread.Sleep(120);
             return Observe(key,Validate(key),epoch);
         }catch{return null;}
     }

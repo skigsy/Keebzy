@@ -16,7 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_LINE: u64 = 256 * 1024;
+const MAX_HANDSHAKE: u64 = 256 * 1024;
+pub const MAX_COMMAND: usize = 900_000;
 const MAX_NATIVE_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_PEERS: usize = 16;
 /// External color edits (the desktop overlay writes records directly) are
@@ -90,18 +91,31 @@ fn write_native(body: &Value) -> io::Result<()> {
 }
 
 pub fn read_line(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
-    read_bounded_line(reader, MAX_LINE)
+    read_bounded_line(reader, MAX_HANDSHAKE)
 }
 
-// Only authenticated host replies can carry frames. Keep the smaller limit
-// for the handshake and all incoming commands. Include the line terminator.
+// An authenticated command can contain a whole form. Count the newline
+// separately so the limit matches the client's serialized JSON byte count.
+fn read_command(reader: &mut impl BufRead) -> io::Result<String> {
+    read_bounded_line(reader, MAX_COMMAND as u64 + 1)
+}
+
+fn write_reply(writer: &mut impl Write, body: &Value) -> io::Result<()> {
+    // Formatting JSON directly to the socket fragments a snapshot across
+    // many small writes, holding up every peer on the host's event loop.
+    writer.write_all(format!("{body}\n").as_bytes())
+}
+
+// Only authenticated host replies can carry frames.
 pub fn read_reply(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
     read_bounded_line(reader, MAX_NATIVE_MESSAGE as u64 + 1)
 }
 
-fn read_bounded_line(reader: &mut BufReader<TcpStream>, limit: u64) -> io::Result<String> {
+fn read_bounded_line(reader: &mut impl BufRead, limit: u64) -> io::Result<String> {
     let mut line = String::new();
-    reader.take(limit).read_line(&mut line)?;
+    if reader.take(limit).read_line(&mut line)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     if !line.ends_with('\n') {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -158,7 +172,7 @@ fn serve(listener: TcpListener, key: String, open: Arc<AtomicBool>, tx: mpsc::Se
                 return;
             }
             let mut reader = BufReader::new(stream);
-            while let Ok(line) = read_line(&mut reader) {
+            while let Ok(line) = read_command(&mut reader) {
                 let Ok(v) = serde_json::from_str(&line) else {
                     break;
                 };
@@ -214,7 +228,7 @@ impl Host {
 
     fn send_peer(&mut self, id: &str, body: &Value) {
         let ok = match self.peers.get_mut(id) {
-            Some(stream) => writeln!(stream, "{body}").is_ok(),
+            Some(stream) => write_reply(stream, body).is_ok(),
             None => return,
         };
         if !ok {
@@ -926,6 +940,60 @@ pub fn run(origin: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_is_sent_as_a_single_frame() {
+        #[derive(Default)]
+        struct Socket {
+            writes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for Socket {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let controls: Vec<_> = (0..300)
+            .map(|i| json!({"uid":i,"role":"button","name":"A\nB"}))
+            .collect();
+        let body = json!({"result":{"controls":controls}});
+        let mut socket = Socket::default();
+        write_reply(&mut socket, &body).unwrap();
+        assert_eq!(socket.bytes, format!("{body}\n").as_bytes());
+        assert_eq!(socket.writes, 1);
+    }
+
+    #[test]
+    fn authenticated_commands_accept_the_full_client_limit() {
+        let frame = format!("{}\n", "x".repeat(900_000));
+        assert_eq!(read_command(&mut frame.as_bytes()).unwrap().len(), 900_000);
+        let too_large = format!("x{frame}");
+        assert_eq!(
+            read_command(&mut too_large.as_bytes()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(read_bounded_line(&mut frame.as_bytes(), MAX_HANDSHAKE).is_err());
+    }
+
+    #[test]
+    fn disconnect_is_distinct_from_a_malformed_handshake() {
+        for (input, expected) in [
+            ("", io::ErrorKind::UnexpectedEof),
+            ("partial", io::ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                read_bounded_line(&mut input.as_bytes(), MAX_HANDSHAKE)
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn unavailable_control_never_implies_owner_intent() {

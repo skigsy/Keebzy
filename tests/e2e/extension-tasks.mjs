@@ -563,13 +563,21 @@ async function waitCoverage(){
       '<button>Item 0</button><button>ITEM 332</button><button disabled>Blocked</button>';
   });
   const find=(control,extra={})=>tool(id,'wait',{control,role:'button',timeout:450,...extra},'autopilot');
-  const hit=await find('Item 332');
-  assert.equal(hit.result?.controls?.[0]?.name,'Item 332',JSON.stringify(hit.error));
-  assert.equal(hit.result.controls.length,1);
+  const execute=chrome.scripting.executeScript,get=chrome.tabs.get;
+  let reads=0;
+  try{
+    chrome.scripting.executeScript=req=>{
+      if(req.args[0].kind==='snapshot')reads++;
+      return execute(req);
+    };
+    const hit=await find('Item 332');
+    assert.equal(hit.result?.controls?.[0]?.name,'Item 332',JSON.stringify(hit.error));
+    assert.equal(hit.result.controls.length,1);
+    assert.equal(reads,1,'a match beyond the first page needs only one snapshot');
+  }finally{chrome.scripting.executeScript=execute}
   assert.equal((await find('Item 0')).error?.code,'ambiguous_target');
   assert.equal((await find('Blocked')).error?.code,'condition_timeout');
   assert.equal((await find('Item 332',{role:'link'})).error?.code,'condition_timeout');
-  const execute=chrome.scripting.executeScript,get=chrome.tabs.get;
   try{
     chrome.scripting.executeScript=async req=>{
       const output=await execute(req);
@@ -578,6 +586,17 @@ async function waitCoverage(){
     };
     assert.equal((await find('Item 332')).error?.code,'target_changed');
   }finally{chrome.scripting.executeScript=execute;chrome.tabs.get=get}
+  await p.evaluate(()=>{
+    document.body.innerHTML='<button>Start</button><button>Next</button><textarea>Editor only</textarea>'+
+      '<p>'+'x'.repeat(21000)+' Result is ready</p>';
+  });
+  assert.equal((await find('Start')).result.controls.length,3,'small pages keep their full snapshot');
+  const waitText=text=>tool(id,'wait',{text,timeout:450},'autopilot');
+  const late=await waitText('Result is ready');
+  assert.ok(late.result,JSON.stringify(late.error));
+  assert.ok(late.result.textOffset>0 && late.result.text.length<=20000);
+  assert.match(late.result.text,/Result is ready/);
+  assert.equal((await waitText('Editor only')).error?.code,'condition_timeout');
   await p.evaluate(()=>document.body.innerHTML='<button>Start</button>'+'<i></i>'.repeat(4001));
   assert.ok((await find('Start')).result);
   await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<i></i>'.repeat(20000)));

@@ -103,6 +103,12 @@ const fixtureSource = readFileSync(fileURLToPath(new URL('WindowFixture.cs', imp
             for(int i=0;i<6;i++)
                 new WindowFixture{Text="Cache "+i,ShowInTaskbar=false,Width=120,Height=70,
                     StartPosition=FormStartPosition.Manual,Left=30,Top=80}.Show();
+            var rename=new Timer{Interval=40};
+            rename.Tick+=(s,e)=>{
+                if(!File.Exists("rename"))return;
+                rename.Stop();f.Text="Renamed target";File.WriteAllText("renamed","ok");
+            };
+            rename.Start();
         }
         pub.TextChanged+=(s,e)=>{
             if(pub.Text=="drop-access"){
@@ -239,13 +245,26 @@ try {
     await read(others[4]);
     // A button cannot be filled. Field validation proves the token survived without sending input.
     const probe = { window: first, fields: [{ element, value: 'unused' }] };
+    await call(lane, 'desktop_action', { window: first, element, action: 'set_value', value: 'unused' }, /unsupported_field/);
+    await call(lane, 'desktop_fill', probe, /unsupported_field/);
+    const refresh = await call(lane, 'list_windows');
+    assert.equal(refresh.windows.find(w => w.pid === fixture.pid && w.title === 'Keebzy test target').window, first);
     await call(lane, 'desktop_fill', probe, /unsupported_field/);
     await read(others[5]);
     await call(lane, 'desktop_fill', probe, /stale_element/);
+    await read(first);
+    writeFileSync(join(work, 'rename'), '1');
+    for (let i = 0; i < 80 && !existsSync(join(work, 'renamed')); i++) await sleep(50);
+    const changed = await call(lane, 'list_windows');
+    const renamed = changed.windows.find(w => w.pid === fixture.pid && w.title === 'Renamed target');
+    assert.ok(renamed && renamed.window !== first);
+    await call(lane, 'get_window_state', { window: first }, /observe_windows_first/);
+    await read(renamed.window);
+    assert.ok(!existsSync(join(work, 'acted')));
     closeLane(lane);
   }
   await closeFixture();
-  console.log('ok  refreshing one of six windows keeps its peers until a seventh is observed');
+  console.log('ok  window lists and invalid edits keep current controls, renames and a seventh observation retire them');
   await openFixture();
   await call('a', 'list_pages', {}, /Unknown tool/);
   const [a, b] = await Promise.all([find('a'), find('b')]);
@@ -477,14 +496,17 @@ try {
     const firstIncrement=pick(ready.data.elements,'Increment');
     await routineClient.call('desktop_action',{window:lw.window,element:firstIncrement,action:'invoke',deadlineMs:1},/deadline_before_input/);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'5');
+    const skipReadback=join(stateDir,'skip-verified-readback');
+    writeFileSync(skipReadback,'1',{flag:'wx'});
     const verified = await routineClient.call('run_verified',{window:lw.window,first:firstIncrement,
       steps:[{action:'click',name:'Increment',expectText:'Count: 6'}]});
+    assert.ok(!existsSync(skipReadback),'fixture must withhold the first readback');
     assert.equal(verified.data.completed,1);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
     await routineClient.call('run_verified',{window:lw.window,first:firstIncrement,
       steps:[{action:'click',name:'Increment',expectText:'Count: 7'}]},/stale_element|observe_windows_first/);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
-    console.log('ok  verified desktop invoke, postcondition and stale token protection');
+    console.log('ok  verified desktop invoke recovers a missing readback without replay, stale tokens refused');
     const flow=async expected=>{
       const current=await routineClient.call('get_window_state',{window:lw.window});
       return routineClient.call('run_verified',{window:lw.window,first:pick(current.data.elements,'Start'),
