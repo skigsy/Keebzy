@@ -1205,7 +1205,10 @@ internal sealed class ControlState {
             return "ok";
         }
         if((r.op!="enter"&&r.op!="target")||!Safe(r.action))return "invalid_request";
-        if((observeFirst.Contains("*")||observeFirst.Contains(r.client))&&!released.Contains(r.client)&&!r.observe)return "observe_first";
+        // Cleanup must still reach the driver after a reconnect. It is not an
+        // observation, so leaving this lease cannot unlock subsequent input.
+        bool cleanup=r.op=="enter"&&r.route=="Cua"&&r.action=="end_session"&&Inspection(r);
+        if(!cleanup&&!r.observe&&(observeFirst.Contains("*")||observeFirst.Contains(r.client))&&!released.Contains(r.client))return "observe_first";
         if(r.op=="target"&&(item==null||item.lost||!item.active||item.until<Now))return "expired";
         string subject;
         if(r.hwnd!=0){

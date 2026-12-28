@@ -68,7 +68,7 @@ sealed class ControllerChecks {
                             string[] target=File.ReadAllLines(Path.Combine(dir,"target"));
                             Assert(target.Length==2&&target[0]==request.pid.ToString()&&target[1]==request.hwnd.ToString(),"fixture target mismatch");
                             Assert(!request.physicalPointer&&request.input==(request.action=="run_steps"),"fixture delivery mismatch");
-                        }else Assert(!request.input&&request.action=="list_windows","unexpected fixture operation");
+                        }else Assert(!request.input&&!request.physicalPointer&&(request.action=="list_windows"||request.action=="end_session"),"unexpected fixture operation");
                     }
                     var source=Sources.Identify(request,pid,image,false);
                     Assert(source.id==(native?"fixture-node":"t3"),"unexpected fixture client");
@@ -155,6 +155,17 @@ sealed class ControllerChecks {
         Assert(work.Handle(a,fixture)=="stopped"&&work.Handle(b,fixture)=="ok"&&work.generation==epoch,"individual stop isolation");
         Assert(work.ResumeUnit("a","owner")=="ok"&&work.Handle(b,fixture)=="ok"&&work.generation==epoch,"individual resume isolation");
         Assert(work.Handle(Enter("a","click"),fixture)=="observe_first","scoped resume reobserve");
+        var cleanup=Enter("a","end_session");
+        Assert(work.Handle(cleanup,fixture)=="observe_first","cleanup cannot carry input");
+        cleanup.input=false;cleanup.physicalPointer=true;
+        Assert(work.Handle(cleanup,fixture)=="observe_first","cleanup cannot move the pointer");
+        cleanup.physicalPointer=false;
+        Assert(work.Handle(cleanup,fixture)=="ok","end a Windows session without a new observation");
+        cleanup.op="leave";
+        Assert(work.Handle(cleanup,fixture)=="ok","acknowledge Windows session cleanup");
+        Assert(work.Handle(Enter("a","click"),fixture)=="observe_first","cleanup cannot authorize input");
+        b.op="poll";
+        Assert(work.Handle(b,fixture)=="ok","cleanup does not interrupt a different active session");
         var stop=Enter("fifth","click");stop.risk="possible_submit";
         Assert(work.Handle(stop,fixture)=="owner_pending","stop setup");
         work.Hold("stopped");
@@ -913,7 +924,13 @@ sealed class ControllerChecks {
             Assert(s.Handle(request,fixture)=="stopped","End cannot enable input");
             s=new ControlState(root);
             Assert(s.valid&&s.Handle(request,fixture)=="stopped","Stop survives restart");
+            var close=Enter("fixture","end_session");close.input=false;
+            Assert(s.Handle(close,fixture)=="stopped","cleanup respects Stop after restart");
             s.Resume();
+            var restarted=new ControlState(root);
+            Assert(restarted.Handle(close,fixture)=="ok","cleanup reaches the driver after a controller restart");
+            close.op="leave";
+            Assert(restarted.Handle(close,fixture)=="ok"&&restarted.Handle(Enter("fixture","click"),fixture)=="observe_first","restart cleanup preserves the observation requirement");
             request.observe=false;request.input=true;request.action="set_value";
             Assert(s.Handle(request,fixture)=="observe_first","resume needs observation");
             Assert(Protection.passwordApps.Contains("1password")&&Protection.passwordApps.Contains("keepassxc"),"shared protection policy");
