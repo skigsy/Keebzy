@@ -178,8 +178,7 @@ struct Host {
     desk: Option<crate::authority::Desk>,
     leases: HashMap<String, (String, Value)>,
     last_check: Option<Instant>,
-    paused: bool,
-    scoped_pause: bool,
+    desk_status: &'static str,
     monitor: crate::peer::Monitor,
     root: Root,
     tx: mpsc::Sender<Event>,
@@ -194,6 +193,18 @@ struct Host {
     sent: Value,
     colors_sent: Option<Value>,
     colors_checked: Option<Instant>,
+}
+
+// Loss of the controller blocks input just like Stop, but cannot establish
+// an owner decision. A confirmed Stop takes precedence over an outage.
+fn control_status(local: &Control, desk: &str) -> &'static str {
+    if desk == "stopped" || (local.stopped && local.changed_ms != u64::MAX) {
+        "stopped"
+    } else if local.stopped || desk == "offline" {
+        "offline"
+    } else {
+        "running"
+    }
 }
 
 impl Host {
@@ -266,26 +277,32 @@ impl Host {
             }
         }
         let mut control = self.root.control();
+        let mut revoked = Vec::new();
         if let Some(desk) = &self.desk {
             if self
                 .last_check
                 .is_none_or(|last| last.elapsed() >= Duration::from_millis(125))
             {
-                self.last_check = Some(Instant::now());
-                let status = desk.control_status();
-                self.paused = matches!(status, "offline" | "stopped");
-                self.scoped_pause = status == "paused";
-                let revoked: Vec<_> = self
+                self.desk_status = desk.control_status();
+                let blocked = control_status(&control, self.desk_status) != "running";
+                revoked = self
                     .leases
                     .iter()
-                    .filter(|(_, (_, stamp))| self.paused || !desk.witness(stamp))
+                    .filter(|(_, (_, stamp))| blocked || !desk.witness(stamp))
                     .map(|(id, _)| id.clone())
                     .collect();
-                for id in revoked {
-                    self.drop_peer(&id);
-                }
+                // A slow gate must not immediately schedule another full poll.
+                // Dispatch and reply still require their own live witnesses.
+                self.last_check = Some(Instant::now());
             }
-            control.stopped |= self.paused;
+        }
+        let state = control_status(&control, self.desk_status);
+        control.stopped = state != "running";
+        if control != self.control || self.sent["status"]["control"] != state {
+            self.broadcast(&json!({"control":state}));
+        }
+        for id in revoked {
+            self.drop_peer(&id);
         }
         let paired = match (&self.profile, self.root.paired()) {
             (None, _) => "unknown",
@@ -298,14 +315,6 @@ impl Host {
             self.publish()?;
         } else if paired != "this" && self.published.is_some() {
             self.unpublish();
-        }
-        if control != self.control {
-            let state = if control.stopped {
-                "stopped"
-            } else {
-                "running"
-            };
-            self.broadcast(&json!({"control": state}));
         }
         self.paired = paired;
         self.control = control;
@@ -346,9 +355,9 @@ impl Host {
         }
         let status = json!({"status": {
             "defaultMode":if paired=="this"{doc["default"].clone()}else{Value::Null},
-            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":true,"managed":self.desk.is_some(),"scopedPause":self.scoped_pause,
+            "peerBlock":blocked, "peerRevision":self.monitor.revision, "checkPeer":true,"managed":self.desk.is_some(),"scopedPause":self.desk_status=="paused",
             "paired": paired,
-            "control": if control.stopped { "stopped" } else { "running" },
+            "control": state,
             "version": env!("CARGO_PKG_VERSION"),
             "extensionVersion": self.extension_version,
         }});
@@ -519,7 +528,9 @@ impl Host {
                             return Ok(());
                         }
                     }
-                    write_native(&json!({"checked":msg["id"],"authorized":false}))?;
+                    write_native(
+                        &json!({"checked":msg["id"],"authorized":false,"reason":"control_offline"}),
+                    )?;
                     return Ok(());
                 }
                 let active = msg["peer"]
@@ -541,10 +552,12 @@ impl Host {
                             .and_then(|p| self.leases.get(p))
                             .is_some_and(|(id, stamp)| msg["call"] == *id && desk.witness(stamp))
                     });
-                let reason = if !surface && !self.control.stopped {
+                let reason = if self.sent["status"]["control"] == "stopped" {
+                    "stopped"
+                } else if !surface {
                     "controller_unavailable"
                 } else {
-                    "stopped"
+                    "control_offline"
                 };
                 write_native(
                     &json!({"checked": msg["id"],"authorized":authorized,"reason":reason}),
@@ -636,12 +649,13 @@ impl Host {
             self.drop_peer(id);
             return Ok(());
         }
+        let state = control_status(&self.root.control(), self.desk_status);
         if method == "status" {
             let result = json!({
                 "hostVersion": env!("CARGO_PKG_VERSION"),
                 "extensionVersion": self.extension_version,
                 "paired": self.paired,
-                "control": if self.paused||self.root.control().stopped { "stopped" } else if self.scoped_pause {"paused"}else { "running" },
+                "control": if state=="running" && self.desk_status=="paused" {"paused"} else {state},
                 "peerBlock": self.sent["status"]["peerBlock"],
             });
             self.send_peer(id, &json!({"id": call, "result": result}));
@@ -650,10 +664,14 @@ impl Host {
         let client = msg["client"].as_str().and_then(state::label);
         let client = client.unwrap_or_else(|| state::DEFAULT_LABEL.into());
         let refuse = |code: &str| json!({"id": call, "error": {"code": code}});
-        // Read the file, not the cache. refresh() still owns change broadcasts.
-        if self.root.control().stopped {
-            let _ = self.root.audit("host", &client, method, "stopped");
-            self.send_peer(id, &refuse("stopped"));
+        if state != "running" {
+            let code = if state == "stopped" {
+                "stopped"
+            } else {
+                "control_offline"
+            };
+            let _ = self.root.audit("host", &client, method, code);
+            self.send_peer(id, &refuse(code));
         } else if !self.serving() {
             self.send_peer(id, &refuse("not_paired"));
         } else if !matches!(method, "pages" | "snapshot" | "screenshot" | "wait")
@@ -808,8 +826,7 @@ pub fn run(origin: &str) -> io::Result<()> {
         subjects: HashMap::new(),
         desk: crate::authority::Desk::configured(&config)?,
         last_check: None,
-        paused: false,
-        scoped_pause: false,
+        desk_status: "running",
         leases: HashMap::new(),
         monitor: crate::peer::Monitor::new(&config),
         root,
@@ -830,6 +847,7 @@ pub fn run(origin: &str) -> io::Result<()> {
     };
     let result = (|| -> io::Result<()> {
         loop {
+            let mut refreshed = false;
             match rx.recv_timeout(Duration::from_millis(if host.leases.is_empty() {
                 300
             } else {
@@ -856,6 +874,7 @@ pub fn run(origin: &str) -> io::Result<()> {
                 }
                 Ok(Event::Inventory(peer, id, checked, allowed)) => {
                     host.refresh()?;
+                    refreshed = true;
                     let live = host.leases.get(&peer).is_some_and(|(current, stamp)| {
                         *current == id && host.desk.as_ref().is_some_and(|desk| desk.witness(stamp))
                     });
@@ -881,18 +900,21 @@ pub fn run(origin: &str) -> io::Result<()> {
                 }
                 Ok(Event::Site(peer, id, checked, decision)) => {
                     host.refresh()?;
+                    refreshed = true;
                     let live = host.leases.get(&peer).is_some_and(|(current, stamp)| {
                         *current == id && host.desk.as_ref().is_some_and(|desk| desk.witness(stamp))
                     });
                     write_native(
-                        &json!({"checked":checked,"authorized":live&&decision=="ok","reason":if live { decision } else {"stopped"}}),
+                        &json!({"checked":checked,"authorized":live&&decision=="ok","reason":if live { decision } else if host.sent["status"]["control"]=="stopped" {"stopped"} else {"control_offline"}}),
                     )?;
                 }
                 Ok(Event::Left(id)) => host.drop_peer(&id),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             if host.profile.is_some() {
-                host.refresh()?;
+                if !refreshed {
+                    host.refresh()?;
+                }
                 host.sync_colors(false)?;
             }
         }
@@ -904,6 +926,22 @@ pub fn run(origin: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_control_never_implies_owner_intent() {
+        let mut local = Control {
+            stopped: false,
+            changed_ms: 0,
+        };
+        assert_eq!(control_status(&local, "offline"), "offline");
+        assert_eq!(control_status(&local, "paused"), "running");
+        assert_eq!(control_status(&local, "stopped"), "stopped");
+        local.stopped = true;
+        local.changed_ms = u64::MAX;
+        assert_eq!(control_status(&local, "running"), "offline");
+        local.changed_ms = 1;
+        assert_eq!(control_status(&local, "offline"), "stopped");
+    }
 
     #[test]
     fn only_visual_browser_operations_request_display() {

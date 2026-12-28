@@ -60,10 +60,12 @@ function render() {
     : 'Another browser profile is paired with Keebzy.';
   const ready = s.connected && s.paired === 'this';
   const stopped = s.control === 'stopped';
+  const offline = s.control === 'offline';
   const mixed = s.managed && s.scopedPause;
   const restrictions = [];
   if (ready) {
-    if (stopped) restrictions.push(s.managed ? 'Stopped. Resume at the Keebzy desk.' : 'Stopped. Resume to allow new work.');
+    if (offline) restrictions.push('Controller unavailable. Work is blocked until Keebzy reconnects.');
+    else if (stopped) restrictions.push(s.managed ? 'Stopped. Resume at the Keebzy desk.' : 'Stopped. Resume to allow new work.');
     else {
       if (mixed) restrictions.push('Some agents are paused. Only resumed agents can work.');
       if (s.peerBlock) restrictions.push(s.peerBlock === 'peer_control'
@@ -71,14 +73,14 @@ function render() {
     }
   }
   $('control').textContent = restrictions.join(' ');
-  $('link').parentElement.dataset.state = !ready ? 'waiting' : stopped ? 'stopped' :
+  $('link').parentElement.dataset.state = !ready || offline ? 'waiting' : stopped ? 'stopped' :
     mixed || s.peerBlock ? 'limited' : 'running';
-  renderReviews(ready && !stopped ? s.reviews : []);
+  renderReviews(ready && s.control === 'running' ? s.reviews : []);
   $('default').hidden=!ready || !s.defaultMode;
   if (s.defaultMode && document.activeElement!==$('mode')) selectMode($('mode'),'default',null,s.defaultMode);
   const recent = ready && s.control === 'running' ? s.active : [];
   $('count').textContent=recent.length;
-  const icon = !ready ? 'review' : s.control === 'stopped' ? 'paused' : recent.length ? 'solid' : 'idle';
+  const icon = !ready || offline ? 'review' : s.control === 'stopped' ? 'paused' : recent.length ? 'solid' : 'idle';
   if ($('orb').getAttribute('src') !== icon + '.png') $('orb').src = icon + '.png';
   if (openPicker && !recent.some((a) => rowKey(a) === openPicker)) openPicker = null;
   const prior = document.activeElement;

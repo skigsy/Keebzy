@@ -332,21 +332,37 @@ fn tool_arguments_are_validated_before_any_dispatch() {
 }
 
 #[test]
-fn incomplete_resume_is_still_stopped() {
+fn incomplete_resume_blocks_control_without_claiming_a_stop() {
     let dir = root("missing-epoch", json!(["browser"]));
     fs::write(dir.join("state/control.json"), r#"{"state":"running"}"#).unwrap();
     let mut agent = Client::start(&dir);
     let (error, text) = agent.call("list_pages", json!({}));
-    assert!(error && text.contains("owner stopped"), "{text}");
+    assert!(
+        error && text.contains("control_offline") && !text.contains("owner stopped"),
+        "{text}"
+    );
+    let (error, text) = agent.call("new_page", json!({"url":"https://example.org/"}));
+    assert!(
+        error && text.contains("control_offline") && text.contains("No input sent"),
+        "{text}"
+    );
 }
 
 #[test]
-fn unreadable_control_state_counts_as_stopped() {
+fn unreadable_control_state_blocks_input_without_claiming_a_stop() {
     let dir = root("mcp-corrupt", json!(["browser"]));
     fs::write(dir.join("state/control.json"), "{not json").unwrap();
     let mut agent = Client::start(&dir);
     let (error, text) = agent.call("list_pages", json!({}));
-    assert!(error && text.contains("owner stopped"), "{text}");
+    assert!(
+        error && text.contains("control_offline") && !text.contains("owner stopped"),
+        "{text}"
+    );
+    let (error, text) = agent.call("new_page", json!({"url":"https://example.org/"}));
+    assert!(
+        error && text.contains("control_offline") && text.contains("No input sent"),
+        "{text}"
+    );
 }
 
 fn base64(text: &str) -> Vec<u8> {

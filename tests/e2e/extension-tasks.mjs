@@ -448,7 +448,7 @@ async function captureRecovery() {
   // Shorten only the worker's capture deadline. The fixture's watchdog is independent.
   env.setTimeout=(fn,ms,...args)=>setTimeout(fn,ms===4000?150:ms,...args);
   for (const allowDebugger of [false,true]) {
-    for (const cause of ['timeout','disconnect','permission','close']) {
+    for (const cause of ['timeout','offline','disconnect','permission','close']) {
       assert.ok((await tool(23,'snapshot')).result);
       let started,release;
       const entered=new Promise(r=>started=r);
@@ -457,11 +457,19 @@ async function captureRecovery() {
       const watchdog=wait(1200,undefined,{ref:false}).then(()=>{throw Error('capture stuck: '+cause)});
       await Promise.race([entered,pending.then(r=>assert.fail(JSON.stringify(r.error))),watchdog]);
       assert.equal((await tool(23,'snapshot',{},'copilot','other')).error.code,'tab_busy');
+      if(cause==='offline'){
+        storage.stopRequested=true;
+        await env.fromHost({status:{control:'offline',paired:'this',checkPeer:true}});
+        assert.equal((await tool(23,'snapshot')).error?.code,'control_offline');
+        assert.equal(storage.stopRequested,true);
+        delete storage.stopRequested;
+        await env.fromHost({status:{control:'running',paired:'this',checkPeer:true}});
+      }
       if(cause==='disconnect') env.revoke('p23',true);
       if(cause==='permission') chrome.revoke();
       if(cause==='close') env.forgetTab(23);
       const response=await Promise.race([pending,watchdog]);
-      assert.equal(response.error.code,({timeout:'capture_timeout',disconnect:'stopped',
+      assert.equal(response.error.code,({timeout:'capture_timeout',offline:'control_offline',disconnect:'stopped',
         permission:'site_permission_required',close:'target_changed'})[cause]);
       assert.equal(listeners+attached,0);
       assert.equal(vm.runInContext('busy.size+capturing.size',env),0);
@@ -472,7 +480,10 @@ async function captureRecovery() {
       assert.equal(sent.filter(x=>x.data?.id===response.id).length,count);
       chrome.tabs.captureVisibleTab=async()=>'data:image/png;base64,new';
       chrome.debugger.sendCommand=async()=>({data:'new'});
+      const start=sent.length;
       assert.equal((await tool(23,'screenshot',{allowDebugger})).result.image,'new');
+      const checks=sent.slice(start).filter(x=>x.op==='check_peer').length;
+      assert.equal(checks,allowDebugger?4:3,'initial, pre/post capture and debugger attachment only');
     }
   }
   chrome.tabs.captureVisibleTab=async()=>'data:image/png;base64,'+'A'.repeat(4*1024*1024);
@@ -513,7 +524,7 @@ async function captureRecovery() {
   chrome.tabs.onUpdated=event;
   env.revoke('p23',true);
   assert.deepEqual(await p.evaluate(()=>writes),[]);
-  console.log('visible and debugger captures: timeout, disconnect, permission, close, late frame and fresh read');
+  console.log('visible and debugger captures: timeout, controller loss, disconnect, permission, close, late frame and fresh read');
 }
 async function openingObservation(){
   const id=58,p=await fixture(id,1),url=p.url();
@@ -537,7 +548,7 @@ async function openingObservation(){
       const checks=sent.slice(start).filter(x=>x.op==='check_peer').length;
       console.log(method,'peer checks',checks,'group reads',groupReads);
       assert.equal(groupReads,1);
-      assert.ok(checks<=5);
+      assert.equal(checks,4);
     }
   }finally{
     chrome.tabs=original;
@@ -590,6 +601,57 @@ async function suspendedWake(){
   }finally{
     chrome.scripting.executeScript=execute;
     env.revoke('p'+id,true);
+  }
+}
+async function slowLoad(){
+  const id=373,p=await fixture(id,0),url=p.url();
+  const original=chrome.tabs,execute=chrome.scripting.executeScript;
+  const timers=[],listeners=new Set();
+  let loading=true,created=0;
+  chrome.tabs={...original,onUpdated:{addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f)},
+    get:async i=>({...await original.get(i),status:loading?'loading':'complete'}),
+    create:async()=>{created++;return {id}}};
+  // Accelerate only the long page waits, recording the actual budgets.
+  env.setTimeout=(fn,ms,...args)=>{
+    if(ms===20000||ms>5000&&ms<=10000){timers.push(ms);ms=10}
+    return setTimeout(fn,ms,...args);
+  };
+  try{
+    const opened=await tool(id,'open',{url});
+    assert.deepEqual(timers.splice(0),[20000]);
+    assert.equal(created,1);
+    assert.equal(opened.result.pageId,id);
+    assert.equal(opened.result.after,null);
+    assert.match(opened.result.note,/wait_for/);
+    await p.evaluate(()=>{
+      document.body.innerHTML='<button>Next</button>';
+      document.querySelector('button').onclick=()=>writes.push('next');
+    });
+    for(const when of ['click','settle']){
+      loading=false;
+      const {uid}=(await tool(id,'wait',{control:'Next'})).result.controls[0];
+      chrome.scripting.executeScript=async req=>{
+        const reply=await execute(req);
+        if(req.args[0].kind===when)loading=true;
+        return reply;
+      };
+      const clicked=await tool(id,'click',{uid});
+      assert.equal(clicked.result?.ok,true,JSON.stringify(clicked.error));
+      assert.equal(clicked.result.after,null);
+      assert.match(clicked.result.note,/wait_for/);
+      assert.equal(timers.length,1);
+      assert.ok(timers.pop()<=(when==='settle'?9900:10000));
+      assert.equal((await tool(id,'click',{uid})).error.code,'stale_uid');
+      assert.equal(listeners.size,0);
+    }
+    assert.deepEqual(await p.evaluate(()=>writes),['next','next']);
+    console.log('slow open, immediate and late navigation share one wait per action, no stale controls or replay');
+  }finally{
+    chrome.tabs=original;
+    chrome.scripting.executeScript=execute;
+    env.setTimeout=setTimeout;
+    env.revoke('p'+id,true);
+    await p.close();
   }
 }
 async function suspendedReadback(){
@@ -1052,6 +1114,7 @@ try {
   await suspendedWake();
   await waitCoverage();
   await openingObservation();
+  await slowLoad();
   await suspendedReadback();
   await captureRecovery();
   await display();

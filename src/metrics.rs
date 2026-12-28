@@ -65,9 +65,11 @@ fn failure_category(outcome: &Result<Value, String>, cancelled: bool) -> &'stati
         | "approval_required"
         | "approval_unavailable"
         | "owner_declined" => "approval",
-        "control_offline" | "controller_unavailable" | "peer_unavailable" | "not_paired" => {
-            "connection"
-        }
+        "read_interrupted"
+        | "control_offline"
+        | "controller_unavailable"
+        | "peer_unavailable"
+        | "not_paired" => "connection",
         "invalid_arguments" | "bad_url" | "invalid_key" | "invalid_project" | "duplicate_page"
         | "unsupported_action" | "unsupported_page" => "invalid_request",
         "uncertain_input"
@@ -173,7 +175,7 @@ impl Lane {
             "tool":tool,"ms":elapsed.as_millis() as u64,
             "result_bytes":match outcome{Ok(v)=>v.to_string().len(),Err(e)=>e.len()},
             "success":success,"cancelled":cancelled,
-            "uncertain":value.is_some_and(|v|v["uncertain"]==true)||outcome.as_ref().is_err_and(|s|s==super::UNCERTAIN||s==super::STOPPED_DURING),
+            "uncertain":value.is_some_and(|v|v["uncertain"]==true)||outcome.as_ref().is_err_and(|s|s==super::UNCERTAIN||s==super::STOPPED_DURING||s==super::LOST_CONTROL),
             "form_candidate":form_candidate,"batch":batch,"sequence_candidate":sequence_candidate,
             "plan":plan,"snapshot_candidate":redundant,"finish":tool=="presence_finish"&&success
         });
@@ -191,6 +193,22 @@ impl Lane {
                 summary["uncertain"] = json!(true);
             }
             summary["failure_category"] = Value::from(category);
+            // Keep the aggregate stable. Never copy page or driver messages.
+            if category == "capture" {
+                if let Err(message) = outcome {
+                    let detail = message.split([':', '.']).next().unwrap_or_default();
+                    if matches!(
+                        detail,
+                        "background_tab"
+                            | "capture_busy"
+                            | "capture_timeout"
+                            | "capture_unavailable"
+                            | "capture_too_large"
+                    ) {
+                        summary["capture_failure"] = json!(detail);
+                    }
+                }
+            }
         }
         let _ = root.audit("metrics", client, "selection", &summary.to_string());
         *self = Self::default();
@@ -256,6 +274,11 @@ mod tests {
             ),
             (Err(format!("disabled: {private}")), false, Some("disabled")),
             (
+                Err(format!("background_tab: {private}")),
+                false,
+                Some("capture"),
+            ),
+            (
                 Err(format!("capture_timeout: {private}")),
                 false,
                 Some("capture"),
@@ -276,6 +299,21 @@ mod tests {
                 Some("stopped"),
             ),
             (Err(super::super::OFFLINE.into()), false, Some("connection")),
+            (
+                Err(super::super::READ_LOST.into()),
+                false,
+                Some("connection"),
+            ),
+            (
+                Err(super::super::CONTROL_OFFLINE.into()),
+                false,
+                Some("connection"),
+            ),
+            (
+                Err(super::super::LOST_CONTROL.into()),
+                false,
+                Some("connection"),
+            ),
             (
                 Err(super::super::explain(
                     &json!({"code":"owner_declined","message":private}),
@@ -358,6 +396,23 @@ mod tests {
                 .unwrap();
             let parsed: Value = serde_json::from_str(&row).unwrap();
             assert_eq!(parsed["failure_category"].as_str(), expected);
+            if let Err(message) = &result {
+                match message.as_str() {
+                    super::super::READ_LOST | super::super::CONTROL_OFFLINE => {
+                        assert_eq!(parsed["uncertain"], false)
+                    }
+                    super::super::LOST_CONTROL => assert_eq!(parsed["uncertain"], true),
+                    _ => {}
+                }
+            }
+            if expected == Some("capture") {
+                assert!(matches!(
+                    parsed["capture_failure"].as_str(),
+                    Some("capture_timeout" | "background_tab")
+                ));
+            } else {
+                assert!(parsed.get("capture_failure").is_none());
+            }
             if expected == Some("uncertain") {
                 assert_eq!(parsed["uncertain"], true);
             }

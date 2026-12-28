@@ -31,6 +31,9 @@ const OBSERVE_FIRST: &str = "Observe with list_pages or take_snapshot before act
 const OFFLINE: &str = "The Keebzy browser extension is not connected. Ask the owner to open the paired browser profile. No action was sent.";
 const RECONNECTING: &str = "The Keebzy browser host is not connected or is restarting. If Chrome is open, wait a moment and observe again. No action was sent.";
 const UNCERTAIN: &str = "The browser stopped responding during this action. It may or may not have happened. Observe the page before doing anything else and do not repeat it blindly.";
+const READ_LOST: &str = "read_interrupted: Browser connection lost during observation. This read sent no input. Verify prior effects with a fresh observation when connected.";
+const CONTROL_OFFLINE: &str = "control_offline: Keebzy cannot verify controller availability. No input sent. Check the controller before observing again.";
+const LOST_CONTROL: &str = "control_offline: Keebzy lost contact with the controller during this action. Its effect is uncertain. Stop and verify prior effects. Never replay.";
 const CANCELLED: &str = "request_cancelled";
 const OWNER_DECLINED: &str = "The owner declined this action. Nothing was sent. Do not retry it.";
 
@@ -301,7 +304,7 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
     ];
     let mut shot = json!({"pageId":page,"allowDebugger":{"type":"boolean"}});
     let mut keys = json!({"pageId":page,"key":key_field(),"trusted":{"type":"boolean"}});
-    let capture = "Capture a visible tab without switching focus. All-sites grant required. Only for exact-tab fallback after a fresh snapshot, set allowDebugger=true for one scoped debugger capture. On capture_timeout use take_snapshot for page content.";
+    let capture = "Capture a tab with active=true without switching focus. For inactive tabs use take_snapshot for content. All-sites grant required. Only for exact-tab fallback after a fresh snapshot, set allowDebugger=true for one scoped debugger capture. On capture_timeout use take_snapshot for page content.";
     result.push(json!({"name":"take_screenshot","description":capture,"inputSchema":object(shot.clone(),&["pageId"])}));
     if desktop {
         let window = json!({"type":"string","pattern":"^[0-9a-f]{32}$"});
@@ -460,8 +463,13 @@ impl Bridge {
                     .into(),
             );
         }
+        let read = matches!(
+            command["method"].as_str(),
+            Some("pages" | "wait" | "snapshot" | "screenshot" | "status")
+        );
+        let disconnected = if read { READ_LOST } else { UNCERTAIN };
         if writeln!(self.writer, "{line}").is_err() {
-            return Err(UNCERTAIN.into());
+            return Err(disconnected.into());
         }
         let mut deadline = Instant::now() + wait;
         let verified = command["method"] == "verified";
@@ -489,13 +497,19 @@ impl Bridge {
                     return Err(CANCELLED.into())
                 }
                 Err(_) if verified => return Ok(partial(completed, true, UNCERTAIN)),
-                Err(_) => return Err(UNCERTAIN.into()),
+                Err(_) => return Err(disconnected.into()),
             };
+            if msg["control"] == "offline" {
+                if verified {
+                    return Ok(partial(completed, sending, LOST_CONTROL));
+                }
+                return Err(if read { CONTROL_OFFLINE } else { LOST_CONTROL }.into());
+            }
             if msg["control"] == "stopped" {
                 if verified {
                     return Ok(partial(completed, sending, STOPPED));
                 }
-                return Err(STOPPED_DURING.into());
+                return Err(if read { STOPPED } else { STOPPED_DURING }.into());
             }
             if msg["id"] == command["id"] && msg["reviewPending"] == true {
                 deadline = Instant::now() + wait;
@@ -529,6 +543,7 @@ fn explain(error: &Value) -> String {
         "peer_control" | "peer_unavailable" => crate::peer::message(code),
         "observe_first" if detail.is_empty() => OBSERVE_FIRST.into(),
         "stopped" => STOPPED.into(),
+        "control_offline" => "control_offline: The controller is unavailable or changed. Stop and verify prior effects. Never replay.".into(),
         "not_paired" => OFFLINE.into(),
         "owner_declined" => OWNER_DECLINED.into(),
         "approval_dismissed" | "approval_timeout" | "approval_unavailable" => {
@@ -667,7 +682,12 @@ impl Server {
         let control = self.root.control();
         if control.stopped {
             self.desktop = None;
-            return Err(STOPPED.into());
+            return Err(if control.changed_ms == u64::MAX {
+                CONTROL_OFFLINE
+            } else {
+                STOPPED
+            }
+            .into());
         }
         if name == "run_verified" {
             let native = args.get("window").is_some();
@@ -969,16 +989,17 @@ impl Server {
                 self.observed_epoch = None;
                 break;
             }
-            if matches!(&result, Err(e) if e == UNCERTAIN || e == STOPPED_DURING || e == OFFLINE) {
+            if matches!(&result, Err(e) if matches!(e.as_str(),UNCERTAIN|READ_LOST|STOPPED|STOPPED_DURING|OFFLINE)||e.starts_with("control_offline:"))
+            {
                 self.bridge = None;
                 self.fresh_browser = true;
             }
             // A lost frame is not uncertain input. A new peer has no
             // observation authorizing a debugger capture. Never replay it.
-            if method == "screenshot" && matches!(&result, Err(e) if e == UNCERTAIN) {
+            if method == "screenshot" && matches!(&result, Err(e) if e == READ_LOST) {
                 return Err("capture_unavailable: Browser connection lost. No input sent. Take a fresh snapshot.".into());
             }
-            if self.closed.load(Ordering::Acquire) || !matches!(&result, Err(e) if e == UNCERTAIN) {
+            if self.closed.load(Ordering::Acquire) || !matches!(&result, Err(e) if e == READ_LOST) {
                 break;
             }
         }
@@ -1557,6 +1578,38 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
+    #[test]
+    fn controller_loss_is_not_an_owner_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let never = AtomicBool::new(false);
+        for (method, state, expected) in [
+            ("pages", "offline", "control_offline"),
+            ("click", "offline", "control_offline"),
+            ("snapshot", "stopped", STOPPED),
+            ("click", "stopped", STOPPED_DURING),
+            ("pages", "disconnected", "read_interrupted"),
+            ("click", "disconnected", UNCERTAIN),
+        ] {
+            let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_peer, _) = listener.accept().unwrap();
+            let (tx, lines) = mpsc::channel();
+            if state != "disconnected" {
+                tx.send(json!({"control":state})).unwrap();
+            }
+            drop(tx);
+            let mut bridge = Bridge { writer, lines };
+            let result = bridge
+                .call(
+                    &json!({"id":"current","method":method}),
+                    Duration::from_secs(1),
+                    &never,
+                    &never,
+                )
+                .unwrap_err();
+            assert!(result.starts_with(expected), "{method} {state}: {result}");
+        }
+    }
+
     #[test]
     fn missing_rendezvous_only_waits_on_reconnecting_reads() {
         let root = Root(std::env::temp_dir().join(state::random_hex(16)));

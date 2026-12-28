@@ -635,7 +635,11 @@ try {
       await agent.ok('list_pages');
       desk.kill();
       await until('controller exited',()=>desk.exitCode!==null||desk.signalCode);
-      await agent.refused('take_snapshot',{pageId},/control_offline|stopped/i);
+      await agent.refused('take_snapshot',{pageId},/control_offline/i);
+      await until('offline controller is distinct from Stop', async () =>
+        /controller unavailable/i.test(await popup.locator('#control').textContent()));
+      assert.ok(await popup.locator('#resume').isHidden());
+      assert(!existsSync(join(controller,'desk','hold')));
       assert.equal(await tab.locator('#who').inputValue(),'managed');
       await a.close();
     });

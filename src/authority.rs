@@ -286,10 +286,13 @@ impl Desk {
         let Ok(reply) = self.transact_pending(&req, heartbeat) else {
             return "control_offline";
         };
+        if reply["result"] == "stopped" {
+            return "stopped";
+        }
         if reply["generation"] != stamp["epoch"]
             || reply["authorizationEpoch"] != stamp["authorizationEpoch"]
         {
-            return "stopped";
+            return "control_offline";
         }
         match reply["result"].as_str() {
             Some("ok" | "show") => "ok",
@@ -298,7 +301,7 @@ impl Desk {
             Some("approval_dismissed") => "approval_dismissed",
             Some("owner_declined") => "owner_declined",
             Some("approval_pending") => "approval_pending",
-            _ => "stopped",
+            _ => "control_offline",
         }
     }
     pub fn witness(&self, stamp: &Value) -> bool {

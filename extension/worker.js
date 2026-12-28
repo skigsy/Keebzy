@@ -186,11 +186,12 @@ chrome.tabs.onUpdated.addListener((id, change) => {
   if (change.status === 'loading' || change.url) invalidateOthers(id);
 });
 
-function revoke(peer, disconnected) {
+function revoke(peer, disconnected, reason='stopped') {
   const session = peers.get(peer);
   if (!session) return;
   if (session.call) {
     session.call.cancelled = true;
+    if (reason==='control_offline') session.call.peerError=reason;
     session.call.cancelCheck?.();
   }
   if (session.notice) {
@@ -198,7 +199,7 @@ function revoke(peer, disconnected) {
     session.notice = null;
     page(tabId, { kind:'dismiss', token }).catch(() => {});
   }
-  resetAuthority(session,'stopped');
+  resetAuthority(session,reason);
   clearTimeout(session.timer);
   session.snapshots.clear();
   session.at = 0;
@@ -206,7 +207,7 @@ function revoke(peer, disconnected) {
   session.finished = true;
   session.pageId = null;
   for (const [id, entry] of approvals) {
-    if (entry.session === session) settleApproval(id, 'stopped');
+    if (entry.session === session) settleApproval(id, reason);
   }
   if (!disconnected) return;
   peers.delete(peer);
@@ -219,8 +220,8 @@ function revoke(peer, disconnected) {
   }
 }
 
-function reset(disconnected) {
-  for (const peer of peers.keys()) revoke(peer, disconnected);
+function reset(disconnected, reason) {
+  for (const peer of peers.keys()) revoke(peer, disconnected, reason);
 }
 
 function sessionFor(peer, name) {
@@ -261,6 +262,7 @@ function ink(session) {
 }
 
 function current(call) {
+  if (link.control === 'offline' || call.peerError === 'control_offline') throw fail('control_offline');
   if (call.cancelled || port !== call.port || link.control !== 'running' || link.paired !== 'this') throw fail('stopped');
   if (call.peerError) throw fail(call.peerError);
 }
@@ -395,6 +397,9 @@ async function fromHost(msg) {
     if (link.control === 'stopped') {
       reset(false);
       await chrome.storage.local.remove('stopRequested');
+    } else if (link.control === 'offline') {
+      // A controller outage invalidates observations but never confirms Stop.
+      reset(false, 'control_offline');
     } else if (changed) {
       const reason = link.peerBlock || 'observe_first';
       for (const session of peers.values()) {
@@ -467,10 +472,11 @@ function badge() {
   const active = activity();
   let text = '!', color = '#5f6368', title = 'Keebzy · ' + (link.error || 'connecting');
   if (link.connected && link.paired !== 'this') title = 'Keebzy · another browser profile is paired';
+  else if (link.connected && link.control === 'offline') title = 'Keebzy · controller unavailable';
   else if (link.connected && link.control === 'stopped') [text, color, title] = ['STOP', '#c5221f', 'Keebzy · stopped'];
   else if (link.connected && active.length) [text, color, title] = [active.length === 1 ? '' : String(active.length), '#1a73e8', 'Keebzy · ' + active.map(a => (a.taskTitle || a.activity) ? (a.taskTitle || a.activity)+' · '+a.client : a.client).join(', ')];
   else if (link.connected) [text, title] = ['', 'Keebzy · ready'];
-  const icon = !link.connected || link.paired !== 'this' ? 'review' :
+  const icon = !link.connected || link.paired !== 'this' || link.control === 'offline' ? 'review' :
     link.control === 'stopped' ? 'paused' : active.length ? 'solid' : 'idle';
   if (badge.icon !== icon) {
     badge.icon = icon;
@@ -488,7 +494,7 @@ function badge() {
 async function handle(peer, data) {
   const channel = port;
   const reply = (body) => { if (channel === port) channel?.postMessage({ peer, data: { id: data.id, ...body } }); };
-  if (link.control !== 'running') return reply({ error: { code: 'stopped' } });
+  if (link.control !== 'running') return reply({ error: { code: link.control==='offline'?'control_offline':'stopped' } });
   if (link.paired !== 'this') return reply({ error: { code: 'not_paired' } });
   const method = methods[data.method];
   if (!method) return reply({ error: { code: 'unknown_method' } });
@@ -642,15 +648,14 @@ async function measure(call, phase, work) {
 // Resolve once the tab finishes loading. Listen before starting to avoid a race.
 async function load(start) {
   let id, finish, timer;
-  const done = new Promise((resolve) => { finish = resolve; timer = setTimeout(resolve, 20000); });
-  const onUpdated = (tabId, change) => { if (tabId === id && change.status === 'complete') finish(); };
+  const done = new Promise((resolve) => { finish = resolve; timer = setTimeout(resolve, 20000, false); });
+  const onUpdated = (tabId, change) => { if (tabId === id && change.status === 'complete') finish(true); };
   chrome.tabs.onUpdated.addListener(onUpdated);
   try {
     id = (await start()).id;
     const now = await chrome.tabs.get(id);
-    if (now.status === 'complete' && !now.pendingUrl && /^https?:/.test(now.url)) finish();
-    await done;
-    return id;
+    if (now.status === 'complete' && !now.pendingUrl && /^https?:/.test(now.url)) finish(true);
+    return {id,complete:await done};
   } finally {
     clearTimeout(timer);
     chrome.tabs.onUpdated.removeListener(onUpdated);
@@ -786,7 +791,7 @@ async function scopedFallback(tab, call, action, expected) {
     const now = await target(tabId,call);
     if (now.pendingUrl || now.url !== tab.url || now.windowId !== tab.windowId ||
         seen !== call.session.snapshots.get(tabId)) throw fail('target_changed');
-    if (link.checkPeer) await recheck(call);
+    if (action.kind!=='capture' && link.checkPeer) await recheck(call);
     current(call);
   };
   await guard();
@@ -990,10 +995,17 @@ async function act(pageId, call, action, glide = 160) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Preserve the action receipt but never treat an unfinished document as proof.
+function loadingReceipt(pageId,call,result) {
+  call.session.snapshots.delete(pageId);
+  return {...result,pageId,after:null,note:'Page still loading. Use wait_for to verify the result. Do not repeat the action.'};
+}
+
 // Reuse a freshly checked tab only within this call. The snapshot still checks
 // the live route, window and permissions again after reading the document.
-async function loaded(pageId, call, options) {
+async function loaded(pageId, call, options, complete=true) {
   const tab = await target(pageId,call);
+  if (!complete && tab.status==='loading') return loadingReceipt(pageId,call,await info(tab,call.session));
   if (options.controlQuery || options.atLoad) {
     const details = await info(tab,call.session);
     return after(pageId, call, details, {tab, details, options});
@@ -1037,10 +1049,11 @@ async function after(pageId, call, result, arrival) {
       const view = await methods.snapshot({pageId, ...AFTER, ...arrival.options, atLoad:true}, call, arrival);
       return { ...result, after: view };
     }
-    await measure(call, 'settle', async () => {
-      const tab = await chrome.tabs.get(pageId);
-      if (tab.status === 'loading' || tab.pendingUrl) await waitLoad(pageId, 10000);
-      else {
+    const complete=await measure(call, 'settle', async () => {
+      // A late navigation shares the same load budget as an immediate one.
+      const deadline=performance.now()+10000;
+      let tab = await chrome.tabs.get(pageId);
+      if (tab.status !== 'loading' && !tab.pendingUrl) {
         // A navigation can freeze the old document, including its quiet timer.
         // Bound only this passive wait in the worker. Never race or repeat input.
         let timer;
@@ -1051,11 +1064,13 @@ async function after(pageId, call, result, arrival) {
           ]);
         } finally { clearTimeout(timer); }
         current(call);
+        tab=await chrome.tabs.get(pageId);
       }
-      const now = await chrome.tabs.get(pageId);
-      if (now.status === 'loading') await waitLoad(pageId, 10000);
-      current(call);
+      return tab.status !== 'loading' && !tab.pendingUrl ||
+        waitLoad(pageId,Math.max(0,deadline-performance.now()));
     });
+    current(call);
+    if (!complete && (await target(pageId,call)).status==='loading') return loadingReceipt(pageId,call,result);
     if(call.opened)await observeConfirmation(pageId,call);
     current(call);
     const reply={ ...result, after: await methods.snapshot({ pageId, ...AFTER }, call) };
@@ -1099,13 +1114,13 @@ async function reloadAndWait(pageId) {
 
 async function waitLoad(pageId, timeout = 10000) {
   let finish, timer;
-  const done = new Promise((resolve) => { finish = resolve; timer = setTimeout(resolve, timeout); });
-  const onUpdated = (id, change) => { if (id === pageId && change.status === 'complete') finish(); };
+  const done = new Promise((resolve) => { finish = resolve; timer = setTimeout(resolve, timeout, false); });
+  const onUpdated = (id, change) => { if (id === pageId && change.status === 'complete') finish(true); };
   chrome.tabs.onUpdated.addListener(onUpdated);
   try {
     const now = await chrome.tabs.get(pageId).catch(() => null);
-    if (now && now.status === 'complete') finish();
-    await done;
+    if (now && now.status === 'complete' && !now.pendingUrl) finish(true);
+    return await done;
   } finally { clearTimeout(timer); chrome.tabs.onUpdated.removeListener(onUpdated); }
 }
 
@@ -1347,9 +1362,8 @@ const methods = {
     const href = web(url);
     await requireSite(href);
     await checkSite(call,href);
-    if(link.checkPeer)await recheck(call);
     current(call);
-    const id = await measure(call, 'load', () => load(async () => {
+    const {id,complete} = await measure(call, 'load', () => load(async () => {
       const tab = visualWindow?(await chrome.windows.create({url:href,focused:false,type:'normal'})).tabs?.[0]:await chrome.tabs.create({url:href,active:false});
       if(!tab?.id)throw fail('open_uncertain','Check list_pages. Never reopen an uncertain tab.');
       try {
@@ -1367,14 +1381,13 @@ const methods = {
     current(call);
     await target(id,call);
     await group(id, call,title);
-    return loaded(id, call, {controlQuery, controlExact, controlRole, atLoad});
+    return loaded(id, call, {controlQuery, controlExact, controlRole, atLoad},complete);
   },
   async navigate({ pageId, url, controlQuery, controlExact, controlRole, atLoad }, call) {
     const href = web(url);
     await requireSite(href);
     current(call);
     const tab = await target(pageId,call);
-    if (link.checkPeer) await recheck(call);
     current(call);
     if (!owns(pageId, call.session) && (!call.session.snapshots.has(pageId) || tab.pendingUrl)) {
       throw fail('observe_first', 'Take a fresh snapshot before navigating a shared tab.');
@@ -1383,8 +1396,8 @@ const methods = {
     call.session.snapshots.delete(pageId);
     await checkSite(call,href);
     current(call);
-    await measure(call, 'load', () => load(() => chrome.tabs.update(pageId, { url: href })));
-    return loaded(pageId, call, {controlQuery, controlExact, controlRole, atLoad});
+    const {complete}=await measure(call, 'load', () => load(() => chrome.tabs.update(pageId, { url: href })));
+    return loaded(pageId, call, {controlQuery, controlExact, controlRole, atLoad},complete);
   },
   async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, controlExact, controlRole, atLoad }, call, arrival) {
     const tab = arrival?.tab ?? await target(pageId,call);
@@ -1488,11 +1501,11 @@ const methods = {
     invalidateOthers(pageId, call.session);
     call.session.snapshots.delete(pageId);
     await page(pageId, { kind: 'history' });
-    await measure(call, 'load', async () => {
+    const complete=await measure(call, 'load', async () => {
       await sleep(80);
-      await waitLoad(pageId, 8000);
+      return waitLoad(pageId, 8000);
     });
-    return loaded(pageId, call, {});
+    return loaded(pageId, call, {},complete);
   },
   async reload({ pageId, atLoad }, call) {
     const tab = await target(pageId,call);
@@ -1510,7 +1523,6 @@ const methods = {
   async screenshot({ pageId, allowDebugger }, call) {
     const tab = await target(pageId,call);
     await notice(pageId, call);
-    if (link.checkPeer) await recheck(call);
     current(call);
     // captureVisibleTab accepts a window, never a tab. Do not change user focus.
     if (!await chrome.permissions.contains({origins:['<all_urls>']}))
