@@ -1,4 +1,8 @@
+[Keebzy](../README.md) · [Setup](setup.md) · [How it works](architecture.md) · [Reference](reference.md)
+
 # Windows trials
+
+These are historical results from individual Windows builds. Timing excludes model latency. Use them to understand the difference between tool calls and elapsed time.
 
 ## 0.5.2
 

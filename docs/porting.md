@@ -1,18 +1,10 @@
-# Make Keebzy work somewhere new
+[Keebzy](../README.md) · [Setup](setup.md) · [How it works](architecture.md) · [Reference](reference.md)
 
-Keebzy 0.3.0 runs on 64-bit Windows with Google Chrome. Every place it touches the operating system, the browser or an AI app sits behind a small adapter. Adding Edge, a Mac, Linux or another AI app means filling in one of those adapters. The rest of Keebzy stays the same.
+# Add a browser, operating system or client
 
-You don't need to read this yourself. Give your agent a sentence like this and let it work from here:
+Keebzy supports Windows x64 and Chrome. If your AI app can start local MCP servers or run local commands, [connect it directly](setup.md#connect-another-agent). A client adapter automates registration. Only a new browser or operating system needs changes to the control path.
 
-```text
-Read AGENTS.md and docs/porting.md, then make Keebzy work with Microsoft Edge on this PC.
-Show me the plan before you change anything, keep every safety rule, and run the tests when you're done.
-```
-
-Swap in "my Mac", "Linux", "Brave" or the name of your AI app.
-
-> [!IMPORTANT]
-> None of the ports below have been built or tested yet. They describe what changes, not something that already works. Test a new port in a separate browser profile before using it for real work.
+The ports below describe proposed work. Test any new port in isolation before using it on a real profile.
 
 ## Start with `plan`
 
@@ -29,7 +21,7 @@ Run `keebzy plan browser --json`, or use `desktop` or `both` instead of `browser
 | Self-update and cleanup | `src/setup.rs`, `schedule_replace` and `cleanup_after_exit` | Windows waits for the running copy to exit. Other systems already rename in place. | Usually nothing. |
 | Other computer-use apps | `src/peer.rs` | Looks for a Windows event and the local Muse log. Other systems report that no outside controller is detected. | Optional. Add a signal if the target has one. |
 | Desktop control | `src/desktop.rs` and `src/Desktop.cs` | Compiles a UI Automation helper with the .NET Framework compiler. It talks JSON over standard input and output and draws the owner bar with Stop and approvals. | Write a helper that speaks the same JSON. Use the Accessibility API on macOS or AT-SPI on Linux. |
-| Browser extension | `extension/` | A Chromium Manifest V3 extension. It uses `nativeMessaging`, `tabGroups`, `scripting`, `storage` and `alarms`. The `key` in `manifest.json` gives it the same ID in any Chromium browser. | Nothing for Chromium browsers. Firefox needs its own manifest and API changes. |
+| Browser extension | `extension/` | A Chromium Manifest V3 extension. It uses `nativeMessaging`, `tabGroups`, `scripting`, `storage`, `alarms` and `debugger`. The `key` in `manifest.json` gives it the same ID in any Chromium browser. | Nothing for Chromium browsers. Firefox needs its own manifest and API changes. |
 | Agents overlay | `src/activity.rs`, `src/Overlay.cs`, `src/desktop.rs` | Each `keebzy mcp` process publishes name, color, route, action and title to `state/activity/`. The desktop helper shows one overlay and Stop/Resume on Windows. Browser-only installs use the tab groups and toolbar popup. | Optional for another OS: render the same activity files in a native top bar, or rely on the browser popup. Never publish URLs or typed values. |
 | AI app setup | `src/clients.rs` | `connect` knows the config files of seven apps. | Add the new app's config path and format. Any MCP app can already use the manual entry in the [manual](reference.md). |
 

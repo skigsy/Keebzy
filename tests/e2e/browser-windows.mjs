@@ -8,12 +8,14 @@ import {copyFileSync} from 'node:fs';
 // keebzy remove. It never touches an existing browser profile.
 import {grantedFixture} from './fixture-extension.mjs';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { museFixture } from './muse.mjs';
@@ -319,6 +321,34 @@ try {
     // Reconnecting the paired profile invalidates this client's observations.
     await agent.ok('list_pages');
     console.log('remaining cases use a pre-granted, disposable fixture manifest');
+  });
+
+  if (!controller) await step('a terminal agent can keep its tab across separate shell commands', async () => {
+    const script = fileURLToPath(new URL('../../scripts/terminal.ps1', import.meta.url));
+    // The fixture HTTP server must keep serving pages while the shell waits.
+    async function terminal(...args) {
+      const pending = promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File', script, ...args],
+        { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      pending.child.stdin.end();
+      const result = await pending;
+      return JSON.parse(result.stdout);
+    }
+    const { session } = await terminal('start', '-Root', root, '-Client', 'Terminal test');
+    async function call(tool, args = {}) {
+      const result = await terminal('call', '-Session', session, '-Tool', tool, '-Arguments', JSON.stringify(args));
+      assert.ok(!result.isError, tool);
+      return JSON.parse(result.content[0].text);
+    }
+    try {
+      assert.ok(Array.isArray((await call('list_pages')).pages));
+      const { pageId } = await call('new_page', { url: site + '/form?terminal' });
+      if (both) assert.ok(Array.isArray((await call('list_windows')).windows));
+      assert.ok((await call('list_pages')).pages.some(page => page.pageId === pageId));
+      assert.ok((await call('take_snapshot', { pageId })).controls.length);
+      await call('close_page', { pageId });
+    } finally {
+      assert.equal((await terminal('stop', '-Session', session)).closed, true);
+    }
   });
 
   await step('page reads expose bounded phase timings and issue one notice per load',async()=>{

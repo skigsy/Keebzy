@@ -17,6 +17,12 @@ function Assert-ReleaseFile([string]$Folder,[string]$Name,[string]$Expected) {
 $required=@('KeebzyMode.exe','keebzy-owner.ps1','stage-managed.ps1','test-release.ps1','keebzy.exe','KeebzySetup.exe','LICENSE','README.md','docs/reference.md','docs/porting.md','docs/trials.md','Inter-OFL.txt',
     'managed/T3PresenceOverlay.exe','managed/T3CuaDesktop.exe','managed/cua-pointer.mjs','managed/desk.mjs','managed/driver.mjs',
     'managed/handoff.mjs','managed/profile.mjs','managed/route.mjs','managed/verified.mjs')
+if ($m.ContainsKey('agentSetup')) {
+    if ($m.agentSetup -ne 1) { throw 'Unknown agent setup layout' }
+    $required += @('AGENTS.md','scripts/agent-setup.ps1','scripts/terminal.ps1','assets/fonts/OFL.txt',
+        'docs/setup.md','docs/architecture.md','docs/verification.md','docs/owner-signing.md','docs/adr/0001-architecture.md',
+        'docs/media/keebzy-wordmark.png','docs/media/connections.png','docs/media/desk.png','docs/media/agent-colors.png')
+}
 $extension=@('approve.html','approve.js','idle.png','inter-OFL.txt','inter.woff2','keebzy-wordmark.png','keebzy-wordmark.svg','manifest.json','owner.css','paused.png','popup.html','popup.js','review.png','solid.png','worker.js')
 if((Compare-Object -CaseSensitive $required @($m.files.Keys)) -or (Compare-Object -CaseSensitive $extension @($m.extension.Keys))){
     throw 'Incomplete or unexpected release inventory'

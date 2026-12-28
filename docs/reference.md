@@ -1,31 +1,18 @@
-# Keebzy manual
+[Keebzy](../README.md) · [Setup](setup.md) · [How it works](architecture.md) · **Reference**
 
-Everything the [front page](../README.md) skips: setup commands, tools, settings, data handling and development. Your agent reads this during install, so you rarely need to.
+# Keebzy reference
 
-**Status:** development preview 0.5.17. Commands, tool names and local file formats may change between previews.
+Windows x64 preview 0.5.17. The interface and local file formats may change between previews.
 
-This preview supports **browser**, **desktop** and **both** on Windows. Desktop control requires an interactive, non-elevated x64 session with the .NET Framework compiler, Windows Forms and UI Automation. Run `plan` to check this machine. See [the architecture decision](adr/0001-architecture.md).
+[Modes](#choose-how-agents-work) · [Sessions](#running-several-agents) · [Chrome](#browser-tools) · [Windows](#windows-apps) · [Privacy](#access-and-local-data) · [Commands](#commands) · [Removal](#upgrade-or-remove)
 
 ## Start with an agent
 
-Paste this into an agent that can run commands on your PC. For manual setup, follow the [build and install guide](#setup-profiles).
-
-```text
-Install Keebzy from source on this Windows PC using https://github.com/skigsy/Keebzy.
-Read AGENTS.md and docs/reference.md first. Check the build requirements
-and tell me what’s missing. Ask whether I want browser control, desktop
-control or both. Build it, show me the plan and install only what I choose.
-For Chrome, explain the required debugger permission and when Keebzy uses
-it before guiding me through loading the extension in my chosen profile
-and granting site access. With my permission, connect this app and run
-keebzy verify. Show me Stop, Esc, Resume, approvals and removal.
-```
+Follow [agent setup](setup.md). The script uses the verified Windows package and checks for an existing installation first.
 
 ## Setup profiles
 
-The same Windows executable runs the command line and the guided setup. Launch `KeebzySetup.exe` without arguments to review the scope before installation. Choose Chrome only, Windows only or both, then select **Install Keebzy**. Nothing is preselected. In Chrome, load the displayed folder, open the popup and choose the sites you want to allow. Select **Verify installation** and copy the MCP entry. Existing installs offer **Check installation** and **Upgrade**. Use your controller deployment workflow for managed upgrades. Explicit CLI modes and JSON output remain available.
-
-![Setup before selecting a mode](media/installer.png)
+Choose just the access you need. Browser control requires Chrome 116 or later. Desktop control needs an interactive, non-elevated Windows session. A combined installation can switch between both.
 
 | Choice | Preview command | Access |
 | --- | --- | --- |
@@ -34,13 +21,15 @@ The same Windows executable runs the command line and the guided setup. Launch `
 | Advanced | `keebzy plan --profile advanced` | Both |
 | Managed | `keebzy plan desktop --profile managed` | Explicit mode required. No remote enrollment or additional privileges. |
 
-Substitute `install` for `plan` after choosing. Inspect local choices with `keebzy config`. Use `config set protected-apps example.exe` to extend the built-in exclusions and `config set blocked-sites example.org` for a browser block. Each setting replaces its previous custom list. Keep settings, pairing data and the installation root private.
+For manual installation, substitute `install` for `plan` after choosing. Inspect local choices with `keebzy config`. Use `config set protected-apps example.exe` to extend the built-in exclusions and `config set blocked-sites example.org` for a browser block. Each setting replaces its previous custom list. Keep settings, pairing data and the installation root private.
 
-## Setup commands (what the agent runs)
+<a id="setup-commands-what-the-agent-runs"></a>
 
-For source builds, use a standard Windows x64 account, stable Rust with the MSVC toolchain, and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The C compiler builds bundled SQLite. Building the embedded desktop helper also requires the .NET Framework 4.x compiler. Run `cargo fetch --locked` once before an offline build. Browser modes also need Google Chrome 116 or newer. Your agent client must support local MCP servers over standard input and output.
+## Build from source
 
-Open PowerShell in the checkout. Build a self-contained executable once, check the mode you want, then install. Replace `browser` with `desktop` for Windows apps only or `both` for both routes.
+For source builds, use a standard Windows x64 account, stable Rust with the MSVC toolchain, and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The C compiler builds bundled SQLite. Building the embedded desktop helper also requires the .NET Framework 4.x compiler. Run `cargo fetch --locked` once before an offline build. Browser modes also need Google Chrome 116 or newer. Use PowerShell 7 and Node 24 for the release scripts. For deterministic builds include the Visual Studio Roslyn compiler component.
+
+From the checkout, build the executable and check the requested mode. Replace `browser` with `desktop` for Windows apps only or `both` for both routes.
 
 Before installing, review [access and local data](#access-and-local-data). Browser control can read and change HTTP and HTTPS pages in the paired Chrome profile. Try a dedicated profile first. [Automatic coexistence](#external-controllers) checks local Muse session events when available. To skip external checks, append `--yield-to off` to both commands that select a mode.
 
@@ -51,31 +40,27 @@ Before installing, review [access and local data](#access-and-local-data). Brows
 
 The release script links the C runtime statically and stages `dist\keebzy.exe`, README and LICENSE, so the installed copy does not need a separate Visual C++ runtime DLL. If you prefer building directly, `cargo build --release --locked` produces `target\release\keebzy.exe`; use that path in place of `.\dist\keebzy.exe` below.
 
-If the plan says **Ready**, install that same mode. Running `keebzy setup` without a mode walks through the same choice; `keebzy setup browser` installs the named mode directly. This creates a per-user installation in `%LOCALAPPDATA%\Keebzy`. Desktop setup installs the embedded helper and verifies its bytes. Desktop-only installs skip Chrome registration and steps 1 and 2 below.
+When the plan is ready and the owner approves, install the requested mode. This creates a per-user installation in `%LOCALAPPDATA%\Keebzy`. Desktop setup installs the embedded helper and verifies its bytes. Desktop-only installs skip Chrome registration.
 
 ```powershell
 .\dist\keebzy.exe setup browser
 ```
 
-1. In the Chrome profile the agent should use, open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and select the printed `extension` folder.
-2. Chrome requires debugger access at install time. Ordinary actions use extension APIs. Only an explicit trusted click, trusted key or exact-tab screenshot can attach the debugger to a single observed tab. Chrome may show a debugging banner during that action. Pin Keebzy. Its popup should say **Connected to this profile**. The first profile to connect is the paired one. Open **Site access**, enter the full HTTP or HTTPS address and click **Allow this site**. Chrome grants access to that scheme and host across ports. Only choose **Allow all sites and tab screenshots** if you want the broader grant. **Remove site access** revokes grants. The blocklist still applies. Check existing grants after an upgrade.
-3. Add the printed MCP entry to your agent client, or let Keebzy patch a known client's config with a backup:
-   ```powershell
-   .\dist\keebzy.exe clients
-   .\dist\keebzy.exe connect claude-code
-   ```
-   `connect` supports `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `cline`, `vscode` and `codex`. Each edit is verified and leaves a `.keebzy.bak` beside the file. `--allow` with `claude-code` also adds `mcp__keebzy` to its permission allowlist so normal tools do not need a prompt on every call. `disconnect <client>` reverses the edit. For JSON clients the equivalent manual entry is:
-   ```json
-   {"mcpServers": {"keebzy": {"command": "C:\\Users\\you\\AppData\\Local\\Keebzy\\keebzy.exe", "args": ["mcp"]}}}
-   ```
-   Add `"--client", "Name"` to `args` (or set `KEEBZY_CLIENT`) to choose the name shown while it works. Otherwise Keebzy shows the product name for clients it recognizes, such as Claude Code, Codex, Cursor, VS Code, Windsurf, Cline, Gemini CLI, Antigravity and T3 Code, and the reported name for anything else.
-4. Run `& "$env:LOCALAPPDATA\Keebzy\keebzy.exe" verify` in PowerShell. For a custom install, use the printed path. The installer leaves PATH unchanged. Verification checks the adapters, private state, loaded extension version and tool list. A successful install check can still show **Browser connected: no** when Chrome is closed. Open the paired profile, check the popup and run verification again. `keebzy doctor` runs the same checks with plain-language fixes for common problems.
+For browser access, [pair the extension](setup.md#pair-chrome). [Connect the agent](setup.md#connect-another-agent) to the installed runtime. The equivalent manual MCP entry for JSON clients is shown below. Replace the example with the actual installed path.
 
-For a first check, ask your agent to list open tabs with `list_pages` or, in desktop mode, list windows with `list_windows`. Neither needs to click or type. If your client cannot start Keebzy, check the command path and the `mcp` argument in its configuration.
+```json
+{"mcpServers": {"keebzy": {"command": "C:\\Users\\you\\AppData\\Local\\Keebzy\\keebzy.exe", "args": ["mcp"]}}}
+```
+
+Add `"--client", "Name"` to `args` (or set `KEEBZY_CLIENT`) to choose the name shown while it works. Otherwise Keebzy shows the product name for clients it recognizes, such as Claude Code, Codex, Cursor, VS Code, Windsurf, Cline, Gemini CLI, Antigravity and T3 Code, and the reported name for anything else.
+
+Run `& "$env:LOCALAPPDATA\Keebzy\keebzy.exe" verify` in PowerShell. For a custom install, use the printed path. The installer leaves PATH unchanged. Verification checks the adapters, private state, loaded extension version and tool list. A successful install check can still show **Browser connected: no** when Chrome is closed. Open the paired profile, check the popup and run verification again. `keebzy doctor` runs the same checks with plain-language fixes for common problems.
+
+[Verify the connection in the active conversation](setup.md#verify-this-conversation) before reporting success.
 
 ## Choose how agents work
 
-Keebzy starts in **Copilot**. Choose a default in the owner controls, set a preference for an integration or override one session. The session wins, then the integration, then your default. Use the inheritance option to clear an override. A site, prompt or tool call cannot change modes.
+Keebzy starts in **Copilot**. Choose a default in the owner controls, set a preference for an integration or override one session. The session wins, then the integration, then your default. Use the inheritance option to clear an override. Browser actions cannot change the mode. Local command access under the installing account may allow changes through the [native CLI](#native-mode-and-settings-cli).
 
 | Mode | What happens |
 | --- | --- |
@@ -196,7 +181,7 @@ Open **Settings** from the tray. Activity puts paused routes first. Check the ag
 
 From an independent command channel on the managed computer, run `keebzy holds` or `keebzy holds --json`. This works while desktop control is paused. The same inventory is available through `& $owner show holds`. It includes the global Stop, the gate for new arrivals, each paused route, its origin in UTC and the exact command to preview. Earlier holds may have no recorded cause. Check the last action before releasing anything.
 
-A remote release requires the owner's signature. Follow the [owner signing instructions](https://github.com/skigsy/Keebzy/blob/v0.5.9/docs/owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
+A remote release requires the owner's signature. Follow the [owner signing instructions](owner-signing.md) for enrollment and the independent signing terminal. Choose `ResumePublicKey` to enable signed recovery without changing ordinary mode, settings or permission commands. The broader `OwnerPublicKey` also locks direct settings writes. If both are enrolled, only the dedicated key can release a route. Use separate certificates and keep private keys away from the agent.
 
 ```powershell
 # On the managed computer. Use ./keebzy-owner.ps1 in a release package.

@@ -1,4 +1,8 @@
+[Keebzy](../../README.md) · [Current architecture](../architecture.md) · [Reference](../reference.md)
+
 # 1. One binary, replaceable adapters, browser first
+
+Historical design record. See the [current setup guide](../setup.md) for supported clients and access.
 
 Accepted December 16, 2026. Milestone 1, browser-only setup for Chrome on Windows, implements it. The product was named AnyHelm until December 17, 2026.
 

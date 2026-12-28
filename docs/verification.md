@@ -1,3 +1,5 @@
+[Keebzy](../README.md) · [Setup](setup.md) · [How it works](architecture.md) · [Reference](reference.md)
+
 # Windows verification
 
 The Windows workflow checks the exact checkout for each run. It uploads a JSON receipt with the commit, tool versions, SHA-256 digests, Windows setup signature status and browser test names. No installer, profile, host ID, screenshots or desktop logs are uploaded. The job compares the complete unsigned ZIP from two builds with different source and target directories on the same runner. Compare a downloaded release with the digests for that release.
@@ -18,6 +20,18 @@ Get-Content "$tools/trial/verification.json"
 ```
 
 The check builds from the lockfile offline, tests the controller, verifies an unpacked ZIP against the original manifest and exercises its browser executable. Two clients contend for a tab. The test checks the original URL again after the second client uses a separate tab. It also covers stale controls, Stop, observation after resume and removal.
+
+## Agent connections
+
+In PowerShell 7 from the checkout, use a new temporary directory for each test. The setup test requires the [pinned 0.5.17 Windows runtime](https://github.com/skigsy/Keebzy/releases/download/v0.5.17/keebzy.exe) as `$package`. The script verifies its digest before installation.
+
+```powershell
+$work = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
+.\tests\agent-setup.ps1 -Work "$work\setup" -Package $package
+.\tests\terminal.ps1 -Work "$work\terminal"
+```
+
+The setup test uses temporary client settings. It checks reuse, backups, scope and Stop. The terminal test uses an isolated protocol fixture. The browser suite also starts a terminal session and uses one tab across separate shell processes. Run the combined suite to check the return from a Windows read.
 
 ## Reproducing the unsigned package
 

@@ -1,3 +1,5 @@
+[Keebzy](../README.md) · [Setup](setup.md) · [How it works](architecture.md) · [Reference](reference.md)
+
 # Signing one managed owner command
 
 Use this only if you already have an independent, trusted Windows terminal with a dedicated owner-controlled RSA certificate. Keep the private key inaccessible to agents, including agents running under your Windows account. Never send the certificate with a private key, a PIN or a password to the managed computer. A chat message, even one with a sender label, cannot sign a request.
