@@ -2,7 +2,7 @@
 
 # Keebzy reference
 
-Windows x64 source 0.5.19. The setup script still downloads the published 0.5.17 preview.
+Windows x64 preview 0.5.20.
 
 [Modes](#choose-how-agents-work) · [Sessions](#running-several-agents) · [Chrome](#browser-tools) · [Windows](#windows-apps) · [Privacy](#access-and-local-data) · [Commands](#commands) · [Removal](#upgrade-or-remove)
 

@@ -1,10 +1,11 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
+// Tokens change on every read. These fields must stay stable through edits.
+const stable=['role','name','key','editable','clickable','checked','expanded','selected'];
 // Keep only a digest between calls. A new observation must agree before any write.
 export function signature(state){
- return createHash('sha256').update(JSON.stringify([state.identity,state.items.map(
-  ({role,name,key,editable,clickable,value,disabled,checked,expanded,selected})=>
-   [role,name,key,editable,clickable,value,disabled,checked,expanded,selected])])).digest('hex');
+ return createHash('sha256').update(JSON.stringify([state.identity,state.items.map(item=>
+  [item.value,item.disabled,...stable.map(k=>item[k])])])).digest('hex');
 }
 // The model supplies the entire plan. Observations can stop it, never add instructions.
 const label={type:'string',minLength:1,maxLength:299};
@@ -60,12 +61,13 @@ function checkFill(before,target,step,click,lastFill){
   const field=find(state,step);
   const applied=field.value===step.value;
   const button=click&&find(state,click);
-  const expected=before.items.map(item=>{
-   if(item===target&&applied)return {...item,value:step.value};
-   if(item===originalButton)return {...item,disabled:button.disabled};
-   return item;
-  });
-  if(signature({...before,items:expected})!==signature(state))throw Error('Unexpected form change.');
+  // Both snapshots are already in memory. Compare them directly instead of
+  // serializing and hashing the whole form twice on every validation poll.
+  if(before.items.length!==state.items.length||before.items.some((item,i)=>{
+   const next=state.items[i];
+   return next.value!==(item===target&&applied?step.value:item.value)||
+    item!==originalButton&&item.disabled!==next.disabled||stable.some(k=>item[k]!==next[k]);
+  }))throw Error('Unexpected form change.');
   return applied&&(!lastFill||!button?.disabled);
  };
 }
@@ -106,9 +108,9 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
     // one fresh observation if the expected change is still pending.
     const deadline=performance.now()+1500;
     for(let reads=1;;reads++){
-     state=await io.read(s.expect);
+     state=await io.read();
      check();
-     if(state.identity!==initial)throw Error('Document or window changed.');
+     if(state?.identity!==initial)throw Error('Document or window changed.');
      if(filled){
       if(filled(state))break;
      }else{
@@ -144,7 +146,7 @@ export function protectedLabel(label){
   /(?:^|[^\p{L}])[mut]?pin|pin(?:$|[^\p{L}])/iu.test(label)||/[a-z]PIN|[pP]in[A-Z]/.test(label);
 }
 export function view(s){
- if(!s?.elements_complete||s.truncated||!Array.isArray(s.elements)||!s.snapshot_id)return;
+ if(s?.elements_complete!==true||s.truncated||s.degraded||!Array.isArray(s.elements)||!s.snapshot_id)return;
  return {
   identity:JSON.stringify([s.pid,s.window_id,s.window_title,s.app_name]),
   items:s.elements.map(t=>{
@@ -165,17 +167,10 @@ export function windowState(state,target){
  return state.window_id===target.window_id?state:{...state,window_id:target.window_id};
 }
 
-export async function readWindow(call,target,knownCount=0){
- const request={...target,tree_format:'elements',include_accessibility_tree:true,include_screenshot:false};
- const read=async options=>{
-  const state=await call('get_window_state',{...request,...options});
-  return windowState(state,target);
- };
- const expanded={max_elements:1500,full_output:true,timeout_ms:12000};
- if(knownCount>500)return read(expanded);
- const first=await read({max_elements:500});
- if(!first.truncated&&first.elements_complete!==false)return first;
- const full=await read(expanded);
- if(full.window_title!==first.window_title||full.app_name!==first.app_name)throw Error('Window changed. Inspect again.');
- return full;
+export async function readWindow(call,target){
+ // Apply the full walk budget once. Request only elements, without a second
+ // markdown copy, a screenshot or a projection that could hide duplicates.
+ const state=await call('get_window_state',{...target,tree_format:'elements',
+  include_accessibility_tree:true,include_screenshot:false,max_elements:1500,max_depth:25,timeout_ms:12000});
+ return windowState(state,target);
 }

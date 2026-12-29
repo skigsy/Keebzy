@@ -451,6 +451,9 @@ sealed class DesktopDriver {
     [DllImport("user32.dll")]static extern bool EnumWindows(Visitor visit,IntPtr data);
     [DllImport("user32.dll")]static extern bool EnumChildWindows(IntPtr parent,Visitor visit,IntPtr data);
     [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")]static extern int GetWindowLong(IntPtr window,int index);
+    [DllImport("user32.dll")]static extern IntPtr SendMessageTimeout(IntPtr window,uint message,IntPtr wParam,IntPtr lParam,uint flags,uint timeout,out IntPtr result);
     [DllImport("user32.dll")]static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr window,int command);
     [DllImport("user32.dll")]static extern bool SetForegroundWindow(IntPtr window);
@@ -868,7 +871,7 @@ sealed class DesktopDriver {
                     if(verified&&(!args.ContainsKey("deadlineMs")||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"])))
                         throw new Exception("deadline_before_input");
                 }
-                var invoke=action=="invoke"?(InvokePattern)target.el.GetCurrentPattern(InvokePattern.Pattern):null;
+                var invoke=action=="invoke"?PrepareInvoke(win,target):null;
                 var edit=action=="set_value"?(ValuePattern)target.el.GetCurrentPattern(ValuePattern.Pattern):null;
                 File.WriteAllText(barrier,Token());
                 Action beforeInput=()=>{
@@ -878,7 +881,7 @@ sealed class DesktopDriver {
                 };
                 beforeInput();
                 try{
-                    if(action=="invoke")invoke.Invoke();
+                    if(action=="invoke")invoke();
                     else if(action=="set_value"){
                         edit.SetValue(value);
                         if(args.ContainsKey("expectedName")){
@@ -977,8 +980,8 @@ sealed class DesktopDriver {
                     try{
                         start=GetForegroundWindow();
                         Validate(key);CheckTarget(win,press);owner.CheckPeer();focus();owner.Check(epoch);
-                        var invoke=(InvokePattern)press.el.GetCurrentPattern(InvokePattern.Pattern);
-                        focus();owner.Check(epoch);invoke.Invoke();
+                        var invoke=PrepareInvoke(win,press);
+                        focus();owner.Check(epoch);invoke();
                         pressed=true;owner.Flash(press.bounds,win.handle);
                     }catch(Exception ex){
                         throw new Exception("invoke_uncertain: all "+done+" fields were set, but activating "+press.label+" failed or is uncertain ("+ex.GetBaseException().Message+"). Observe again and never replay.");
@@ -1115,6 +1118,30 @@ sealed class DesktopDriver {
         for(int i=count-2;i>=0;i--)input.Add(new KeyInput{type=1,wVk=steps[i].vk,dwFlags=(steps[i].extended?1u:0u)|2u});
         if(SendInput((uint)input.Count,input.ToArray(),Marshal.SizeOf(typeof(KeyInput)))!=input.Count)
             throw new InvalidOperationException();
+    }
+    // The WinForms UIA proxy can wait several seconds before activating an
+    // ordinary button. Use its own synchronous button message only when the
+    // native control and the already checked UIA element are the same.
+    static Action PrepareInvoke(Window win,Target target){
+        var pattern=(InvokePattern)target.el.GetCurrentPattern(InvokePattern.Pattern);
+        if(target.kind!="Button"||target.sensitive)return pattern.Invoke;
+        var hwnd=new IntPtr(target.el.Current.NativeWindowHandle);
+        var cls=new StringBuilder(256);
+        const int GWL_STYLE=-16,BS_OWNERDRAW=11;
+        if(hwnd==IntPtr.Zero||GetClassName(hwnd,cls,cls.Capacity)==0||
+           !cls.ToString().StartsWith("WindowsForms10.BUTTON.app.",StringComparison.Ordinal)||
+           (GetWindowLong(hwnd,GWL_STYLE)&15)!=BS_OWNERDRAW)return pattern.Invoke;
+        if(!Automation.Compare(AutomationElement.FromHandle(hwnd),target.el))throw new Exception("target_changed");
+        return ()=>{
+            int pid;
+            if(GetWindowThreadProcessId(hwnd,out pid)==0||pid!=win.pid||GetAncestor(hwnd,2)!=win.handle||
+               !IsWindowVisible(hwnd)||!IsWindowEnabled(hwnd))throw new Exception("target_changed");
+            // An unacknowledged activation may already have run. Never fall back.
+            const uint BM_CLICK=0xF5,SMTO_ABORTIFHUNG=2,SMTO_ERRORONEXIT=32;
+            IntPtr result;
+            if(SendMessageTimeout(hwnd,BM_CLICK,IntPtr.Zero,IntPtr.Zero,SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,5000,out result)==IntPtr.Zero)
+                throw new Exception("dispatch_uncertain");
+        };
     }
     static void CheckTarget(Window w,Target t){
         var p=t.el.Current;

@@ -52,6 +52,19 @@ const decision = (id, value) => writeFileSync(join(reviewsDir, id + '.decision')
 writeFileSync(join(work, 'passenger.json'), policy('passenger'));
 const fixtureSource = readFileSync(fileURLToPath(new URL('WindowFixture.cs', import.meta.url)), 'utf8')
   .replace('Interval=60000','Interval=180000')
+  .replace('class WindowFixture : Form', `class ProbeButton : Button {
+        [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]static extern IntPtr GetFocus();
+        protected override void WndProc(ref Message m){
+            if(m.Msg!=0xF5){base.WndProc(ref m);return;}
+            var foreground=GetForegroundWindow();var focus=GetFocus();
+            base.WndProc(ref m);
+            File.AppendAllText(Text=="Test only"?"reviewed-messages":"button-messages",foreground==GetForegroundWindow()&&focus==GetFocus()?"1":"!");
+        }
+    }
+    class WindowFixture : Form`)
+  .replace('var increment=new Button','var increment=new ProbeButton')
+  .replace('var b=new Button','var b=new ProbeButton')
   .replace('    static int SampleEdges', `    delegate bool Visit(IntPtr h, IntPtr state);
     [DllImport("user32.dll")]static extern bool EnumWindows(Visit visit,IntPtr state);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetWindowText(IntPtr h,System.Text.StringBuilder text,int length);
@@ -469,6 +482,7 @@ try {
     await routineClient.call('desktop_action', { window: lw.window, element: le.element, action: 'invoke' });
     const secondMs = Date.now() - secondStart;
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '3');
+    assert.equal(readFileSync(join(work, 'button-messages'), 'utf8'), '111', 'one direct activation per routine invoke, unchanged focus');
     assert.deepEqual(pendingCards(), []);
     console.log('ok  desktop readback, routine Copilot without responder, screenshot, focus and invalid key guard', {firstMs,secondMs});
     // One routine call fills several fields, activates a control and returns
@@ -503,6 +517,7 @@ try {
     assert.ok(!existsSync(skipReadback),'fixture must withhold the first readback');
     assert.equal(verified.data.completed,1);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
+    assert.equal(readFileSync(join(work,'button-messages'),'utf8'),'111111','fill and verified steps share the single button dispatch');
     await routineClient.call('run_verified',{window:lw.window,first:firstIncrement,
       steps:[{action:'click',name:'Increment',expectText:'Count: 7'}]},/stale_element|observe_windows_first/);
     assert.equal(readFileSync(join(work,'count'),'utf8'),'6');
@@ -569,7 +584,9 @@ try {
     };
     const one = await reviewAction('Test only','deny',/owner_declined/);
     assert.ok(!one.task && !existsSync(join(work,'acted')));
+    assert.ok(!existsSync(join(work,'reviewed-messages')));
     await reviewAction('Test only','once');
+    assert.equal(readFileSync(join(work,'reviewed-messages'),'utf8'),'1','approved activation preserves focus');
     assert.ok(existsSync(join(work,'acted')));rmSync(join(work,'acted'));
     const task = await reviewAction('Export Budget.pdf','all');
     assert.ok(task.task);
@@ -606,6 +623,7 @@ try {
       if(!stillWaiting.some(c=>c.id===card.id))await waiting; // Report the actual cancellation reason.
       assert.deepEqual(stillWaiting.map(c=>c.id),[card.id]);
       decision(card.id,'deny');await waiting;
+      assert.equal(readFileSync(join(work,'reviewed-messages'),'utf8'),'11','only the authorized client activated the button');
       const paused=join(stateDir,'paused');mkdirSync(paused,{recursive:true});
       writeFileSync(join(paused,pilot),'1');
       await routineClient.call('list_windows',{},/session_suspended/);

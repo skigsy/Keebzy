@@ -23,7 +23,7 @@ The check builds from the lockfile offline, tests the controller, verifies an un
 
 ## Agent connections
 
-In PowerShell 7 from the checkout, use a new temporary directory for each test. The setup test requires the [pinned 0.5.17 Windows runtime](https://github.com/skigsy/Keebzy/releases/download/v0.5.17/keebzy.exe) as `$package`. The script verifies its digest before installation.
+In PowerShell 7 from the checkout, use a new temporary directory for each test. The setup test requires the [pinned 0.5.20 Windows runtime](https://github.com/skigsy/Keebzy/releases/download/v0.5.20/keebzy.exe) as `$package`. The script verifies its digest before installation.
 
 ```powershell
 $work = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {executeVerified,view,readWindow} from '../../integrations/cua/verified.mjs';
+import {executeVerified,view,readWindow,signature} from '../../integrations/cua/verified.mjs';
 const target={pid:8,window_id:9};
 const raw=(elements=[])=>({...target,snapshot_id:'s',elements_complete:true,window_title:'Work',app_name:'app',elements});
 const button=label=>({role:'Button',label,enabled:true});
@@ -56,11 +56,27 @@ test('a disabled button alone or an unchanged fill cannot trigger input',async()
   assert.equal(sent,0);
  }
 });
+test('readback ignores renewed tokens but catches unrelated changes before the next action',async()=>{
+ const other={...city('One'),label:'Street',element_token:'old'};
+ for(const change of [{checked:true},{selected:true},{expanded:true},{value:'Two'},{enabled:false},
+    {is_password:true},{label:'Region'},{role:'Button'},{depth:2},{frame:[0,0,42,10]}]){
+  const fresh={...other,element_token:'new'};
+  const digest=x=>signature(view(raw([x])));
+  assert.equal(digest(other),digest(fresh));
+  assert.notEqual(digest(other),digest({...fresh,...change}));
+  const sent=[];
+  await assert.rejects(executeVerified([fill,step],{
+   async read(){return view(raw([city(sent.length?'Paris':''),button('Next'),sent.length?{...fresh,...change}:other]))},
+   async act(_,s){sent.push(s.action)}
+  }),/Step 1 effect uncertain.*Unexpected form change/);
+  assert.deepEqual(sent,['fill']);
+ }
+});
 test('a large order form can revalidate Next between edits without losing the selected window',async()=>{
  const edits=['Company','Contact','Street','City','Region','Postcode','Notes'].map((name,i)=>({...fill,name,value:'entry '+i}));
  for(const fault of [null,'sibling','replaced','overwritten','duplicate','unrelated','stopped']){
   const sent=[],limits=[],cancel=new AbortController();
-  let count=0,checks=0;
+  let checks=0;
   const plan=executeVerified([...edits,step],{
    async act(item,s){
     assert.equal(item.token,s.name+limits.length,'each dispatch uses its latest token');
@@ -69,6 +85,7 @@ test('a large order form can revalidate Next between edits without losing the se
    async read(){
     const state=await readWindow(async(_,args)=>{
      limits.push(args.max_elements);
+     assert.equal(args.query,undefined);
      const last=sent.length===edits.length;
      if(last)checks++;
      // Next briefly disables after Street. Notes appears one read before Next is ready.
@@ -87,8 +104,7 @@ test('a large order form can revalidate Next between edits without losing the se
      if(sent.at(-1)==='Next')elements.push(button('Ready'));
      const slice=elements.slice(0,args.max_elements).map((el,i)=>({...el,element_index:i,element_token:el.label+limits.length}));
      return {...raw(slice),window_id:last&&fault==='sibling'?10:'9',truncated:slice.length<elements.length};
-    },target,count);
-    count=state.elements.length;
+    },target);
     return view(state);
    }
   },cancel.signal);
@@ -101,18 +117,37 @@ test('a large order form can revalidate Next between edits without losing the se
    assert.deepEqual(sent,edits.map(s=>s.name));
    assert.equal(checks,1);
   }
-  assert.equal(limits[0],500);
-  assert.ok(limits.slice(1).every(limit=>limit===1500));
+  assert.ok(limits.every(limit=>limit===1500));
  }
 });
-test('a known large window needs one complete read on each verification',async()=>{
- const calls=[];
- const state=await readWindow(async(_,args)=>{
-  calls.push(args.max_elements);
-  return {...raw(),truncated:args.max_elements<900};
- },target,900);
- assert.deepEqual(calls,[1500]);
- assert.equal(state.truncated,false);
+test('every result requires a complete, unfiltered, same-window read',async()=>{
+ for(const fault of [null,'duplicate','partial','sibling','degraded']){
+  let sent=0;
+  const limits=[];
+  const plan=executeVerified([fill,step],{
+   async act(item,s){assert.equal(item.token,s.name+sent);sent++},
+   async read(){
+    return view(await readWindow(async(_,args)=>{
+     assert.equal(args.query,undefined);
+     limits.push(args.max_elements);
+     const elements=sent<2?[{...city(sent?'Paris':''),element_token:'City0'},
+       {...button('Next'),element_token:'Next'+sent}]:[button('Already Ready'),button('Ready')];
+     const data=raw(elements);
+     if(sent===2){
+      if(fault==='duplicate')elements.push(button('Ready'));
+      if(fault==='partial')data.elements_complete=false;
+      if(fault==='degraded')data.degraded=true;
+      if(fault==='sibling')data.window_id=10;
+     }
+     return data;
+    },target));
+   }
+  });
+  if(fault)await assert.rejects(plan,/1 verified\. Step 2 effect uncertain/);
+  else assert.equal((await plan).verified,2);
+  assert.deepEqual(limits,[1500,1500,1500]);
+  assert.equal(sent,2);
+ }
 });
 test('a slow initial snapshot gets one fresh check, never another click',async t=>{
  let now=0;
@@ -140,14 +175,11 @@ test('a slow initial snapshot gets one fresh check, never another click',async t
   assert.equal(reads,['changed','stop'].includes(scenario)?1:2);
  }
 });
-test('window reads accept only the same canonical HWND across partial and full reads',async()=>{
+test('window reads accept only the same canonical HWND',async()=>{
  for(const id of [9,'9','09','9.0','0x9','9 ',10,null]){
-  for(const partial of [false,true]){
-   const request=readWindow(async(_,args)=>({...raw(),truncated:partial&&!args.full_output,
-     window_id:partial&&!args.full_output?'9':id}),target);
-   if(id===9||id==='9')assert.deepEqual((await request).window_id,9);
-   else await assert.rejects(request,/changed/);
-  }
+  const request=readWindow(async()=>({...raw(),window_id:id}),target);
+  if(id===9||id==='9')assert.deepEqual((await request).window_id,9);
+  else await assert.rejects(request,/changed/);
  }
 });
 test('late effects, ambiguity, cancellation, timeout and window changes dispatch once',async()=>{
@@ -188,17 +220,20 @@ test('ordinary shipping labels are editable, credential fields are excluded',()=
  }
  for(const is_password of [true,undefined])assert.equal(view(raw([{label:'Shipping',role:'Edit',is_password}])).items[0].editable,false);
 });
-test('expand a truncated observation once on the same window, never accept a partial proof',async()=>{
- for(const size of [500,501,1500,1501]){
+test('one bounded elements-only walk for every window size, never accept partial proof',async()=>{
+ for(const size of [8,500,501,1500,1501]){
   const reads=[];
   const result=await readWindow(async(name,args)=>{
    assert.equal(name,'get_window_state');assert.equal(args.pid,target.pid);assert.equal(args.window_id,target.window_id);
+   assert.equal(args.tree_format,'elements');assert.equal(args.include_accessibility_tree,true);
+   assert.equal(args.include_screenshot,false);
+   assert.ok(!args.full_output);assert.equal(args.max_depth,25);assert.equal(args.timeout_ms,12000);
    reads.push(args.max_elements);
    const data=raw(Array(Math.min(size,args.max_elements)).fill(button('Row')));
    data.truncated=size>args.max_elements;data.elements_complete=!data.truncated;
    return data;
   },target);
-  assert.deepEqual(reads,size<=500?[500]:[500,1500]);
+  assert.deepEqual(reads,[1500]);
   assert.equal(view(result)?.items.length,size<=1500?size:undefined);
  }
  let calls=0;

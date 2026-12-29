@@ -158,12 +158,11 @@ async function verifiedDesktop(msg,args){
  const {pid,window_id,session,steps}=args;
  return desktopSequence(msg,async (send,signal)=>{
   const call=(name,extra)=>send(name,{pid,window_id,session,...extra});
-  let first=true,count=prior.count;
+  let first=true;
   return executeVerified(steps,{
    async read(){
-    const state=view(await readWindow(call,{pid,window_id},count));
+    const state=view(await readWindow(call,{pid,window_id}));
     if(!state||first&&signature(state)!==prior.digest)throw Error('Window changed or incomplete. Re-observe.');
-    count=state.items.length;
     first=false;
     return state;
    },
@@ -437,7 +436,7 @@ async function response(msg){
     if((!plan||plan.observe)&&!c.args.query&&!c.args.since&&c.args.tree_format==='elements'){
      const state=view(value);
      if(state)witness={epoch:generation,id:value.snapshot_id,pid:value.pid,window_id:value.window_id,session:c.args.session,
-      digest:signature(state),count:state.items.length,at:performance.now()};
+      digest:signature(state),at:performance.now()};
     }
    }
   }

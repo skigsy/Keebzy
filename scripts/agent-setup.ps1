@@ -11,8 +11,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$release = 'https://github.com/skigsy/Keebzy/releases/download/v0.5.17/keebzy.exe'
-$digest = 'b3ae97c9de9d1e609156a752aa2403ba8be6311b940e49d186879c02f70c8e34'
+$release = 'https://github.com/skigsy/Keebzy/releases/download/v0.5.20/keebzy.exe'
+$digest = '3e531eb4fcac8ac5e1c8aa0926cd53182324145bdb8ac03b50d4148ce0cdb9a2'
 
 function Invoke-Keebzy([string]$Program, [string[]]$Arguments) {
     $json = & $Program @Arguments --json
