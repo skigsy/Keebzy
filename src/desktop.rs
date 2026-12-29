@@ -300,12 +300,11 @@ impl Desktop {
         }
         let blocked = self.monitor.check();
         let revision = self.monitor.revision;
-        let write = matches!(
+        let input = matches!(
             name,
             "desktop_action" | "desktop_fill" | "focus_window" | "press_key" | "clipboard_write"
         );
-        let input = write;
-        if self.monitor.enabled() && write {
+        if self.monitor.enabled() && input {
             // Preflight refused before sending anything. Preserve the helper's
             // current window tokens for a fresh control observation.
             if let Some(reason) = blocked {
@@ -331,7 +330,8 @@ impl Desktop {
         if cancel.load(Ordering::Acquire) {
             return Err("request_cancelled".into());
         }
-        writeln!(self.proc.stdin.as_mut().unwrap(), "{request}").map_err(|_| uncertain)?;
+        crate::host::write_json_line(self.proc.stdin.as_mut().unwrap(), &request)
+            .map_err(|_| uncertain)?;
         let mut budget = Duration::from_secs(if input { 55 } else { 15 });
         if let Some(end) = args["deadlineMs"].as_u64() {
             budget = budget.min(Duration::from_millis(end.saturating_sub(state::now_ms())));

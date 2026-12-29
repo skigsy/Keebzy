@@ -100,10 +100,12 @@ fn read_command(reader: &mut impl BufRead) -> io::Result<String> {
     read_bounded_line(reader, MAX_COMMAND as u64 + 1)
 }
 
-fn write_reply(writer: &mut impl Write, body: &Value) -> io::Result<()> {
-    // Formatting JSON directly to the socket fragments a snapshot across
-    // many small writes, holding up every peer on the host's event loop.
-    writer.write_all(format!("{body}\n").as_bytes())
+/// Serialize once before touching a pipe or socket. Formatting a Value
+/// directly into an unbuffered writer sends each piece separately.
+pub(crate) fn write_json_line(writer: &mut impl Write, body: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(body)?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes)
 }
 
 // Only authenticated host replies can carry frames.
@@ -130,7 +132,7 @@ fn handshake(stream: &TcpStream, key: &str) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream.try_clone()?;
     let challenge = state::random_hex(32);
-    writeln!(writer, "{challenge}")?;
+    writer.write_all(format!("{challenge}\n").as_bytes())?;
     if !state::same(
         &read_line(&mut reader)?,
         &state::hmac_hex(key, &[&challenge]),
@@ -141,10 +143,9 @@ fn handshake(stream: &TcpStream, key: &str) -> io::Result<()> {
     let prove: Value = serde_json::from_str(&read_line(&mut reader)?)?;
     let nonce = prove["nonce"].as_str().filter(|n| state::is_hex(n, 32));
     let nonce = nonce.ok_or(io::ErrorKind::InvalidData)?;
-    writeln!(
-        writer,
-        "{}",
-        json!({"proof": state::hmac_hex(key, &["host:", nonce])})
+    write_json_line(
+        &mut writer,
+        &json!({"proof": state::hmac_hex(key, &["host:", nonce])}),
     )?;
     stream.set_read_timeout(None)
 }
@@ -228,7 +229,7 @@ impl Host {
 
     fn send_peer(&mut self, id: &str, body: &Value) {
         let ok = match self.peers.get_mut(id) {
-            Some(stream) => write_reply(stream, body).is_ok(),
+            Some(stream) => write_json_line(stream, body).is_ok(),
             None => return,
         };
         if !ok {
@@ -963,7 +964,7 @@ mod tests {
             .collect();
         let body = json!({"result":{"controls":controls}});
         let mut socket = Socket::default();
-        write_reply(&mut socket, &body).unwrap();
+        write_json_line(&mut socket, &body).unwrap();
         assert_eq!(socket.bytes, format!("{body}\n").as_bytes());
         assert_eq!(socket.writes, 1);
     }

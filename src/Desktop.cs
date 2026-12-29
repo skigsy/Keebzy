@@ -871,7 +871,8 @@ sealed class DesktopDriver {
                     if(verified&&(!args.ContainsKey("deadlineMs")||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"])))
                         throw new Exception("deadline_before_input");
                 }
-                var invoke=action=="invoke"?PrepareInvoke(win,target):null;
+                bool synchronous=false;
+                var invoke=action=="invoke"?PrepareInvoke(win,target,out synchronous):null;
                 var edit=action=="set_value"?(ValuePattern)target.el.GetCurrentPattern(ValuePattern.Pattern):null;
                 File.WriteAllText(barrier,Token());
                 Action beforeInput=()=>{
@@ -888,6 +889,9 @@ sealed class DesktopDriver {
                             Validate(key);owner.CheckPeer();owner.Check(epoch);
                             CheckTarget(win,target);
                             if(!String.Equals(edit.Current.Value,value,StringComparison.Ordinal))throw new InvalidOperationException();
+                        }else{
+                            // A delayed or unavailable value still gets the usual settling time.
+                            try{synchronous=!target.el.Current.IsPassword&&edit.Current.Value==value;}catch{}
                         }
                     }
                     else if(action=="scroll"){
@@ -905,14 +909,14 @@ sealed class DesktopDriver {
                 catch(InvalidOperationException){throw new Exception("unsupported_or_uncertain: observe again, never replay");}
                 catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
                 if(action=="click"||action=="invoke")owner.Flash(target.bounds,win.handle);
-                return Sent(key,epoch,null,verified);
+                return Sent(key,epoch,null,verified,synchronous);
             }finally{gate.ReleaseMutex();}
         }
     }
-    object Sent(string key,long epoch,Map extra,bool verified=false){
+    object Sent(string key,long epoch,Map extra,bool verified=false,bool synchronous=false){
         var result=extra??new Map();
         result["sent"]=true;
-        var after=After(key,epoch,verified);
+        var after=After(key,epoch,verified,synchronous);
         result["after"]=after;
         if(after==null)result["next"]="Observe the window again to verify the result.";
         return result;
@@ -953,7 +957,7 @@ sealed class DesktopDriver {
         string what="Fill "+steps.Count+(steps.Count==1?" field":" fields")+(press!=null?" and activate "+press.kind+" "+Clean(press.fullLabel,4096):"")+" in "+win.app+"\n"+Clean(win.fullTitle,4096)+"\n"+String.Join(", ",steps.Select(st=>Clean(st.Key.fullLabel,4096)));
         if(!owner.Review(what,epoch,steps[0].Key.bounds,win.handle,()=>{CheckReviewWindow(win);focus();},press!=null&&!Routine(press.label)))
             throw new Exception("owner_declined");
-        int done=0;bool pressed=false;
+        int done=0;bool pressed=false,synchronous=press==null;
         using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
             try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
             try{
@@ -980,7 +984,7 @@ sealed class DesktopDriver {
                     try{
                         start=GetForegroundWindow();
                         Validate(key);CheckTarget(win,press);owner.CheckPeer();focus();owner.Check(epoch);
-                        var invoke=PrepareInvoke(win,press);
+                        var invoke=PrepareInvoke(win,press,out synchronous);
                         focus();owner.Check(epoch);invoke();
                         pressed=true;owner.Flash(press.bounds,win.handle);
                     }catch(Exception ex){
@@ -990,7 +994,7 @@ sealed class DesktopDriver {
             }finally{gate.ReleaseMutex();}
         }
         var extra=new Map();extra["filled"]=done;extra["invoked"]=pressed;
-        return Sent(key,epoch,extra);
+        return Sent(key,epoch,extra,synchronous:synchronous);
     }
     // One fresh observation of a window: accessible controls with single-use tokens.
     object Observe(string key,Window win,long epoch){
@@ -1051,16 +1055,16 @@ sealed class DesktopDriver {
     }
     // After input, let the app repaint, then observe again so the agent can
     // verify and continue without another round trip. Never fails the action.
-    object After(string key,long epoch,bool verified){
+    object After(string key,long epoch,bool verified,bool synchronous){
         try{
 #if KEEBZY_FIXTURE
             // Simulate one missing post-action view only in the disposable client.
             var skip=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state","skip-verified-readback");
             if(verified&&File.Exists(skip)){File.Delete(skip);return null;}
 #endif
-            // Verified steps already poll for their exact result. Read now
-            // so a synchronous update need not pay a fixed repaint delay.
-            if(!verified)System.Threading.Thread.Sleep(120);
+            // Confirmed edits and completed button handlers can be read now.
+            // Verified steps already poll for their exact result.
+            if(!verified&&!synchronous)System.Threading.Thread.Sleep(120);
             return Observe(key,Validate(key),epoch);
         }catch{return null;}
     }
@@ -1122,7 +1126,8 @@ sealed class DesktopDriver {
     // The WinForms UIA proxy can wait several seconds before activating an
     // ordinary button. Use its own synchronous button message only when the
     // native control and the already checked UIA element are the same.
-    static Action PrepareInvoke(Window win,Target target){
+    static Action PrepareInvoke(Window win,Target target,out bool synchronous){
+        synchronous=false;
         var pattern=(InvokePattern)target.el.GetCurrentPattern(InvokePattern.Pattern);
         if(target.kind!="Button"||target.sensitive)return pattern.Invoke;
         var hwnd=new IntPtr(target.el.Current.NativeWindowHandle);
@@ -1132,6 +1137,7 @@ sealed class DesktopDriver {
            !cls.ToString().StartsWith("WindowsForms10.BUTTON.app.",StringComparison.Ordinal)||
            (GetWindowLong(hwnd,GWL_STYLE)&15)!=BS_OWNERDRAW)return pattern.Invoke;
         if(!Automation.Compare(AutomationElement.FromHandle(hwnd),target.el))throw new Exception("target_changed");
+        synchronous=true;
         return ()=>{
             int pid;
             if(GetWindowThreadProcessId(hwnd,out pid)==0||pid!=win.pid||GetAncestor(hwnd,2)!=win.handle||

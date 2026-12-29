@@ -448,18 +448,25 @@ try {
     const list = await approveClient.call('list_windows');
     const w = list.data.windows.find(x => x.pid === fixture.pid);
     assert.ok(w);
-    let state = await approveClient.call('get_window_state', { window: w.window });
+    const state = await approveClient.call('get_window_state', { window: w.window });
     let els = state.data.elements;
     const publicField = els.find(e => e.name === 'Public' && e.edit);
     const increment = els.find(e => e.name === 'Increment' && e.invoke);
     assert.ok(publicField && increment, JSON.stringify(els));
     assert.equal(publicField.value, '');
     assert.ok(!els.some(e => e.name === 'Private'));
-    await approveClient.call('desktop_action', { window: w.window, element: publicField.element, action: 'set_value', value: 'hello' });
-    state = await approveClient.call('get_window_state', { window: w.window });
-    els = state.data.elements;
+    // Chain synchronous edits from their own readbacks, with no compensating sleep or extra read.
+    const edited = await approveClient.call('desktop_action', { window: w.window, element: publicField.element, action: 'set_value', value: 'hello' });
+    els = edited.data.after.elements;
     assert.equal(els.find(e => e.name === 'Public').value, 'hello');
-    await approveClient.call('desktop_action', { window: w.window, element: els.find(e => e.name === 'Increment').element, action: 'invoke' });
+    const withoutButton = await approveClient.call('desktop_fill', {window:w.window,
+      fields:[{element:els.find(e=>e.name==='Notes').element,value:'draft'}]});
+    assert.equal(withoutButton.data.invoked,false);
+    els = withoutButton.data.after.elements;
+    assert.equal(els.find(e=>e.name==='Notes').value,'draft');
+    const invoked = await approveClient.call('desktop_action', { window: w.window, element: els.find(e => e.name === 'Increment').element, action: 'invoke' });
+    assert.ok(invoked.data.after.elements.some(e=>e.name==='Count: 1'));
+    assert.equal(readFileSync(join(work, 'fields'), 'utf8'), 'hello|draft');
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '1');
     const shot = await approveClient.call('screenshot', { window: w.window });
     assert.equal(shot.content[0].type, 'text');
@@ -498,6 +505,7 @@ try {
     assert.equal(readFileSync(join(work, 'count'), 'utf8'), '4');
     const after = filled.data.after.elements;
     assert.equal(after.find(e => e.name === 'Notes').value, 'beta');
+    assert.ok(after.some(e=>e.name==='Count: 4'));
     // Tokens from the earlier observation are spent; the returned ones work.
     await routineClient.call('desktop_action', { window: lw.window, element: pick(ls.data.elements, 'Increment'), action: 'invoke' }, /stale_element/);
     const acted = await routineClient.call('desktop_action', { window: lw.window, element: pick(after, 'Increment'), action: 'invoke' });

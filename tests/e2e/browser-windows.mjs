@@ -378,6 +378,81 @@ try {
     await agent.ok('close_page',{pageId});
   });
 
+  await step('six verified actions survive lost observations without replaying input',async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?read-loss'});
+    const tab=await a.tab('/form?read-loss');
+    const labels=['Start','Next','Preview','Continue','Refresh','Close'];
+    await tab.evaluate(labels=>{
+      window.events=[];
+      document.body.innerHTML='<button>Start</button>';
+      document.querySelector('button').onclick=e=>{
+        events.push(e.target.textContent);
+        e.target.textContent=labels[events.length]||'Done';
+      };
+    },labels);
+    const first=(await agent.ok('take_snapshot',{pageId})).controls[0].uid;
+    const steps=labels.map((name,i)=>({action:'click',name,
+      ...(i+1<labels.length?{expect:labels[i+1]}:{expectText:'Done'})}));
+    await a.worker.evaluate(id=>{
+      const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+      const counts={clicks:0,dropped:0,wakes:0};
+      chrome.scripting.executeScript=async options=>{
+        if(options.target.tabId!==id)return execute(options);
+        const action=options.args[0];
+        if(action.kind==='wake'){
+          counts.wakes++;
+          await execute({target:options.target,func:()=>document.querySelector('button').textContent='Available'});
+          return [];
+        }
+        const frames=await execute(options);
+        if(action.kind==='click')counts.clicks++;
+        if(action.kind==='snapshot'&&action.verified&&counts.dropped<counts.clicks*2){
+          counts.dropped++;
+          if(counts.dropped%2===0)throw Error('The message port closed before a response was received.');
+          return [];
+        }
+        return frames;
+      };
+      globalThis.restoreReads=()=>{chrome.scripting.executeScript=execute;delete globalThis.restoreReads;return counts};
+    },pageId);
+    let counts;
+    try{
+      const result=await agent.ok('run_verified',{pageId,first,steps});
+      assert.equal(result.completed,steps.length);
+      assert.equal(result.uncertain,false);
+      const ready=await agent.ok('wait_for',{pageId,control:'Available',role:'button'});
+      assert.equal(ready.controls[0].name,'Available');
+    }finally{counts=await a.worker.evaluate(()=>globalThis.restoreReads())}
+    assert.deepEqual(counts,{clicks:6,dropped:12,wakes:1});
+    assert.deepEqual(await tab.evaluate(()=>window.events),labels);
+    await agent.ok('close_page',{pageId});
+  });
+
+  await step('a lost read cannot cross documents or retry indefinitely',async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/form?read-limit'});
+    for(const mode of ['document','persistent','denied']){
+      await a.worker.evaluate(({pageId,mode})=>{
+        let attempts=0;
+        const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+        chrome.scripting.executeScript=async options=>{
+          if(options.target.tabId!==pageId||options.args[0].kind!=='snapshot')return execute(options);
+          attempts++;
+          if(mode==='denied')throw Error('Access denied');
+          if(mode==='persistent'||attempts===1)return [];
+          const [frame]=await execute(options);
+          return [{...frame,documentId:'changed'}];
+        };
+        globalThis.restoreReads=()=>{chrome.scripting.executeScript=execute;delete globalThis.restoreReads;return attempts};
+      },{pageId,mode});
+      const result=await agent.call('take_snapshot',{pageId});
+      const attempts=await a.worker.evaluate(()=>globalThis.restoreReads());
+      assert.equal(result.error,true,mode);
+      assert.equal(attempts,{document:2,persistent:3,denied:1}[mode],mode);
+    }
+    await agent.ok('take_snapshot',{pageId});
+    await agent.ok('close_page',{pageId});
+  });
+
   await step('ordinary clicks wait for a clear path but never retarget or replay', async()=>{
     const {pageId}=await agent.ok('new_page',{url:site+'/form?cover'});
     const tab=await a.tab('/form?cover');

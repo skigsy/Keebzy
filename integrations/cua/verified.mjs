@@ -53,22 +53,27 @@ function evidence(item){
  const {role,name,checked,selected,expanded,disabled}=item;
  return {role,name,checked,selected,expanded,disabled,value:item.readable?item.value:undefined};
 }
-// Validation can disable and re-enable the same button after each edit.
-// Only the requested value and that button's readiness may change.
-function checkFill(before,target,step,click,lastFill){
+// Validation can lock planned edits and toggle the final button. All edits
+// were enabled at preflight and must be enabled again before continuing.
+function checkFill(before,target,step,click,lastFill,editIndexes){
  const originalButton=click&&find(before,click);
  return state=>{
   const field=find(state,step);
   const applied=field.value===step.value;
   const button=click&&find(state,click);
+  let locked=false;
   // Both snapshots are already in memory. Compare them directly instead of
   // serializing and hashing the whole form twice on every validation poll.
   if(before.items.length!==state.items.length||before.items.some((item,i)=>{
    const next=state.items[i];
+   if(item!==originalButton&&item.disabled!==next.disabled){
+    if(!editIndexes.has(i))return true;
+    locked=true;
+   }
    return next.value!==(item===target&&applied?step.value:item.value)||
-    item!==originalButton&&item.disabled!==next.disabled||stable.some(k=>item[k]!==next[k]);
+    stable.some(k=>item[k]!==next[k]);
   }))throw Error('Unexpected form change.');
-  return applied&&(!lastFill||!button?.disabled);
+  return applied&&!locked&&(!lastFill||!button?.disabled);
  };
 }
 export async function executeVerified(steps,io,signal=new AbortController().signal){
@@ -83,11 +88,13 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
   const click=steps.at(-1).action==='click'?steps.at(-1):undefined;
   const lastFill=steps.findLastIndex(s=>s.action==='fill'&&find(state,s).value!==s.value);
   // Resolve the entire plan before the first dispatch. Later steps never use old tokens.
+  const editIndexes=new Set();
   const targets=steps.map(s=>{
    const t=find(state,s);
    if(s.action==='fill'&&(!t.editable||t.disabled)||
       s.action==='click'&&(!t.clickable||t.disabled&&lastFill<0))throw Error('Unsupported or disabled control.');
    if(s.expect&&matches(state,s.expect).length)throw Error('Expected result already present.');
+   if(s.action==='fill')editIndexes.add(state.items.indexOf(t));
    return t;
   });
   for(const [n,s] of steps.entries()){
@@ -100,13 +107,13 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
    if(s.expect&&matches(state,s.expect).length)throw Error('Expected result already present.');
    const skip=s.action==='fill'&&target.value===s.value;
    if(!skip){
-    const filled=s.action==='fill'&&checkFill(state,target,s,click,n===lastFill);
+    const filled=s.action==='fill'&&checkFill(state,target,s,click,n===lastFill,editIndexes);
     uncertain=true;
     await io.act(target,s);
     check();
     // A slow first snapshot can span the whole polling window. Give it
     // one fresh observation if the expected change is still pending.
-    const deadline=performance.now()+1500;
+    const deadline=performance.now()+(filled?3000:1500);
     for(let reads=1;;reads++){
      state=await io.read();
      check();
@@ -120,7 +127,9 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
      }
      const remaining=deadline-performance.now();
      if(remaining<=0&&reads>1)throw Error('Expected result unavailable.');
-     if(remaining>0)await delay(Math.min(75,remaining),undefined,{signal});
+     // Back off during slow validation to bound the number of full UIA walks.
+     const interval=filled&&reads>4?200:75;
+     if(remaining>0)await delay(Math.min(interval,remaining),undefined,{signal});
     }
    }
    if(s.action==='fill')edits.push(s);

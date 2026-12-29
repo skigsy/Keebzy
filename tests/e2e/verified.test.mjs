@@ -120,6 +120,71 @@ test('a large order form can revalidate Next between edits without losing the se
   assert.ok(limits.every(limit=>limit===1500));
  }
 });
+test('seven slow validations use only fresh enabled fields and dispatch each action once',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ const edits=Array.from({length:7},(_,i)=>({...fill,name:'Field '+i,value:String(i)}));
+ for(const lock of [false,true]){
+  const sent=[];
+  let reads=0,polls=0;
+  const result=await executeVerified([...edits,step],{
+   async act(item,s){
+    assert.equal(item.token,s.name+reads);
+    assert.equal(item.disabled,false);
+    sent.push(s.name);
+    polls=0;
+   },
+   async read(){
+    reads++;
+    now+=900;
+    if(sent.length)polls++;
+    const pending=sent.length>0&&sent.length<=edits.length&&polls<3;
+    const fields=edits.map(({name,value},i)=>({
+     ...city(i<sent.length-(pending&&!lock?1:0)?value:''),label:name,
+     enabled:!(lock&&pending&&(polls===1||i===sent.length%edits.length))
+    }));
+    const items=[...fields,{...button('Next'),enabled:sent.length>=edits.length&&!pending}];
+    if(sent.length>edits.length)items.push(button('Ready'));
+    return view(raw(items.map((item,i)=>({...item,element_index:i,element_token:item.label+reads}))));
+   }
+  });
+  assert.deepEqual(sent,[...edits.map(s=>s.name),'Next']);
+  assert.deepEqual([result.verified,reads],[8,23]);
+ }
+});
+test('a temporary edit lock cannot conceal drift, Stop or a lost acknowledgement',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ for(const fault of ['locked','drift','other','ambiguous','window','partial','stop','lost']){
+  const cancel=new AbortController(),sent=[];
+  let polls=0;
+  const plan=executeVerified([fill,step],{
+   async act(_,s){
+    sent.push(s.name);
+    if(fault==='lost')throw Error('lost acknowledgement');
+   },
+   async read(){
+    now+=1600;
+    if(sent.length)polls++;
+    const field={...city(polls?'Paris':''),enabled:!polls||polls>1&&fault!=='locked'};
+    const other={...city(''),label:'Other'};
+    const data=raw([field,other,button('Next')]);
+    if(polls===2){
+     if(fault==='drift')field.frame=[2,4,20,10];
+     if(fault==='other')other.enabled=false;
+     if(fault==='ambiguous')data.elements.push(field);
+     if(fault==='window')data.window_id++;
+     if(fault==='partial')data.elements_complete=false;
+     if(fault==='stop')cancel.abort(Error('stopped'));
+    }
+    return view(data);
+   }
+  },cancel.signal);
+  await assert.rejects(plan,/0 verified\. Step 1 effect uncertain/);
+  assert.deepEqual(sent,['City']);
+  assert.equal(polls,fault==='lost'?0:2);
+ }
+});
 test('every result requires a complete, unfiltered, same-window read',async()=>{
  for(const fault of [null,'duplicate','partial','sibling','degraded']){
   let sent=0;

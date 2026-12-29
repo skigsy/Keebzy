@@ -358,7 +358,9 @@ impl Bridge {
     /// A new client can arrive between the old host exiting and the paired
     /// profile publishing its replacement, even on the very first read.
     fn connect(root: &Root, read: bool, mut cancelled: impl FnMut() -> bool) -> io::Result<Self> {
-        let deadline = Instant::now() + Duration::from_millis(2000);
+        // A paired browser can take several seconds to republish after
+        // a restart. Give observations room to reconnect before dispatch.
+        let deadline = Instant::now() + Duration::from_secs(if read { 6 } else { 2 });
         loop {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -404,13 +406,14 @@ impl Bridge {
         if !state::is_hex(&challenge, 64) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        writeln!(writer, "{}", state::hmac_hex(key, &[&challenge]))?;
+        let response = state::hmac_hex(key, &[&challenge]);
+        writer.write_all(format!("{response}\n").as_bytes())?;
         if host::read_line(&mut reader)? != "ready" {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // The host proves it knows the key before it sees any command.
         let nonce = state::random_hex(16);
-        writeln!(writer, "{}", json!({"op": "prove", "nonce": nonce}))?;
+        host::write_json_line(&mut writer, &json!({"op": "prove", "nonce": nonce}))?;
         let proof: Value = serde_json::from_str(&host::read_line(&mut reader)?)?;
         let expected = state::hmac_hex(key, &["host:", &nonce]);
         if !state::same(proof["proof"].as_str().unwrap_or(""), &expected) {
@@ -1088,7 +1091,10 @@ impl Server {
                 }
             };
             let mut read = result["after"].clone();
-            let until = Instant::now() + Duration::from_millis(1600);
+            // Async Windows validation can outlive a short state change.
+            // Probe early, then back off without extending the plan budget.
+            let until = deadline.min(Instant::now() + Duration::from_secs(5));
+            let mut delay = Duration::from_millis(30);
             loop {
                 let control = self.root.control();
                 if !check() || control.stopped || control.changed_ms != epoch {
@@ -1116,7 +1122,14 @@ impl Server {
                 if Instant::now() >= until {
                     return Ok(partial("condition_timeout", true));
                 }
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(delay.min(until.saturating_duration_since(Instant::now())));
+                delay = (delay * 2).min(Duration::from_millis(160));
+                if !check() {
+                    return Ok(partial("control_changed", true));
+                }
+                if Instant::now() >= until {
+                    return Ok(partial("condition_timeout", true));
+                }
                 read = match self.call("get_window_state", &json!({"window":window}), cancel) {
                     Ok(v) => v,
                     Err(e) => return Ok(partial(&e, true)),
@@ -1288,7 +1301,7 @@ impl Server {
 
 fn emit(reply: Value) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    writeln!(out, "{reply}")?;
+    host::write_json_line(&mut out, &reply)?;
     out.flush()
 }
 
@@ -1691,10 +1704,11 @@ mod bridge_tests {
             thread::sleep(Duration::from_millis(5350));
             let _ = writeln!(stream, "{}", json!({"id":"slow","result":"done"}));
         });
-        let mut probes = 0;
+        let publish = Instant::now() + Duration::from_millis(2300);
+        let mut published = false;
         let mut bridge = Bridge::connect(&root, true, || {
-            probes += 1;
-            if probes == 2 {
+            if !published && Instant::now() >= publish {
+                published = true;
                 fs::write(root.state("bridge.json"), &address).unwrap();
             }
             false

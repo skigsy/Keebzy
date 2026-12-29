@@ -166,8 +166,12 @@ impl Board {
             .inner
             .lock()
             .map_err(|_| "controller_unavailable: activity state unavailable. Nothing sent.")?;
-        let avoid = self.avoid_colors(&inner.active, key);
-        let color = crate::colors::resolve(&self.root, label, &avoid);
+        // Only a new color allocation needs to scan other conversations.
+        // Read the owner's current choice on every action.
+        let color = crate::colors::effective_color(&self.root, label).unwrap_or_else(|| {
+            let avoid = self.avoid_colors(&inner.active, key);
+            crate::colors::resolve(&self.root, label, &avoid)
+        });
         inner.retired.retain(|(id, _)| id != key);
         let entry = inner.active.entry(key.to_owned()).or_insert_with(|| Entry {
             label: String::new(),

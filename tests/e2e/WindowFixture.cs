@@ -52,7 +52,14 @@ class WindowFixture : Form {
         int transitions=0;
         flow.Click+=(s,e)=>{
             ++transitions;
-            flow.Text=flow.Text=="Start"?"Ready":"Start";
+            if(transitions==1){
+                // Exercise a slow, asynchronous first step. The next click
+                // must use the new state, without repeating this one.
+                flow.Text="Working";flow.Enabled=false;
+                var validation=new Timer{Interval=2800};
+                validation.Tick+=(sender,ev)=>{validation.Dispose();flow.Text="Ready";flow.Enabled=true;};
+                validation.Start();
+            }else flow.Text=flow.Text=="Start"?"Ready":"Start";
             File.WriteAllText("transitions",transitions.ToString());
         };
         f.Controls.Add(flow);

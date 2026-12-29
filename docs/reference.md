@@ -2,7 +2,7 @@
 
 # Keebzy reference
 
-Windows x64 preview 0.5.20.
+Windows x64 source 0.5.21. The setup script downloads the published 0.5.20 preview.
 
 [Modes](#choose-how-agents-work) · [Sessions](#running-several-agents) · [Chrome](#browser-tools) · [Windows](#windows-apps) · [Privacy](#access-and-local-data) · [Commands](#commands) · [Removal](#upgrade-or-remove)
 
@@ -267,7 +267,7 @@ The managed Windows driver captures the primary display. Windows entirely outsid
 
 A preview is marked `scope: "window"` and `display_only: true`. It has no desktop capture ID. Use the observed window controls. Never use preview coordinates for desktop input. If there is no suitable window or a protected surface appears during capture, Keebzy withholds the full image. A `sensitive_desktop` refusal ends that capture and does not identify any particular app.
 
-- In the managed Windows adapter, `list_windows` accepts `observe_title` outside a browser handoff. If several windows have that title, use the verified `pid` and `observe_window_id` from the list along with the title. Only a unique match returns the controls. For a stable form, `run_verified` can fill the fields and wait for the same final button to become enabled. If a value takes time to appear or the button briefly disables during validation, Keebzy checks the form again without repeating the edit.
+- In the managed Windows adapter, `list_windows` accepts `observe_title` outside a browser handoff. If several windows have that title, use the verified `pid` and `observe_window_id` from the list along with the title. Only a unique match returns the controls. For a stable form, `run_verified` can fill the fields and wait for the same final button to become enabled. If a value takes time to appear or the form briefly disables a planned field or the button during validation, Keebzy checks the form again without repeating the edit.
 - Start with `list_windows`, then use `get_window_state` on a returned window. Use `desktop_action` on one fresh element, or `desktop_fill` to set several plain text fields and optionally press one button (such as Save) in a single operation. Both return the window afterwards in `after`, with fresh element tokens for the next step, so no extra read is needed. Window and element tokens belong to that conversation. Listing windows again preserves fresh controls for unchanged windows without extending their lifetime. Observations for up to six windows can stay current at once (each for a minute). Elevated windows, protected apps, password controls and inaccessible UI are unavailable. Password managers are protected by default; customize the list with `keebzy config set protected-apps NAME,...`.
 - `get_window_state` returns names, roles, action flags, current text values (hidden for password and recognized secret fields), checkbox state and selection state.
 - Desktop actions are `invoke`, `set_value`, `click` and `scroll` (on a scrollable element, or use the window token as the element to scroll the window). Physical `click` and `press_key` require the target window to be in the foreground; use `focus_window` first. `screenshot` captures the observed window as an MCP image block.
@@ -303,7 +303,7 @@ Use `after` before requesting another snapshot. For a changing Chrome page use `
 ]
 ```
 
-The next control must appear uniquely and be enabled. If it starts disabled, the same control must become enabled. A replacement with the same label stops the plan. Text checks match a new complete line. Keebzy looks for the named controls across the page, even when the first snapshot shows only part of a large grid. It stops if the scan is incomplete or two controls match. Use only familiar, non-consequential controls. Never use a plan to authorize a submission or handle a secret. On Windows, supply a window token and first element instead. Single actions remain preferable for uncertain targets. For static forms, use `fill_form` or `desktop_fill`. If the result is partial, `completed` counts confirmed steps and `stoppedAt` is one-based. Never replay uncertain input. Stop or Esc ends the turn.
+If a browser observation loses its reply, Keebzy can repeat the read twice on the same document. If an optional notification fails, it checks the page directly. The next control must appear uniquely and be enabled. If it starts disabled, the same control must become enabled. A replacement with the same label stops the plan. Text checks match a new complete line. Keebzy looks for the named controls across the page, even when the first snapshot shows only part of a large grid. It stops if the scan is incomplete or two controls match. Use only familiar, non-consequential controls. Never use a plan to authorize a submission or handle a secret. On Windows, supply a window token and first element instead. After each action, Keebzy checks the same window for up to five seconds for the expected result. It never repeats the action to get a missing observation. Single actions remain preferable for uncertain targets. For static forms, use `fill_form` or `desktop_fill`. If the result is partial, `completed` counts confirmed steps and `stoppedAt` is one-based. Never replay uncertain input. Stop or Esc ends the turn.
 
 ### Clipboard
 
