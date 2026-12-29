@@ -378,6 +378,32 @@ try {
     await agent.ok('close_page',{pageId});
   });
 
+  await step('a lost isolated-world handler can recover a read but cannot repeat a click',async()=>{
+    const {pageId}=await agent.ok('new_page',{url:site+'/multi?handler'});
+    const tab=await a.tab('/multi?handler');
+    await tab.evaluate(()=>{window.clicks=0;document.addEventListener('click',()=>clicks++)});
+    await a.worker.evaluate(id=>{
+      const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+      const misses=new Set(['snapshot','click']);
+      chrome.scripting.executeScript=async options=>{
+        if(options.target.tabId===id && misses.delete(options.args[0]?.kind))
+          await execute({target:options.target,world:'ISOLATED',func:()=>{delete globalThis.__keebzy.run}});
+        return execute(options);
+      };
+      globalThis.restoreHandler=()=>{chrome.scripting.executeScript=execute;delete globalThis.restoreHandler;return misses.size};
+    },pageId);
+    try {
+      const snap=await agent.ok('take_snapshot',{pageId});
+      const uid=snap.controls.find(c=>c.name==='Apply').uid;
+      const result=await agent.call('click',{pageId,uid});
+      assert.equal(result.error,true);
+      assert.match(result.text,/target_changed/);
+      assert.equal(await tab.evaluate(()=>window.clicks),0);
+    } finally {assert.equal(await a.worker.evaluate(()=>restoreHandler()),0)}
+    await agent.ok('take_snapshot',{pageId});
+    await agent.ok('close_page',{pageId});
+  });
+
   await step('six verified actions survive lost observations without replaying input',async()=>{
     const {pageId}=await agent.ok('new_page',{url:site+'/form?read-loss'});
     const tab=await a.tab('/form?read-loss');
@@ -1047,8 +1073,23 @@ try {
     const opened = await agent.ok('new_page', { url: site + '/multi' });
     assert.ok(opened.after?.controls?.length, 'new_page returns the loaded page');
     const uid = (n) => opened.after.controls.find((c) => c.name === n).uid;
+    await a.worker.evaluate(id=>{
+      const execute=chrome.scripting.executeScript.bind(chrome.scripting);
+      const counts={full:0,batches:[],clicks:0};
+      chrome.scripting.executeScript=options=>{
+        if(options.target.tabId===id){
+          if(options.func.name==='pageAction')counts.full++;
+          const action=options.args[0];
+          if(action.proofs)counts.batches.push(action.proofs.length);
+          if(action.kind==='click')counts.clicks++;
+        }
+        return execute(options);
+      };
+      globalThis.endCounts=()=>{chrome.scripting.executeScript=execute;delete globalThis.endCounts;return counts};
+    },opened.pageId);
     const r = await agent.ok('fill_form', { pageId: opened.pageId, submit: uid('Apply'),
       fields: [{ uid: uid('First'), value: 'Ada' }, { uid: uid('Last'), value: 'Lovelace' }, { uid: uid('City'), value: 'London' }] });
+    assert.deepEqual(await a.worker.evaluate(()=>endCounts()),{full:1,batches:[3],clicks:1});
     assert.deepEqual([r.filled.length, r.submitted], [3, true]);
     assert.match(r.after.text, /Applied Ada Lovelace London/, 'the page afterwards includes the delayed update');
     const bad = await agent.call('fill_form', { pageId: opened.pageId, fields: [{ uid: uid('First'), value: 'Grace' }, { uid: 'zz-999', value: 'x' }] });

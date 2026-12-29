@@ -141,6 +141,7 @@ impl Lane {
         tool: &str,
         args: &Value,
         outcome: &Result<Value, String>,
+        result_bytes: usize,
         elapsed: Duration,
         cancelled: bool,
     ) {
@@ -173,7 +174,7 @@ impl Lane {
             });
         let mut summary = json!({
             "tool":tool,"ms":elapsed.as_millis() as u64,
-            "result_bytes":match outcome{Ok(v)=>v.to_string().len(),Err(e)=>e.len()},
+            "result_bytes":result_bytes,
             "success":success,"cancelled":cancelled,
             "uncertain":value.is_some_and(|v|v["uncertain"]==true)||outcome.as_ref().is_err_and(|s|s==super::UNCERTAIN||s==super::STOPPED_DURING||s==super::LOST_CONTROL),
             "form_candidate":form_candidate,"batch":batch,"sequence_candidate":sequence_candidate,
@@ -383,6 +384,9 @@ mod tests {
                 "run_verified",
                 &args,
                 &result,
+                result
+                    .as_ref()
+                    .map_or_else(|e| e.len(), |v| v.to_string().len()),
                 Duration::ZERO,
                 cancelled,
             );
@@ -450,6 +454,7 @@ mod tests {
                 tool,
                 &input,
                 &reply,
+                reply.as_ref().unwrap().to_string().len(),
                 Duration::ZERO,
                 false,
             );
@@ -460,6 +465,7 @@ mod tests {
             "click",
             &args,
             &Err("SENSITIVE".into()),
+            "SENSITIVE".len(),
             Duration::ZERO,
             false,
         );
@@ -469,6 +475,7 @@ mod tests {
             "presence_finish",
             &args,
             &Ok(json!({"ok":false,"uncertain":true})),
+            r#"{"ok":false,"uncertain":true}"#.len(),
             Duration::ZERO,
             false,
         );

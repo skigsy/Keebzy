@@ -911,9 +911,16 @@ async function reportWizard(){
   }finally{env.revoke('p'+id,true);await p.close()}
 }
 async function validatedForm(){
-  const id=376,p=await fixture(id,0);
+  const id=376,p=await fixture(id,0),execute=chrome.scripting.executeScript;
+  const reads=[];
+  chrome.scripting.executeScript=req=>{
+    const action=req.args[0];
+    if(action.kind==='readback')reads.push(action.proofs?.length??1);
+    return execute(req);
+  };
   try{
-    for(const mode of ['ready','changed','replaced']){
+    for(const mode of ['ready','changed','replaced','early']){
+      reads.length=0;
       await p.evaluate(mode=>{
         writes.length=0;
         document.body.innerHTML='<form><label>City<input></label><label>Region<input></label>'+
@@ -922,6 +929,7 @@ async function validatedForm(){
         form.onclick=e=>{if(e.target.matches('button'))writes.push('apply')};
         form.oninput=e=>{
           writes.push(e.target.value);
+          if(writes.length===3 && mode==='early')form.elements[0].value='Changed';
           if(writes.length===3)setTimeout(()=>{
             if(mode==='changed')form.elements[0].value='Changed';
             button.disabled=false;
@@ -935,10 +943,14 @@ async function validatedForm(){
       const events=await p.evaluate(()=>writes);
       console.log('validated form',mode,reply.error?.code||'ok',events);
       if(mode==='ready')assert.equal(reply.result?.submitted,true);
-      else assert.equal(reply.error?.code,mode==='changed'?'value_mismatch':'stale_uid');
+      else assert.equal(reply.error?.code,mode==='replaced'?'stale_uid':'value_mismatch');
+      assert.deepEqual(reads,[1,1,1,3],'individual field checks and one batched check before submit');
       assert.deepEqual(events,['Portland','OR','97201',...(mode==='ready'?['apply']:[])]);
     }
-  }finally{env.revoke('p'+id,true);await p.close()}
+    const start=sent.length;
+    assert.ok((await tool(id,'scroll')).result);
+    assert.equal(sent.slice(start).filter(x=>x.op==='check_peer').length,2,'target and post-notice check');
+  }finally{chrome.scripting.executeScript=execute;env.revoke('p'+id,true);await p.close()}
 }
 async function verifiedEnable(){
   const id=214,p=await fixture(id,0);

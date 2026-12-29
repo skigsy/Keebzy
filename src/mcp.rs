@@ -493,7 +493,7 @@ impl Bridge {
                 return Err(CANCELLED.into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            let msg = match self
+            let mut msg = match self
                 .lines
                 .recv_timeout(left.min(Duration::from_millis(100)))
             {
@@ -543,7 +543,7 @@ impl Bridge {
             if let Some(error) = msg.get("error") {
                 return Err(explain(error));
             }
-            return Ok(msg["result"].clone());
+            return Ok(msg.get_mut("result").map(Value::take).unwrap_or_default());
         }
     }
 }
@@ -1208,7 +1208,8 @@ impl Server {
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let empty = json!({});
+                let args = params.get("arguments").unwrap_or(&empty);
                 let shown = self
                     .board
                     .clone()
@@ -1230,7 +1231,7 @@ impl Server {
                     Ok(())
                 };
                 let started = Instant::now();
-                let outcome = ready.and_then(|()| self.call(name, &args, cancel));
+                let outcome = ready.and_then(|()| self.call(name, args, cancel));
                 self.last_ok = outcome
                     .as_ref()
                     .is_ok_and(|v| name != "run_verified" || v["ok"] == true)
@@ -1243,6 +1244,8 @@ impl Server {
                     }
                 }
                 let elapsed = started.elapsed();
+                // Count the exact bytes of the reply we already need for MCP.
+                let text = outcome.as_ref().map_or_else(Clone::clone, Value::to_string);
                 // Restrict names to our own inventory. Clients may send arbitrary strings.
                 if self.definition(name).is_some() {
                     let label = self.label();
@@ -1250,8 +1253,9 @@ impl Server {
                         &self.root,
                         &label,
                         name,
-                        &args,
+                        args,
                         &outcome,
+                        text.len(),
                         elapsed,
                         cancel.load(Ordering::Acquire),
                     );
@@ -1259,32 +1263,10 @@ impl Server {
                 if let Some((board, key)) = &shown {
                     board.end(key, &outcome, cancel.load(Ordering::Acquire));
                 }
-                match outcome {
-                    Ok(v) => {
-                        if cancel.load(Ordering::Acquire) {
-                            return None;
-                        }
-                        let content = if let Some(image) = v.get("image").and_then(Value::as_str) {
-                            let mut summary = v.clone();
-                            if let Some(object) = summary.as_object_mut() {
-                                object.remove("image");
-                            }
-                            json!([
-                                {"type": "text", "text": serde_json::to_string(&summary).unwrap_or_default()},
-                                {"type": "image", "data": image, "mimeType": "image/png"}
-                            ])
-                        } else {
-                            json!([{"type": "text", "text": serde_json::to_string(&v).unwrap_or_default()}])
-                        };
-                        json!({"content": content, "isError": name=="run_verified" && v["ok"]!=true})
-                    }
-                    Err(e) => {
-                        if cancel.load(Ordering::Acquire) {
-                            return None;
-                        }
-                        json!({"content": [{"type": "text", "text": e}], "isError": true})
-                    }
+                if cancel.load(Ordering::Acquire) {
+                    return None;
                 }
+                tool_result(name, outcome, text)
             }
             _ => {
                 return Some(json!({"jsonrpc": "2.0", "id": id,
@@ -1295,8 +1277,31 @@ impl Server {
         if msg["method"] == "tools/call" && self.mode["mode"].is_string() {
             result["_meta"] = json!({"keebzy.dev/mode":self.mode["mode"],"keebzy.dev/source":self.mode["modeSource"]});
         }
-        Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        reply["result"] = result;
+        Some(reply)
     }
+}
+
+// json! serializes interpolated Values again. Move the large strings directly
+// into the envelope and keep screenshot data out of the text part.
+fn tool_result(name: &str, outcome: Result<Value, String>, mut text: String) -> Value {
+    let error = !outcome
+        .as_ref()
+        .is_ok_and(|v| name != "run_verified" || v["ok"] == true);
+    let mut content = vec![json!({"type":"text"})];
+    if let Ok(Value::Object(mut fields)) = outcome {
+        if fields.get("image").is_some_and(Value::is_string) {
+            let mut frame = json!({"type":"image","mimeType":"image/png"});
+            frame["data"] = fields.remove("image").unwrap();
+            content.push(frame);
+            text = Value::Object(fields).to_string();
+        }
+    }
+    content[0]["text"] = Value::String(text);
+    let mut result = json!({"isError":error});
+    result["content"] = Value::Array(content);
+    result
 }
 
 fn emit(reply: Value) -> io::Result<()> {
@@ -1599,6 +1604,55 @@ pub fn run(root: Root, client: Option<String>) -> io::Result<()> {
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
+    #[test]
+    fn bridge_preserves_the_received_frame_buffer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let (tx, lines) = mpsc::channel();
+        let mut bridge = Bridge { writer, lines };
+        let never = AtomicBool::new(false);
+        let msg = json!({"id":"frame","result":{"pageId":7,"image":"A".repeat(512 * 1024)}});
+        let bytes = msg["result"]["image"].as_str().unwrap().as_ptr();
+        tx.send(msg).unwrap();
+        let result = bridge
+            .call(
+                &json!({"id":"frame","method":"screenshot"}),
+                Duration::from_secs(1),
+                &never,
+                &never,
+            )
+            .unwrap();
+        let text = result.to_string();
+        let reply = tool_result("screenshot", Ok(result), text);
+        assert_eq!(
+            reply["content"][1]["data"].as_str().unwrap().as_ptr(),
+            bytes
+        );
+        assert_eq!(reply["content"][0]["text"], r#"{"pageId":7}"#);
+        assert_eq!(reply["content"][1]["mimeType"], "image/png");
+        assert_eq!(reply["isError"], false);
+    }
+
+    #[test]
+    fn mcp_reuses_json_text_and_preserves_error_semantics() {
+        for (outcome, error) in [
+            (Ok(json!({"ok":true,"image":null,"name":"a\nb"})), false),
+            (Ok(json!({"ok":false,"completed":2})), true),
+            (Err("stopped".to_owned()), true),
+        ] {
+            let text = outcome.as_ref().map_or_else(Clone::clone, Value::to_string);
+            let bytes = text.as_ptr();
+            let expected = json!({"isError":error,"content":[{"type":"text","text":text}]});
+            let result = tool_result("run_verified", outcome, text);
+            assert_eq!(
+                result["content"][0]["text"].as_str().unwrap().as_ptr(),
+                bytes
+            );
+            assert_eq!(result, expected);
+        }
+    }
+
     #[test]
     fn controller_loss_is_not_an_owner_stop() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

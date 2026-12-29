@@ -617,21 +617,20 @@ impl Host {
             }
             _ => {
                 if let (Some(peer), Some(data)) = (msg["peer"].as_str(), msg.get("data")) {
-                    let (peer, data) = (peer.to_owned(), data.clone());
                     if let Some(desk) = &self.desk {
                         let valid = self
                             .leases
-                            .get(&peer)
+                            .get(peer)
                             .is_some_and(|(id, stamp)| data["id"] == *id && desk.witness(stamp));
                         if !valid {
-                            self.drop_peer(&peer);
+                            self.drop_peer(peer);
                             return Ok(());
                         }
                         if data.get("progress").is_none() {
-                            self.leases.remove(&peer);
+                            self.leases.remove(peer);
                         }
                     }
-                    if let Some(s) = self.subjects.get_mut(&peer) {
+                    if let Some(s) = self.subjects.get_mut(peer) {
                         if s["call"] != data["id"] {
                             return Ok(());
                         }
@@ -639,7 +638,7 @@ impl Host {
                             s["call"] = Value::Null
                         }
                     }
-                    self.send_peer(&peer, &data);
+                    self.send_peer(peer, data);
                 }
                 return Ok(());
             }

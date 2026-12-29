@@ -669,9 +669,9 @@ function projectName(project,call){
   if(!project.trim()||project.trim()!==project||/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(project))throw fail('invalid_project');
   return project;
 }
-async function group(tabId, call, title) {
+async function group(tab, call, title) {
   try {
-    const tab = await chrome.tabs.get(tabId);
+    const tabId = tab.id;
     const key=tab.windowId+'|'+title;
     const known = call.session.groups.get(key);
     const existing = known != null ? await chrome.tabGroups.get(known).catch(() => null) : null;
@@ -690,6 +690,14 @@ async function group(tabId, call, title) {
   } catch {}
 }
 
+// A notice installs the code in Chrome's isolated world. Later steps in
+// this call send only the arguments. Never retain an observation or grant.
+function inDocument(action, token) {
+  const state = globalThis.__keebzy;
+  if (!state?.run || state.token !== token) return {missingRunner:true};
+  return state.run(action);
+}
+
 async function page(tabId, action) {
   const call = busy.get(tabId);
   const approvedOrigin = call?.site;
@@ -700,7 +708,19 @@ async function page(tabId, action) {
   let frame;
   const mayClick = action.kind === 'click' && !action.trusted && !action.inspect;
   try {
-    [frame] = await chrome.scripting.executeScript({ target: { tabId }, injectImmediately:true, world: 'ISOLATED', func: pageAction, args: [action] });
+    const inject = (func, args) => chrome.scripting.executeScript({
+      target: { tabId }, injectImmediately:true, world:'ISOLATED', func, args
+    });
+    const mark = call?.notice;
+    if (mark?.tabId === tabId && action.kind !== 'dismiss') {
+      [frame] = await inject(inDocument, [action, mark.token]);
+      // A redirect can replace the document. Only passive reads can start
+      // afresh. A missing reply is never a cache miss.
+      if (frame?.result?.missingRunner && ['snapshot','settle','notice','wake'].includes(action.kind)) {
+        current(call);
+        [frame] = await inject(pageAction, [action]);
+      }
+    } else [frame] = await inject(pageAction, [action]);
     if (mayClick && frame?.result == null) throw fail('page_unavailable');
   } catch (error) {
     if (!mayClick) throw error;
@@ -708,7 +728,7 @@ async function page(tabId, action) {
     call.session.snapshots.delete(tabId);
     throw fail('uncertain_input','Click response lost. Check the result without repeating input.');
   }
-  if (frame?.result?.originChanged) throw Object.assign(fail('target_changed'),{beforeInput:true});
+  if (frame?.result?.originChanged || frame?.result?.missingRunner) throw Object.assign(fail('target_changed'),{beforeInput:true});
   if (!frame || frame.result == null) throw fail('page_unavailable', 'The page did not answer. Observe it again.');
   if (action.kind === 'snapshot' && frame.result.controls) {
     // Keep page-local witness revisions private to this session's observation.
@@ -735,6 +755,7 @@ async function notice(tabId, call, method = call.session.method) {
   const label=activity?activity+' · '+call.client:call.client;
   const result=await page(tabId, { kind: 'notice', label, actor:call.client, color:ink(call.session), state:link.control, token });
   mark.documentId=result.documentId;
+  call.notice=mark;
   current(call);
 }
 
@@ -968,9 +989,8 @@ async function act(pageId, call, action, glide = 160) {
     // A background document can report itself visible. Only wait for motion
     // in a selected tab or a visible split pane. Keep every dispatch check.
     if (point.animate && (tab.active || tab.splitViewId >= 0)) await sleep(glide);
+    if (link.checkPeer) await recheck(call);
   }
-  current(call);
-  if (link.checkPeer) await recheck(call);
   current(call);
   if(action.expectedName) {
     if(Date.now()>=action.until)throw fail('deadline');
@@ -1052,7 +1072,6 @@ async function loaded(pageId, call, options, complete=true) {
   // A new document needs its Escape listener before the quiet wait. The
   // snapshot checks the same notice is still installed after any redirect.
   await notice(pageId,call);
-  call.loadNotice = call.session.notice.token;
   const reply = await after(pageId, call, {pageId});
   return { ...(call.loadDetails ?? await info(tab,call.session)), ...reply };
 }
@@ -1199,10 +1218,10 @@ async function verified({pageId,first,steps},call) {
   // Check every matching control across the document, including duplicates
   // beyond the first page. Only the terminal step can expect a text line.
   const verified={names:steps.flatMap(s=>[s.name,s.expect]).filter(Boolean),line:steps.at(-1).expectText};
-  async function read(end=deadline) {
+  async function read(end,tab) {
     current(call);
     if (performance.now()>deadline) throw fail('deadline');
-    const tab=await target(pageId,call);
+    tab ??= await target(pageId,call);
     if(tab.pendingUrl||tab.url!==origin.url||tab.windowId!==origin.windowId) throw fail('navigation');
     const view=await readSnapshot(pageId,call,tab,{verified},end);
     current(call);
@@ -1216,7 +1235,7 @@ async function verified({pageId,first,steps},call) {
     return hits[0];
   }
   try {
-    let view=await read();
+    let view=await read(deadline,origin);
     for(const step of steps){
       const control=exact(view,step.name);
       if(!control||control.uid!==uid||control.disabled||control.sensitive) return stop('stale_target');
@@ -1257,7 +1276,7 @@ const methods = {
   async handoff({pageId,focusWindow=false},call){
     const tab=await target(pageId,call);
     if(!link.managed)throw fail('observe_first');
-    if(!call.session.snapshots.has(pageId))await methods.snapshot({pageId},call);
+    if(!call.session.snapshots.has(pageId))await methods.snapshot({pageId},call,{tab});
     const seen=call.session.snapshots.get(pageId);
     if(!seen?.documentId)throw fail('observe_first');
     if(!tab.active||tab.pendingUrl)throw fail('target_changed');
@@ -1310,7 +1329,7 @@ const methods = {
         try{
           const tab=await target(pageId,call);
           if(tab.title!==observeTitle||tab.url!==url||tab.pendingUrl||tab.discarded)return out;
-          const snap=await methods.snapshot({pageId},call);
+          const snap=await methods.snapshot({pageId},call,{tab});
           const final=await target(pageId,call);
           if(final.title===observeTitle&&final.url===url&&!final.pendingUrl)out.snapshot=snap;
           else call.session.snapshots.delete(pageId);
@@ -1419,8 +1438,7 @@ const methods = {
       }
     }));
     current(call);
-    await target(id,call);
-    await group(id, call,title);
+    await group(await target(id,call),call,title);
     return loaded(id, call, {controlQuery, controlExact, controlRole, atLoad},complete);
   },
   async navigate({ pageId, url, controlQuery, controlExact, controlRole, atLoad }, call) {
@@ -1445,12 +1463,12 @@ const methods = {
       noticeToken, controlQuery, controlExact, controlRole,
       offset:offset||0, limit:limit||300, textOffset:textOffset||0, textLimit:textLimit||6000
     });
-    if (!call.loadNotice) await notice(pageId,call);
-    let snapshot = await read(call.loadNotice);
+    if (call.notice?.tabId !== pageId) await notice(pageId,call);
+    let snapshot = await read(call.notice.token);
     current(call);
     if (snapshot.noticeMissing) {
       await notice(pageId,call);
-      snapshot = await read(call.session.notice.token);
+      snapshot = await read(call.notice.token);
       current(call);
     }
     const early = controlQuery || atLoad || call.afterText;
@@ -1469,7 +1487,7 @@ const methods = {
     if (controlQuery && snapshot.match !== 'unique') call.session.snapshots.delete(pageId);
     else call.session.snapshots.set(pageId, remember(snapshot));
     const details = arrival?.details ?? await info(now,call.session);
-    if (call.loadNotice) call.loadDetails = details;
+    call.loadDetails = details;
     return { ...details, ...snapshot };
   },
   async click({ pageId, uid, trusted, task, afterText, visual }, call) {
@@ -1508,10 +1526,9 @@ const methods = {
     let submitted = false;
     if (submit != null) {
       try {
-        for(const proof of call.proofs){
-          current(call);
-          if(!(await page(pageId,proof)).ok)throw fail('value_mismatch','A field changed. Submit withheld. Do not replay.');
-        }
+        current(call);
+        if(call.proofs.length && !(await page(pageId,{kind:'readback',proofs:call.proofs})).ok)
+          throw fail('value_mismatch','A field changed. Submit withheld. Do not replay.');
         await act(pageId, call, { kind:'click', uid:String(submit), afterText, fieldProofs:call.proofs }, 60);
         submitted = true;
       } catch (error) {
@@ -2163,7 +2180,15 @@ function pageAction(a) {
     return value;
   };
   // Never use typed text as a field's name.
-  const label = (el) => {
+  // Snapshot analysis is synchronous. Share a computed label only within
+  // that read, never across observations, focus changes or input.
+  const labels = a.kind==='snapshot' ? new Map() : null;
+  function label(el) {
+    if (!labels) return readLabel(el);
+    if (!labels.has(el)) labels.set(el,readLabel(el));
+    return labels.get(el);
+  }
+  const readLabel = (el) => {
     const scope = el.getRootNode ? el.getRootNode() : null;
     const byId = (id) => (scope && scope.getElementById ? scope.getElementById(id) : el.ownerDocument.getElementById(id));
     const ids = el.getAttribute('aria-labelledby');
@@ -2399,6 +2424,7 @@ function pageAction(a) {
     if (S.agent !== (a.actor||a.label)) clearMark();
     S.agent=a.actor||a.label;
     S.token=a.token;
+    S.run=pageAction;
     if (!S.host) {
       // A zero-area manual popover joins the tab's top layer without closing
       // an automatic popover, taking focus, or intercepting pointer events.
@@ -2551,6 +2577,7 @@ function pageAction(a) {
       try { matches = scope.querySelectorAll(selector); } catch { incomplete = true; continue; }
       for (const el of matches) {
         if (++inspected > 4000 && (query || a.verified || (a.waitControl && more))) { incomplete=true; break outer; }
+        if (query && requiredRole && role(el).toLowerCase() !== requiredRole) continue;
         if (!visible(el)) continue;
         if (a.verified && !a.verified.names.includes(label(el))) continue;
         if (a.waitControl && (!a.controlRole || role(el)===a.controlRole) && label(el)===a.waitControl) {
@@ -2558,7 +2585,6 @@ function pageAction(a) {
           hit=el;
         }
         if (query) {
-          if (requiredRole && role(el).toLowerCase() !== requiredRole) continue;
           const name = label(el).toLowerCase();
           if (a.controlExact ? name !== query : !name.includes(query)) continue;
           if (candidates.length) { more = true; break outer; }
@@ -2606,8 +2632,9 @@ function pageAction(a) {
            const item=id&&active.getRootNode().getElementById(id);
            return item&&visibleThrough(item)&&!hidden(item)?issued(item):null})()} : null;
     S.lastFocus=focus ? {key:focus.key,identity:keyOf(active)} : null;
-    for(const root of scopes)for(const node of root.querySelectorAll('[tabindex]')){
-      if(node.tabIndex>=0&&hints.length<8&&!node.matches(selector)&&visibleThrough(node)&&!hidden(node)){
+    if(!a.verified) hintsLoop: for(const root of scopes)for(const node of root.querySelectorAll('[tabindex]')){
+      if(hints.length===8)break hintsLoop;
+      if(node.tabIndex>=0&&!node.matches(selector)&&visibleThrough(node)&&!hidden(node)){
         const {x,y,width,height}=node.getBoundingClientRect();
         hints.push({kind:'generic',focused:active===node,bounds:[x,y,width,height]});
       }
@@ -2794,16 +2821,16 @@ function pageAction(a) {
     if(blocked)return blocked;
     if(a.append && t.localName==='select')return {error:'unsupported_append',beforeInput:true};
   }
-  if(a.kind==='readback'){
-    const el=find(a.uid), prior=el&&witnesses.get(el);
-    if(!prior||prior.root!==el.getRootNode()||prior.id!==keyOf(el)||hidden(el))return {ok:false};
-    if(a.selection!=null){
-      const saved=S.choices?.get(el);
-      return {ok:!!saved&&el.selectedIndex===a.selection&&el.selectedOptions[0]===saved.option&&
-        !disabled(saved.option)&&saved.option.value===saved.original&&saved.option.label===saved.expected};
-    }
-    return {ok:(el.isContentEditable?el.textContent:el.value)===a.value};
+  // Read all fields in one document turn, then check again at the actual click.
+  function matchesProof({uid,selection,value}) {
+    const el=find(uid), prior=el&&witnesses.get(el);
+    if(!prior||prior.root!==el.getRootNode()||prior.id!==keyOf(el)||hidden(el))return false;
+    if(selection==null)return (el.isContentEditable?el.textContent:el.value)===value;
+    const saved=S.choices?.get(el);
+    return !!saved&&el.selectedIndex===selection&&el.selectedOptions[0]===saved.option&&
+      !disabled(saved.option)&&saved.option.value===saved.original&&saved.option.label===saved.expected;
   }
+  if(a.kind==='readback')return {ok:a.proofs?a.proofs.every(matchesProof):matchesProof(a)};
   const verifiedTarget = () => {
     const check=pageAction({kind:'snapshot',verified:{names:[a.expectedName,a.absent],line:a.absentText}});
     const matches=check.controls.filter(c=>c.name===a.expectedName);
@@ -2892,7 +2919,7 @@ function pageAction(a) {
       const invalidate=event=>{if(event.isTrusted)S.opening=null};
       for(const type of ['pointerdown','keydown','click'])window.addEventListener(type,invalidate,true);
     }
-    if(a.fieldProofs?.some(proof=>!pageAction(proof).ok))
+    if(a.fieldProofs && !a.fieldProofs.every(matchesProof))
       return {beforeInput:true,error:'value_mismatch',message:'A field changed. Submit withheld. Do not replay.'};
     S.opening=a.opening;
     el.click();
@@ -2916,7 +2943,6 @@ function pageAction(a) {
       if (pending) return pending;
     } else if (a.approved) return stale;
     el.scrollIntoView({ block: 'center', inline: 'center' });
-    if(a.expectedName&&!verifiedTarget())return refused;
     if (el instanceof view(el).HTMLSelectElement) {
 
       const options=[...el.options].filter(o=>o.label===a.value||o.value===a.value);
