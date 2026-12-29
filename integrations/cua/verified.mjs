@@ -113,9 +113,10 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
     check();
     // A slow first snapshot can span the whole polling window. Give it
     // one fresh observation if the expected change is still pending.
-    const deadline=performance.now()+(filled?3000:1500);
+    const deadline=performance.now()+5000;
+    const readback={identity:initial,deadline,signal};
     for(let reads=1;;reads++){
-     state=await io.read();
+     state=await io.read(readback);
      check();
      if(state?.identity!==initial)throw Error('Document or window changed.');
      if(filled){
@@ -128,7 +129,7 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
      const remaining=deadline-performance.now();
      if(remaining<=0&&reads>1)throw Error('Expected result unavailable.');
      // Back off during slow validation to bound the number of full UIA walks.
-     const interval=filled&&reads>4?200:75;
+     const interval=reads>4?200:75;
      if(remaining>0)await delay(Math.min(interval,remaining),undefined,{signal});
     }
    }
@@ -145,7 +146,8 @@ export async function executeVerified(steps,io,signal=new AbortController().sign
   check();
   return {verified:results.length,results};
  }catch(e){
-  throw Error(`${results.length} verified. Step ${results.length+1} ${uncertain?'effect uncertain':'not dispatched'}. ${e.message} Inspect current state. Never replay the plan.`);
+  const reason=signal.aborted?signal.reason?.message||'Stopped.':e.message;
+  throw Error(`${results.length} verified. Step ${results.length+1} ${uncertain?'effect uncertain':'not dispatched'}. ${reason} Inspect only if permitted. Never replay the plan.`);
  }
 }
 
@@ -154,10 +156,11 @@ export function protectedLabel(label){
  return /pass(word|code)|secret|token|card|otp|verification|backup|recovery|pin(code|entry|number)/i.test(label)||
   /(?:^|[^\p{L}])[mut]?pin|pin(?:$|[^\p{L}])/iu.test(label)||/[a-z]PIN|[pP]in[A-Z]/.test(label);
 }
+const identity=s=>JSON.stringify([s.pid,s.window_id,s.window_title,s.app_name]);
 export function view(s){
- if(s?.elements_complete!==true||s.truncated||s.degraded||!Array.isArray(s.elements)||!s.snapshot_id)return;
+ if(s?.elements_complete!==true||s.ok===false||s.error||s.truncated||s.degraded||!Array.isArray(s.elements)||!s.snapshot_id)return;
  return {
-  identity:JSON.stringify([s.pid,s.window_id,s.window_title,s.app_name]),
+  identity:identity(s),
   items:s.elements.map(t=>{
    const edit=t.role==='Edit'&&t.is_password===false&&!protectedLabel(t.label||'');
    return {role:t.role,name:t.label,disabled:!t.enabled,editable:edit,readable:edit,
@@ -176,10 +179,22 @@ export function windowState(state,target){
  return state.window_id===target.window_id?state:{...state,window_id:target.window_id};
 }
 
-export async function readWindow(call,target){
- // Apply the full walk budget once. Request only elements, without a second
- // markdown copy, a screenshot or a projection that could hide duplicates.
- const state=await call('get_window_state',{...target,tree_format:'elements',
-  include_accessibility_tree:true,include_screenshot:false,max_elements:1500,max_depth:25,timeout_ms:12000});
- return windowState(state,target);
+export async function readWindow(call,target,readback){
+ // Never project or filter the tree. A second matching control matters.
+ const walk=async timeout_ms=>windowState(await call('get_window_state',{...target,tree_format:'elements',
+  include_accessibility_tree:true,include_screenshot:false,max_elements:1500,max_depth:25,timeout_ms}),target);
+ const state=await walk(12000);
+ // Some providers return an empty, unfinished walk during validation.
+ // Allow one fresh walk per dispatched step, within its existing deadline.
+ // A partial tree, failed request or different window is never retried.
+ if(readback&&!readback.retried&&state.elements_complete===false&&
+    Array.isArray(state.elements)&&!state.elements.length&&!state.truncated&&!state.degraded&&
+    state.ok!==false&&!state.error&&!state.reason&&identity(state)===readback.identity&&
+    performance.now()+75<readback.deadline){
+  readback.retried=true;
+  await delay(75,undefined,{signal:readback.signal});
+  const remaining=Math.floor(readback.deadline-performance.now());
+  if(remaining>0)return walk(remaining);
+ }
+ return state;
 }

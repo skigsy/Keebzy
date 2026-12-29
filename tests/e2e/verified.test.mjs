@@ -152,6 +152,30 @@ test('seven slow validations use only fresh enabled fields and dispatch each act
   assert.deepEqual([result.verified,reads],[8,23]);
  }
 });
+test('slow validation locks and delayed results use fresh reads without resending input',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ const sent=[];
+ let polls=0;
+ const result=await executeVerified([fill,step],{
+  async act(item,s){
+   sent.push([s.name,item.token]);
+   polls=0;
+  },
+  async read(){
+   if(sent.length){now+=1500;polls++}
+   const pending=sent.length&&polls<3;
+   const elements=[
+    {...city(sent.length?'Paris':''),enabled:!pending,element_token:'city'},
+    {...button('Next'),enabled:!pending,element_token:'next'+polls}
+   ];
+   if(sent.length===2)elements.push({...button('Ready'),enabled:!pending});
+   return view(raw(elements));
+  }
+ });
+ assert.deepEqual(sent,[['City','city'],['Next','next3']]);
+ assert.deepEqual([result.verified,now],[2,9000]);
+});
 test('a temporary edit lock cannot conceal drift, Stop or a lost acknowledgement',async t=>{
  let now=0;
  t.mock.method(performance,'now',()=>now);
@@ -164,7 +188,7 @@ test('a temporary edit lock cannot conceal drift, Stop or a lost acknowledgement
     if(fault==='lost')throw Error('lost acknowledgement');
    },
    async read(){
-    now+=1600;
+    now+=2600;
     if(sent.length)polls++;
     const field={...city(polls?'Paris':''),enabled:!polls||polls>1&&fault!=='locked'};
     const other={...city(''),label:'Other'};
@@ -225,7 +249,7 @@ test('a slow initial snapshot gets one fresh check, never another click',async t
    async read(){
     const data=raw([button('Next')]);
     if(sent){
-     now+=1600;
+     now+=5100;
      reads++;
      if(scenario==='late'&&reads===2)data.elements.push(button('Ready'));
      if(scenario==='changed')data.window_id++;
@@ -238,6 +262,50 @@ test('a slow initial snapshot gets one fresh check, never another click',async t
   else await assert.rejects(plan,/effect uncertain/);
   assert.equal(sent,1);
   assert.equal(reads,['changed','stop'].includes(scenario)?1:2);
+ }
+});
+test('an empty post-action UIA walk can recover once, never a partial tree or a refusal',async t=>{
+ let now=0;
+ t.mock.method(performance,'now',()=>now);
+ for(const fault of ['recover','empty again','changed','partial','truncated','degraded','denied','refused','stop','late','duplicate']){
+  const cancel=new AbortController(),sent=[],timeouts=[];
+  const plan=executeVerified([fill,step],{
+   async act(item,s){sent.push([s.name,item.token])},
+   async read(readback){
+    const state=await readWindow(async(_,args)=>{
+     timeouts.push(args.timeout_ms);
+     const n=timeouts.length;
+     if(n===2||n===3&&fault==='empty again'){
+      now+=fault==='late'?5100:400;
+      const empty={...raw(),elements_complete:false};
+      if(fault==='changed')empty.window_title='Other';
+      if(fault==='partial')empty.elements.push(city('Paris'));
+      if(fault==='truncated')empty.truncated=true;
+      if(fault==='degraded')empty.degraded=true;
+      if(fault==='denied')throw Error('permission_revoked');
+      if(fault==='stop')cancel.abort(Error('stopped'));
+      return empty;
+     }
+     const items=[{...city(sent.length?'Paris':''),element_token:'field'},
+      {...button('Next'),element_token:'next'+n}];
+     if(fault==='refused'&&n===3)return {...raw(items),ok:false};
+     if(fault==='duplicate'&&n===3)items.push(button('Next'));
+     if(sent.length===2)items.push(button('Ready'));
+     return raw(items);
+    },target,readback);
+    return view(state);
+   }
+  },cancel.signal);
+  if(fault==='recover'){
+   assert.equal((await plan).verified,2);
+   assert.deepEqual(sent,[['City','field'],['Next','next3']]);
+   assert.equal(timeouts.length,4);
+   assert.ok(timeouts[2]>0&&timeouts[2]<=4600);
+  }else{
+   await assert.rejects(plan,fault==='stop'?/Step 1 effect uncertain.*stopped/:/Step 1 effect uncertain/);
+   assert.deepEqual(sent,[['City','field']]);
+   assert.equal(timeouts.length,['empty again','refused','duplicate'].includes(fault)?3:2,fault);
+  }
  }
 });
 test('window reads accept only the same canonical HWND',async()=>{

@@ -354,13 +354,23 @@ try {
   await step('page reads expose bounded phase timings and issue one notice per load',async()=>{
     await a.worker.evaluate(()=>{
       const execute=chrome.scripting.executeScript.bind(chrome.scripting);
-      const counts={notice:0,snapshot:0,settle:0};
+      const counts={notice:0,snapshot:0,settle:0,fonts:0};
+      const fetchFile=globalThis.fetch;
+      globalThis.fetch=(url,...rest)=>{
+        if(url===chrome.runtime.getURL('inter.woff2'))counts.fonts++;
+        return fetchFile(url,...rest);
+      };
       chrome.scripting.executeScript=options=>{
         const kind=options.args[0]?.kind;
         if(Object.hasOwn(counts,kind))counts[kind]++;
         return execute(options);
       };
-      globalThis.endCounts=()=>{chrome.scripting.executeScript=execute;delete globalThis.endCounts;return counts};
+      globalThis.endCounts=()=>{
+        globalThis.fetch=fetchFile;
+        chrome.scripting.executeScript=execute;
+        delete globalThis.endCounts;
+        return counts;
+      };
     });
     const opened=await agent.ok('new_page',{url:site+'/form?phases'});
     const {pageId}=opened;
@@ -369,7 +379,7 @@ try {
     const snap=await agent.ok('take_snapshot',{pageId});
     const counts=await a.worker.evaluate(()=>endCounts());
     console.log('Phase counts',JSON.stringify(counts));
-    assert.deepEqual(counts,{notice:4,snapshot:4,settle:2});
+    assert.deepEqual(counts,{notice:4,snapshot:4,settle:2,fonts:0});
     for(const value of [opened,nav,reload,snap]){
       const phases=value===snap?['snapshot']:value===reload?['load','snapshot']:['load','settle','snapshot'];
       assert.deepEqual(Object.keys(value.timingMs).sort(),phases);

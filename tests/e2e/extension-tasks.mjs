@@ -11,7 +11,7 @@ const browser=await chromium.launch({headless:true,executablePath:chromium.execu
 const context=await browser.newContext({reducedMotion:'reduce'});
 await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<!DOCTYPE html><body></body>'}));
 const tabs=new Map(),sent=[],replies=new Map(),storage={};
-const event={addListener(){}};
+const event={addListener(){},removeListener(){}};
 const chrome={
   storage:{local:{get:async key=>({[key]:storage[key]}),set:async values=>Object.assign(storage,values),
     remove:async key=>{delete storage[key]}}},
@@ -548,7 +548,7 @@ async function openingObservation(){
       const checks=sent.slice(start).filter(x=>x.op==='check_peer').length;
       console.log(method,'peer checks',checks,'group reads',groupReads);
       assert.equal(groupReads,1);
-      assert.equal(checks,4);
+      assert.equal(checks,method==='open'?3:4);
     }
   }finally{
     chrome.tabs=original;
@@ -1215,7 +1215,125 @@ async function blockedAfterClick(){
     await p.close();
   }
 }
+async function frozenNavigation(){
+  const id=385,p=await fixture(id,0),original=chrome.tabs,execute=chrome.scripting.executeScript;
+  const listeners=new Set();
+  chrome.tabs={...original,onUpdated:{addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f)}};
+  let fallback=false;
+  env.setTimeout=(fn,ms,...args)=>ms===2750?setTimeout(()=>{fallback=true;fn(...args)},500):setTimeout(fn,ms,...args);
+  try{
+    await p.evaluate(()=>{
+      document.body.innerHTML='<button>Next</button>';
+      document.querySelector('button').onclick=()=>writes.push('next');
+    });
+    const uid=(await tool(id,'snapshot')).result.controls[0].uid;
+    chrome.scripting.executeScript=async req=>{
+      if(req.args[0].kind!=='settle')return execute(req);
+      await p.evaluate(()=>{document.body.innerHTML='<p>New page</p>'});
+      for(const f of listeners)f(id,{status:'loading'});
+      return new Promise(()=>{}); // old document never answers
+    };
+    const reply=await tool(id,'click',{uid});
+    assert.equal(reply.result?.after?.text,'New page');
+    assert.equal(fallback,false);
+    assert.equal(listeners.size,0);
+    assert.deepEqual(await p.evaluate(()=>writes),['next']);
+    console.log('navigation released a frozen quiet wait with one click');
+  }finally{env.setTimeout=setTimeout;chrome.tabs=original;chrome.scripting.executeScript=execute;env.revoke('p'+id,true);await p.close()}
+}
+async function missedLoadEvents(){
+  const id=382,p=await fixture(id,0),url=p.url(),original=chrome.tabs;
+  const listeners=new Set(),counts={open:0,navigate:0,reload:0};
+  let status='complete',scenario,deadlineExpired=false;
+  const begin=method=>{
+    counts[method]++;
+    if(scenario!=='old'){
+      status='loading';
+      for(const f of listeners)f(id,{status});
+      setTimeout(()=>{status='complete'},35); // Chrome drops the completion event
+    }
+    return {id};
+  };
+  chrome.tabs={...original,onUpdated:{addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f)},
+    create:async()=>begin('open'),update:async()=>begin('navigate'),reload:async()=>begin('reload'),
+    get:async i=>({...await original.get(i),status})};
+  env.setTimeout=(fn,ms,...args)=>ms===8000||ms===20000?
+    setTimeout(()=>{deadlineExpired=true;fn(...args)},850):setTimeout(fn,ms,...args);
+  try{
+    for(scenario of ['open','navigate','reload','old']){
+      deadlineExpired=false;
+      const method=scenario==='old'?'reload':scenario;
+      const response=await tool(id,method,{url,atLoad:true});
+      assert.equal(listeners.size,0);
+      if(scenario==='old')assert.equal(response.error?.code,'reload_timeout','the old complete document cannot satisfy reload');
+      else{
+        assert.ok(response.result?.after,JSON.stringify(response.error));
+        assert.equal(deadlineExpired,false,method+' should recover the missing completion before timeout');
+      }
+    }
+    assert.deepEqual(counts,{open:1,navigate:1,reload:2});
+    console.log('missed completion during open, navigate and reload recovered without another dispatch');
+  }finally{env.setTimeout=setTimeout;chrome.tabs=original;env.revoke('p'+id,true);await p.close()}
+}
+async function quietChanges(){
+  const id=383,p=await fixture(id,0);
+  try {
+    const result=await p.evaluate(async()=>{
+      document.body.innerHTML='<i aria-hidden="true"><span>0</span></i><p>Starting</p>';
+      const spin=document.querySelector('span'),output=document.querySelector('p');
+      let ticks=0,updated;
+      const timer=setInterval(()=>{spin.textContent=String(++ticks)},20);
+      setTimeout(()=>{output.textContent='Loaded';updated=Date.now()},80);
+      const settled=await pageAction({kind:'settle',quiet:150,max:1300});
+      clearInterval(timer);
+      return {text:output.textContent,elapsed:settled.ms,afterVisible:Date.now()-updated,ticks};
+    });
+    assert.equal(result.text,'Loaded');
+    assert.ok(result.ticks>=2 && result.afterVisible>=135 && result.elapsed<1100,JSON.stringify(result));
+    console.log('ignored decorative churn, kept the quiet window after visible content',result);
+  }finally{await p.close()}
+}
+async function verifiedTemporaryLock(){
+  const id=384,p=await fixture(id,0);
+  try{
+    for(const change of ['ready','disabledNext','replace','duplicate','sensitive','already']){
+      await p.evaluate(()=>{
+        writes.length=0;
+        document.body.innerHTML='<label>Name<input></label><output style="display:block"></output>';
+        document.querySelector('input').addEventListener('input',()=>{
+          writes.push('typed');
+          document.querySelector('output').textContent='Done';
+          const next=document.querySelector('button');
+          if(next)next.disabled=false;
+        },{once:true});
+      });
+      const first=(await tool(id,'snapshot')).result.controls[0].uid;
+      await p.evaluate(change=>{
+        const input=document.querySelector('input');
+        if(change==='disabledNext')document.body.insertAdjacentHTML('beforeend','<button disabled>Next</button>');
+        input.disabled=true;
+        setTimeout(()=>{
+          input.disabled=false;
+          if(change==='replace')input.replaceWith(input.cloneNode(true));
+          if(change==='duplicate')input.parentNode.after(input.parentNode.cloneNode(true));
+          if(change==='sensitive')input.type='password';
+          if(change==='already')document.querySelector('output').textContent='Done';
+        },90);
+      },change);
+      const expect=change==='disabledNext'?{expect:'Next'}:{expectText:'Done'};
+      const r=await tool(id,'verified',{first,steps:[{action:'fill',name:'Name',value:'Test',...expect}]});
+      const ready=change==='ready'||change==='disabledNext';
+      assert.equal(r.result?.completed,ready?1:0,change+' '+JSON.stringify(r));
+      assert.deepEqual(await p.evaluate(()=>writes),ready?['typed']:[]);
+    }
+    console.log('verified edit outlasts a temporary lock but rejects changed targets and prior effects');
+  }finally{env.revoke('p'+id,true);await p.close()}
+}
 try {
+  await frozenNavigation();
+  await missedLoadEvents();
+  await quietChanges();
+  await verifiedTemporaryLock();
   await blockedAfterClick();
   await loadBoundaries();
   await clickRecovery();

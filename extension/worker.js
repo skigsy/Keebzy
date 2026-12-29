@@ -646,20 +646,50 @@ async function measure(call, phase, work) {
   }
 }
 
-// Resolve once the tab finishes loading. Listen before starting to avoid a race.
-async function load(start) {
-  let id, finish, timer;
-  const done = new Promise((resolve) => { finish = resolve; timer = setTimeout(resolve, 20000, false); });
-  const onUpdated = (tabId, change) => { if (tabId === id && change.status === 'complete') finish(true); };
-  chrome.tabs.onUpdated.addListener(onUpdated);
+// A lost tabs.onUpdated event must not cost the entire load budget.
+// Dispatch once, then race browser events with infrequent status reads.
+// Reload needs evidence of loading before a complete tab can be trusted.
+async function load(call, start, {id, timeout=20000, reload=false}={}) {
+  let finish, poll, deadline, ended=false, started=!reload, delay=180;
+  const done=new Promise(resolve=>{
+    finish=value=>{ended=true;resolve(value)};
+    deadline=setTimeout(finish,timeout,false);
+  });
+  const updated=(tabId,change)=>{
+    if(tabId!==id)return;
+    if(change.status==='loading')started=true;
+    if(started && change.status==='complete')finish(true);
+  };
+  async function check(){
+    const canFinish=started;
+    const tab=await chrome.tabs.get(id).catch(()=>null);
+    if(ended)return;
+    if(!tab)return finish(false);
+    if(tab.status==='loading')started=true;
+    if(canFinish && tab.status==='complete' && !tab.pendingUrl && /^https?:/.test(tab.url))
+      return finish(true);
+    poll=setTimeout(check,delay);
+    delay=Math.min(delay*2,1000);
+  }
+  chrome.tabs.onUpdated.addListener(updated);
+  call.cancelCheck=()=>finish(false);
   try {
-    id = (await start()).id;
-    const now = await chrome.tabs.get(id);
-    if (now.status === 'complete' && !now.pendingUrl && /^https?:/.test(now.url)) finish(true);
-    return {id,complete:await done};
+    if(start){
+      const tab=await start();
+      id ??= tab.id;
+    }
+    current(call);
+    if(!ended)void check();
+    const complete=await done;
+    current(call);
+    if(reload&&!complete)throw fail('reload_timeout','Reload sent. Check the tab before continuing. Never repeat automatically.');
+    return {id,complete};
   } finally {
-    clearTimeout(timer);
-    chrome.tabs.onUpdated.removeListener(onUpdated);
+    ended=true;
+    delete call.cancelCheck;
+    clearTimeout(deadline);
+    clearTimeout(poll);
+    chrome.tabs.onUpdated.removeListener(updated);
   }
 }
 
@@ -1062,18 +1092,23 @@ function loadingReceipt(pageId,call,result) {
 
 // Reuse a freshly checked tab only within this call. The snapshot still checks
 // the live route, window and permissions again after reading the document.
-async function loaded(pageId, call, options, complete=true) {
+async function loaded(pageId, call, options, complete=true, title) {
   const tab = await target(pageId,call);
-  if (!complete && tab.status==='loading') return loadingReceipt(pageId,call,await info(tab,call.session));
-  if (options.controlQuery || options.atLoad) {
-    const details = await info(tab,call.session);
-    return after(pageId, call, details, {tab, details, options});
+  if (!complete && tab.status==='loading') {
+    if(title)await group(tab,call,title);
+    return loadingReceipt(pageId,call,await info(tab,call.session));
   }
-  // A new document needs its Escape listener before the quiet wait. The
-  // snapshot checks the same notice is still installed after any redirect.
-  await notice(pageId,call);
-  const reply = await after(pageId, call, {pageId});
-  return { ...(call.loadDetails ?? await info(tab,call.session)), ...reply };
+  // Grouping and passive observation can run together. Read back final tab
+  // details after grouping, even for early, explicitly partial observations.
+  if(title)call.grouping=group(tab,call,title);
+  try {
+    const early=options.controlQuery || options.atLoad;
+    if(!early)await notice(pageId,call);
+    const reply=await after(pageId,call,{pageId},early?{tab,options}:undefined);
+    return {...(call.loadDetails ?? await info(tab,call.session)),...reply};
+  } finally {
+    if(call.grouping)await call.grouping;
+  }
 }
 
 // Return the page as the action left it, so the agent needs no extra round
@@ -1114,18 +1149,22 @@ async function after(pageId, call, result, arrival) {
       if (tab.status !== 'loading' && !tab.pendingUrl) {
         // A navigation can freeze the old document, including its quiet timer.
         // Bound only this passive wait in the worker. Never race or repeat input.
-        let timer;
+        let timer,updated;
         try {
           await Promise.race([
+            new Promise(resolve=>{
+              updated=(id,change)=>{if(id===pageId && change.status==='loading')resolve()};
+              chrome.tabs.onUpdated.addListener(updated);
+            }),
             page(pageId, { kind: 'settle', quiet: 200, max: 2500, afterText:call.afterText }).catch(() => sleep(250)),
             new Promise(resolve => { timer = setTimeout(resolve, 2750); }),
           ]);
-        } finally { clearTimeout(timer); }
+        } finally { clearTimeout(timer); chrome.tabs.onUpdated.removeListener(updated); }
         current(call);
         tab=await chrome.tabs.get(pageId);
       }
       return tab.status !== 'loading' && !tab.pendingUrl ||
-        waitLoad(pageId,Math.max(0,deadline-performance.now()));
+        (await load(call,null,{id:pageId,timeout:Math.max(0,deadline-performance.now())})).complete;
     });
     current(call);
     if (!complete && (await target(pageId,call)).status==='loading') return loadingReceipt(pageId,call,result);
@@ -1148,38 +1187,6 @@ async function after(pageId, call, result, arrival) {
     if (link.managed || ['stopped','target_changed','site_blocked','site_permission_required'].includes(error?.code)) throw error;
     return { ...result, after: null, note: 'The page could not be read after this action. Take a snapshot before continuing.' };
   }
-}
-
-// A tab may still report "complete" for the old document when reload resolves.
-// Subscribe before dispatch and require a new loading → complete sequence.
-async function reloadAndWait(pageId) {
-  let loading = false, finish, timer;
-  const done = new Promise(resolve => { finish = resolve; timer = setTimeout(() => resolve(false), 8000); });
-  const updated = (id, change) => {
-    if (id !== pageId) return;
-    if (change.status === 'loading') loading = true;
-    if (loading && change.status === 'complete') finish(true);
-  };
-  chrome.tabs.onUpdated.addListener(updated);
-  try {
-    await chrome.tabs.reload(pageId);
-    if (!await done) throw fail('reload_timeout','Reload sent. Check the tab before continuing. Never repeat automatically.');
-  } finally {
-    clearTimeout(timer);
-    chrome.tabs.onUpdated.removeListener(updated);
-  }
-}
-
-async function waitLoad(pageId, timeout = 10000) {
-  let finish, timer;
-  const done = new Promise((resolve) => { finish = resolve; timer = setTimeout(resolve, timeout, false); });
-  const onUpdated = (id, change) => { if (id === pageId && change.status === 'complete') finish(true); };
-  chrome.tabs.onUpdated.addListener(onUpdated);
-  try {
-    const now = await chrome.tabs.get(pageId).catch(() => null);
-    if (now && now.status === 'complete' && !now.pendingUrl) finish(true);
-    return await done;
-  } finally { clearTimeout(timer); chrome.tabs.onUpdated.removeListener(onUpdated); }
 }
 
 // A frozen document may never run its timer. Race only the passive hint,
@@ -1237,7 +1244,20 @@ async function verified({pageId,first,steps},call) {
   try {
     let view=await read(deadline,origin);
     for(const step of steps){
-      const control=exact(view,step.name);
+      let control=exact(view,step.name);
+      // A form can briefly lock a previously observed field during validation.
+      // Wait only on that exact control before dispatching any input.
+      const unlockBy=Math.min(deadline,performance.now()+1000);
+      const next=step.expect && exact(view,step.expect);
+      while(control?.uid===uid && control.disabled && !control.sensitive){
+        if(next ? !next.disabled || next.sensitive : view.linePresent)break;
+        const left=unlockBy-performance.now();
+        if(left<=0)break;
+        await waitForChange(pageId,call,left);
+        view=await read(unlockBy);
+        if(step.expect && exact(view,step.expect)?.uid!==next?.uid)return stop('target_changed');
+        control=exact(view,step.name);
+      }
       if(!control||control.uid!==uid||control.disabled||control.sensitive) return stop('stale_target');
       // An existing disabled result can become ready. Bind that transition
       // to the same element rather than accepting a replacement by label.
@@ -1422,7 +1442,7 @@ const methods = {
     await requireSite(href);
     await checkSite(call,href);
     current(call);
-    const {id,complete} = await measure(call, 'load', () => load(async () => {
+    const {id,complete} = await measure(call, 'load', () => load(call,async () => {
       const tab = visualWindow?(await chrome.windows.create({url:href,focused:false,type:'normal'})).tabs?.[0]:await chrome.tabs.create({url:href,active:false});
       if(!tab?.id)throw fail('open_uncertain','Check list_pages. Never reopen an uncertain tab.');
       try {
@@ -1438,8 +1458,7 @@ const methods = {
       }
     }));
     current(call);
-    await group(await target(id,call),call,title);
-    return loaded(id, call, {controlQuery, controlExact, controlRole, atLoad},complete);
+    return loaded(id, call, {controlQuery, controlExact, controlRole, atLoad},complete,title);
   },
   async navigate({ pageId, url, controlQuery, controlExact, controlRole, atLoad }, call) {
     const href = web(url);
@@ -1454,7 +1473,7 @@ const methods = {
     call.session.snapshots.delete(pageId);
     await checkSite(call,href);
     current(call);
-    const {complete}=await measure(call, 'load', () => load(() => chrome.tabs.update(pageId, { url: href })));
+    const {complete}=await measure(call, 'load', () => load(call,() => chrome.tabs.update(pageId, { url: href })));
     return loaded(pageId, call, {controlQuery, controlExact, controlRole, atLoad},complete);
   },
   async snapshot({ pageId, offset, limit, textOffset, textLimit, controlQuery, controlExact, controlRole, atLoad }, call, arrival) {
@@ -1471,6 +1490,8 @@ const methods = {
       snapshot = await read(call.notice.token);
       current(call);
     }
+    if(call.grouping)await call.grouping;
+    current(call);
     const early = controlQuery || atLoad || call.afterText;
     const now = early ? await target(pageId,call) : await chrome.tabs.get(pageId);
     current(call);
@@ -1486,7 +1507,7 @@ const methods = {
     if (!controlQuery && !atLoad && !call.afterText) await reconcile(call,pageId);
     if (controlQuery && snapshot.match !== 'unique') call.session.snapshots.delete(pageId);
     else call.session.snapshots.set(pageId, remember(snapshot));
-    const details = arrival?.details ?? await info(now,call.session);
+    const details = await info(now,call.session);
     call.loadDetails = details;
     return { ...details, ...snapshot };
   },
@@ -1560,7 +1581,7 @@ const methods = {
     await page(pageId, { kind: 'history' });
     const complete=await measure(call, 'load', async () => {
       await sleep(80);
-      return waitLoad(pageId, 8000);
+      return (await load(call,null,{id:pageId,timeout:8000})).complete;
     });
     return loaded(pageId, call, {},complete);
   },
@@ -1573,7 +1594,7 @@ const methods = {
     }
     invalidateOthers(pageId, call.session);
     call.session.snapshots.delete(pageId);
-    await measure(call, 'load', () => reloadAndWait(pageId));
+    await measure(call,'load',()=>load(call,()=>chrome.tabs.reload(pageId),{id:pageId,timeout:8000,reload:true}));
     current(call);
     return loaded(pageId, call, {atLoad});
   },
@@ -2374,6 +2395,18 @@ function pageAction(a) {
     } catch {}
     return { x, y };
   };
+  // Reading a page needs the Escape listener, but only a visible pointer
+  // needs the bundled font. Avoid decoding a font for every background tab.
+  function pointerFont(){
+    if(S.requestedFont || document.hidden)return;
+    S.requestedFont=true;
+    chrome.runtime.sendMessage({type:'noticeFont'}).then(async encoded => {
+      if (!encoded) return;
+      const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+      const face = new FontFace('Keebzy Inter', bytes, {weight:'100 900'});
+      document.fonts.add(await face.load());
+    }).catch(() => {});
+  }
   const pointAt = (uid) => {
     const root = S.host?.shadowRoot;
     if (!root) return null;
@@ -2389,6 +2422,7 @@ function pageAction(a) {
       const y = Math.max(0, Math.min(innerHeight - 28, top + r.height / 2));
       const tag = root.querySelector('.agent-tag');
       if (tag) {
+        pointerFont();
         tag.style.display = 'block';
         const width = tag.offsetWidth;
         tag.style.left = Math.max(4, x + width + 21 > innerWidth ? x - width - 5 : x + 16) + 'px';
@@ -2434,12 +2468,6 @@ function pageAction(a) {
       host.setAttribute('aria-hidden','true');
       host.style.cssText='all:initial!important;position:fixed!important;inset:0 auto auto 0!important;width:0!important;height:0!important;margin:0!important;padding:0!important;border:none!important;overflow:visible!important;pointer-events:none!important;background:transparent!important;';
       const root=host.attachShadow({mode:'open'});
-      chrome.runtime.sendMessage({type:'noticeFont'}).then(async encoded => {
-        if (!encoded) return;
-        const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
-        const face = new FontFace('Keebzy Inter', bytes, {weight:'100 900'});
-        document.fonts.add(await face.load());
-      }).catch(() => {});
       const style = document.createElement('style');
       style.textContent = `
         :host::backdrop { background:transparent!important; pointer-events:none!important; }
@@ -2514,10 +2542,18 @@ function pageAction(a) {
     return {ok:true};
   }
 
+  // Decorative animation must not hold a load open or wake every wait.
+  // Changes to visibility itself still count, as do changes outside the subtree.
+  function decorative({target,attributeName}){
+    if(target===S.host || target.localName==='keebzy-cursor')return true;
+    if(attributeName==='hidden'||attributeName==='aria-hidden')return false;
+    const el=target.nodeType===Node.ELEMENT_NODE?target:target.parentElement;
+    return !!el?.closest('[hidden],[aria-hidden="true"]');
+  }
   if (a.kind === 'wake') {
     return new Promise(resolve=>{
       const done=()=>{observer.disconnect();clearTimeout(timer);resolve({ok:true});};
-      const observer=new MutationObserver(done);
+      const observer=new MutationObserver(records=>{if(!records.every(decorative))done()});
       const timer=setTimeout(done,Math.min(250,a.ms));
       observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
     });
@@ -2780,7 +2816,7 @@ function pageAction(a) {
       const done = () => { if (finished) return; finished = true; clearTimeout(timer); clearTimeout(deadline); observer.disconnect(); resolve({ ok: true, ms: Date.now() - started }); };
       const ready = () => a.afterText && checks++ < 16 && hasResultText();
       const observer = new MutationObserver((records) => {
-        if (records.every(r => r.target === S.host || r.target?.localName === 'keebzy-cursor')) return;
+        if (records.every(decorative)) return;
         if (ready()) return done();
         clearTimeout(timer);
         timer = setTimeout(done, a.quiet || 200);

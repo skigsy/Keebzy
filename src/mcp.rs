@@ -333,6 +333,42 @@ fn browser_tools(desktop: bool) -> Vec<Value> {
 struct Bridge {
     writer: TcpStream,
     lines: mpsc::Receiver<Value>,
+    publication: Option<Publication>,
+}
+
+// A retiring native host can keep an open socket after its replacement
+// publishes. Only a valid new endpoint for the same paired profile can
+// trigger early recovery. A missing or malformed file is not evidence.
+struct Publication {
+    root: Root,
+    profile: String,
+    port: u16,
+}
+
+impl Publication {
+    fn endpoint(root: &Root) -> io::Result<(u16, String)> {
+        let address: Value = serde_json::from_slice(&fs::read(root.state("bridge.json"))?)?;
+        let port = address["port"].as_u64().filter(|p| (1..=65535).contains(p));
+        let key = address["key"].as_str().filter(|k| state::is_hex(k, 64));
+        match (port, key) {
+            (Some(port), Some(key)) => Ok((port as u16, key.to_owned())),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    fn superseded(&self) -> io::Result<bool> {
+        if !Self::endpoint(&self.root).is_ok_and(|(port, _)| port != self.port) {
+            return Ok(false);
+        }
+        if !self
+            .root
+            .paired()
+            .is_ok_and(|p| p.as_ref() == Some(&self.profile))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for Bridge {
@@ -345,7 +381,7 @@ impl Drop for Bridge {
 /// Ask the paired host for its protocol and extension versions. This still uses
 /// the authenticated peer handshake, so a stale or unpaired host cannot answer.
 pub fn browser_info(root: &Root) -> io::Result<Value> {
-    let mut bridge = Bridge::connect_once(root)?;
+    let mut bridge = Bridge::connect_once(root, || false)?;
     let never = AtomicBool::new(false);
     let command = json!({"op": "command", "id": state::random_hex(16), "method": "status",
         "params": {}, "client": "keebzy-verify", "reset_observations": true});
@@ -365,7 +401,7 @@ impl Bridge {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let error = match Self::connect_once(root) {
+            let error = match Self::connect_once(root, &mut cancelled) {
                 Ok(bridge) => return Ok(bridge),
                 Err(error) => error,
             };
@@ -388,25 +424,46 @@ impl Bridge {
         }
     }
 
-    fn connect_once(root: &Root) -> io::Result<Self> {
-        let rendezvous: Value = serde_json::from_slice(&fs::read(root.state("bridge.json"))?)?;
-        let port = rendezvous["port"]
-            .as_u64()
-            .filter(|p| (1..=65535).contains(p));
-        let key = rendezvous["key"].as_str().filter(|k| state::is_hex(k, 64));
-        let (Some(port), Some(key)) = (port, key) else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
+    fn connect_once(root: &Root, mut cancelled: impl FnMut() -> bool) -> io::Result<Self> {
+        let (port, key) = Publication::endpoint(root)?;
+        let publication = root.paired().ok().flatten().map(|profile| Publication {
+            root: root.clone(),
+            profile,
+            port,
+        });
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        // Keep the greeting budget but allow cancellation while a stale
+        // listener holds the connection open without sending a challenge.
+        stream.set_read_timeout(Some(Duration::from_millis(150)))?;
         let mut reader = BufReader::new(stream.try_clone()?);
-        let mut writer = stream.try_clone()?;
+        let mut writer = stream;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = reader.fill_buf() {
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) || Instant::now() >= deadline
+            {
+                return Err(e);
+            }
+            if cancelled() || root.control().stopped {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if let Some(host) = &publication {
+                if host.superseded()? {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            }
+        }
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))?;
         let challenge = host::read_line(&mut reader)?;
         if !state::is_hex(&challenge, 64) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let response = state::hmac_hex(key, &[&challenge]);
+        let response = state::hmac_hex(&key, &[&challenge]);
         writer.write_all(format!("{response}\n").as_bytes())?;
         if host::read_line(&mut reader)? != "ready" {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -415,7 +472,7 @@ impl Bridge {
         let nonce = state::random_hex(16);
         host::write_json_line(&mut writer, &json!({"op": "prove", "nonce": nonce}))?;
         let proof: Value = serde_json::from_str(&host::read_line(&mut reader)?)?;
-        let expected = state::hmac_hex(key, &["host:", &nonce]);
+        let expected = state::hmac_hex(&key, &["host:", &nonce]);
         if !state::same(proof["proof"].as_str().unwrap_or(""), &expected) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -439,7 +496,11 @@ impl Bridge {
                 }
             }
         });
-        Ok(Bridge { writer, lines })
+        Ok(Bridge {
+            writer,
+            lines,
+            publication,
+        })
     }
 
     /// Drops stale events. False if the host closed the connection, so the
@@ -484,6 +545,11 @@ impl Bridge {
             return Err(disconnected.into());
         }
         let mut deadline = Instant::now() + wait;
+        let recoverable = matches!(
+            command["method"].as_str(),
+            Some("pages" | "snapshot" | "wait")
+        );
+        let mut next_probe = Instant::now() + Duration::from_millis(400);
         let verified = command["method"] == "verified";
         let mut completed = 0u64;
         let mut sending = false;
@@ -503,7 +569,19 @@ impl Bridge {
                         && !closed.load(Ordering::Acquire)
                         && !cancel.load(Ordering::Acquire) =>
                 {
-                    continue
+                    // No filesystem polling for quick reads, actions or captures.
+                    if recoverable && Instant::now() >= next_probe {
+                        if let Some(host) = &self.publication {
+                            if let Some(reason) = control_error(host.root.control()) {
+                                return Err(reason.into());
+                            }
+                            if host.superseded().map_err(|_| OFFLINE)? {
+                                return Err(READ_LOST.into());
+                            }
+                        }
+                        next_probe = Instant::now() + Duration::from_millis(400);
+                    }
+                    continue;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Acquire) => {
                     return Err(CANCELLED.into())
@@ -1610,7 +1688,11 @@ mod bridge_tests {
         let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_peer, _) = listener.accept().unwrap();
         let (tx, lines) = mpsc::channel();
-        let mut bridge = Bridge { writer, lines };
+        let mut bridge = Bridge {
+            writer,
+            lines,
+            publication: None,
+        };
         let never = AtomicBool::new(false);
         let msg = json!({"id":"frame","result":{"pageId":7,"image":"A".repeat(512 * 1024)}});
         let bytes = msg["result"]["image"].as_str().unwrap().as_ptr();
@@ -1672,7 +1754,11 @@ mod bridge_tests {
                 tx.send(json!({"control":state})).unwrap();
             }
             drop(tx);
-            let mut bridge = Bridge { writer, lines };
+            let mut bridge = Bridge {
+                writer,
+                lines,
+                publication: None,
+            };
             let result = bridge
                 .call(
                     &json!({"id":"current","method":method}),
@@ -1725,6 +1811,95 @@ mod bridge_tests {
         assert_eq!(probes, 1);
     }
 
+    fn accept_peer(socket: &std::net::TcpListener, key: &str) -> (TcpStream, BufReader<TcpStream>) {
+        let (mut stream, _) = socket.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let challenge = state::random_hex(32);
+        writeln!(stream, "{challenge}").unwrap();
+        assert_eq!(
+            host::read_line(&mut reader).unwrap(),
+            state::hmac_hex(key, &[&challenge])
+        );
+        writeln!(stream, "ready").unwrap();
+        let prove: Value = serde_json::from_str(&host::read_line(&mut reader).unwrap()).unwrap();
+        let proof = state::hmac_hex(key, &["host:", prove["nonce"].as_str().unwrap()]);
+        writeln!(stream, "{}\naccepted", json!({"proof":proof})).unwrap();
+        (stream, reader)
+    }
+
+    #[test]
+    fn stalled_greeting_notices_cancellation_before_the_host_times_out() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = Root(std::env::temp_dir().join(state::random_hex(16)));
+        fs::create_dir_all(root.state("")).unwrap();
+        let address =
+            json!({"port":socket.local_addr().unwrap().port(),"key":state::random_hex(32)});
+        fs::write(root.state("bridge.json"), address.to_string()).unwrap();
+        let mut first = true;
+        let started = Instant::now();
+        let result = Bridge::connect(&root, true, || !std::mem::take(&mut first));
+        fs::remove_dir_all(root.0).unwrap();
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn stalled_read_relinquishes_a_superseded_peer_but_never_an_action() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let replacement = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = Root(std::env::temp_dir().join(state::random_hex(16)));
+        fs::create_dir_all(root.state("")).unwrap();
+        root.pair(&state::random_hex(32), true).unwrap();
+        let never = AtomicBool::new(false);
+        for (method, expected) in [
+            ("snapshot", Some(READ_LOST)),
+            ("click", None),
+            ("screenshot", None),
+            ("wait", Some(OFFLINE)),
+            ("pages", Some(STOPPED)),
+        ] {
+            let key = state::random_hex(32);
+            let path = root.state("bridge.json");
+            fs::write(
+                &path,
+                json!({"key":key,"port":socket.local_addr().unwrap().port()}).to_string(),
+            )
+            .unwrap();
+            let later = json!({"key":state::random_hex(32),"port":replacement.local_addr().unwrap().port()});
+            let listener = socket.try_clone().unwrap();
+            let state = root.clone();
+            let server = thread::spawn(move || {
+                let (mut stream, mut reader) = accept_peer(&listener, &key);
+                let command: Value =
+                    serde_json::from_str(&host::read_line(&mut reader).unwrap()).unwrap();
+                assert_eq!(command["method"], method);
+                if method == "wait" {
+                    state.pair(&state::random_hex(32), true).unwrap();
+                }
+                if method == "pages" {
+                    state.set_control(true, "test").unwrap();
+                }
+                fs::write(path, later.to_string()).unwrap();
+                thread::sleep(Duration::from_millis(900));
+                let _ = writeln!(stream, "{}", json!({"id":"one","result":"finished"}));
+            });
+            let mut bridge = Bridge::connect(&root, true, || false).unwrap();
+            let reply = bridge.call(
+                &json!({"id":"one","method":method}),
+                Duration::from_secs(5),
+                &never,
+                &never,
+            );
+            server.join().unwrap();
+            if let Some(reason) = expected {
+                assert_eq!(reply, Err(reason.into()));
+            } else {
+                assert_eq!(reply, Ok(json!("finished")));
+            }
+        }
+        fs::remove_dir_all(root.0).unwrap();
+    }
+
     #[test]
     fn paired_read_survives_late_publication_disconnect_and_slow_reply() {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1737,19 +1912,7 @@ mod bridge_tests {
             // The first host exits before its handshake. Its replacement
             // must complete authentication before receiving any command.
             drop(socket.accept().unwrap());
-            let (mut stream, _) = socket.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let challenge = state::random_hex(32);
-            writeln!(stream, "{challenge}").unwrap();
-            assert_eq!(
-                host::read_line(&mut reader).unwrap(),
-                state::hmac_hex(&key, &[&challenge])
-            );
-            writeln!(stream, "ready").unwrap();
-            let prove: Value =
-                serde_json::from_str(&host::read_line(&mut reader).unwrap()).unwrap();
-            let proof = state::hmac_hex(&key, &["host:", prove["nonce"].as_str().unwrap()]);
-            writeln!(stream, "{}\naccepted", json!({"proof":proof})).unwrap();
+            let (mut stream, mut reader) = accept_peer(&socket, &key);
             host::read_line(&mut reader).unwrap();
             let frame = json!({"id":"frame","result":{"image":"A".repeat(512 * 1024)}});
             if writeln!(stream, "{frame}").is_err() || host::read_line(&mut reader).is_err() {

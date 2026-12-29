@@ -160,8 +160,8 @@ async function verifiedDesktop(msg,args){
   const call=(name,extra)=>send(name,{pid,window_id,session,...extra});
   let first=true;
   return executeVerified(steps,{
-   async read(){
-    const state=view(await readWindow(call,{pid,window_id}));
+   async read(readback){
+    const state=view(await readWindow(call,{pid,window_id},readback));
     if(!state||first&&signature(state)!==prior.digest)throw Error('Window changed or incomplete. Re-observe.');
     first=false;
     return state;
