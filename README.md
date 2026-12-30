@@ -1,4 +1,4 @@
-![Keebzy · Computer control for any AI agent](docs/media/keebzy-wordmark.png)
+![Keebzy · Chrome and Windows control for local AI agents](docs/media/keebzy-wordmark.png)
 
 <a href="https://github.com/skigsy/Keebzy/raw/refs/heads/main/docs/media/keebzy.mp4">
   <picture>
@@ -9,7 +9,7 @@
 
 # Switch AI apps. Keep the same controls.
 
-**Keebzy gives your AI agent control of Chrome and Windows apps.** Use it from your favorite app, editor or terminal. You get the same tools to click, type and check results, even if your AI app has no built-in computer controls.
+**Keebzy gives local MCP and CLI agents control of Chrome and Windows apps.** Connect Claude Code, Codex, Cursor, VS Code or other local tools to one Windows x64 install (Chrome, Windows apps or both), even if your AI app has no built-in computer controls.
 
 <a id="install-on-windows"></a>
 <a id="install-in-one-prompt"></a>
@@ -18,7 +18,7 @@
 
 > Set up https://github.com/skigsy/Keebzy for me. Verify it works in this chat and use it for browser and desktop tasks.
 
-Windows x64 · Chrome 116+ for browser control · Local MCP or terminal access · [Windows download 0.5.20](docs/setup.md#requirements) · Source 0.5.23
+Windows x64 · Chrome 116+ for browser control · Local MCP or terminal access · [Windows download 0.5.24](docs/setup.md#requirements)
 
 <a id="features"></a>
 <a id="compare"></a>
