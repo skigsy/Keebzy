@@ -363,7 +363,27 @@ fn show_overlay(root: &Root, mutex: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn show_overlay(root: &Root, _: &str) {
+    use std::process::Stdio;
+    if crate::desktop::visible(root) || !crate::desktop::verified(root) {
+        return;
+    }
+    if let Ok(mut command) = crate::unix::companion(root) {
+        if let Ok(mut process) = command
+            .arg("--overlay")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = process.wait();
+            });
+        }
+    }
+}
+#[cfg(not(any(windows, unix)))]
 fn show_overlay(_: &Root, _: &str) {}
 
 #[cfg(test)]

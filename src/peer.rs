@@ -77,6 +77,9 @@ impl Monitor {
     }
 
     fn poll(&mut self) -> io::Result<()> {
+        if cfg!(unix) && self.automatic && self.path.is_none() {
+            return Ok(());
+        }
         let path = self.path.as_ref().ok_or(io::ErrorKind::NotFound)?;
         let mut file = match File::open(path) {
             Err(e) if self.automatic && e.kind() == io::ErrorKind::NotFound => {

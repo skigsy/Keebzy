@@ -72,12 +72,12 @@ fn missing_adapters_are_named() {
         assert_eq!(target["installable"], names(&target).is_empty());
         if cfg!(all(windows, target_arch = "x86_64")) {
             assert_eq!(target["installable"], true, "{target}");
-        } else {
+        } else if !target["installable"].as_bool().unwrap() {
             assert!(names(&target).contains(&"desktop-driver".to_owned()));
         }
     }
     let browser = plan("browser");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         assert_eq!(browser["installable"], true);
         assert!(names(&browser).is_empty());
     } else {

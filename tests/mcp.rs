@@ -319,6 +319,9 @@ fn tool_arguments_are_validated_before_any_dispatch() {
             "too few items",
         ),
     ] {
+        if cfg!(unix) && matches!(name, "clipboard_write" | "desktop_fill") {
+            continue;
+        }
         let (error, text) = agent.call(name, args);
         assert!(
             error && text.contains("invalid_arguments"),

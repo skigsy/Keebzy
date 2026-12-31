@@ -30,6 +30,7 @@ fn work(name: &str) -> PathBuf {
 
 struct Installed {
     root: PathBuf,
+    #[cfg_attr(unix, allow(dead_code))]
     host: String,
 }
 impl Drop for Installed {
@@ -39,6 +40,7 @@ impl Drop for Installed {
             .arg(&self.root)
             .arg("--json")
             .output();
+        #[cfg(windows)]
         let _ = Command::new("reg")
             .args([
                 "delete",
@@ -85,7 +87,7 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         serde_json::from_slice(&fs::read(root.join("receipt.json")).unwrap()).unwrap();
 
     let upgraded = json({
-        let mut cmd = Command::new(root.join("keebzy.exe"));
+        let mut cmd = Command::new(root.join(format!("keebzy{}", std::env::consts::EXE_SUFFIX)));
         cmd.args(["upgrade", "--root"])
             .arg(&root)
             .args(["--yield-to", "muse", "--json"]);
@@ -142,7 +144,7 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     // Exercise both states without consulting the developer's installed apps.
     let local = dir.join("local-app-data");
     let verify = || {
-        let mut cmd = Command::new(root.join("keebzy.exe"));
+        let mut cmd = Command::new(root.join(format!("keebzy{}", std::env::consts::EXE_SUFFIX)));
         cmd.env("LOCALAPPDATA", &local)
             .args(["verify", "--root"])
             .arg(&root)
@@ -318,7 +320,9 @@ fn client_adapters_back_up_and_reverse_their_edits() {
     );
     assert_eq!(
         saved["mcpServers"]["keebzy"]["command"],
-        root.join("keebzy.exe").display().to_string()
+        root.join(format!("keebzy{}", std::env::consts::EXE_SUFFIX))
+            .display()
+            .to_string()
     );
     assert!(dir.join("mcp.json.keebzy.bak").exists());
     let disconnected = json({
@@ -384,7 +388,9 @@ fn client_adapters_back_up_and_reverse_their_edits() {
             .arg(&root)
             .arg("--allow")
             .arg("--json");
-        cmd.env("USERPROFILE", &home).env("APPDATA", &home);
+        cmd.env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &home);
         cmd
     });
     assert_eq!(result["permissions"]["allowed"], true);

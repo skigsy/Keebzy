@@ -12,6 +12,8 @@ mod plan;
 mod policy;
 mod setup;
 mod state;
+#[cfg(unix)]
+mod unix;
 
 use std::{env, path::PathBuf, process::ExitCode};
 
@@ -306,6 +308,11 @@ fn graphical_setup() -> std::io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    // SAFETY: set once before starting threads. Children inherit private creation modes.
+    unsafe {
+        libc::umask(0o077);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     #[cfg(windows)]
     if args == ["setup"]

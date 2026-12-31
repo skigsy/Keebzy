@@ -17,9 +17,14 @@ const NAMES: [&str; 7] = [
 ];
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").map(PathBuf::from)
+    std::env::var_os(if cfg!(unix) { "HOME" } else { "USERPROFILE" }).map(PathBuf::from)
 }
 fn appdata() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        crate::unix::config_dir().ok()
+    }
+    #[cfg(not(unix))]
     std::env::var_os("APPDATA").map(PathBuf::from)
 }
 
@@ -111,18 +116,11 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 fn root_exe(root: Option<PathBuf>) -> Result<PathBuf, String> {
-    let root = match root {
-        Some(root) => root,
-        None => PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set. Pass --root.")?,
-        )
-        .join("Keebzy"),
-    };
-    let exe = root.join("keebzy.exe");
+    let exe = crate::setup::root_or_default(root)?.join(crate::setup::EXE);
     if !exe.exists() {
         return Err(format!(
             "No Keebzy install at {}. Run keebzy install first.",
-            root.display()
+            exe.display()
         ));
     }
     Ok(exe)

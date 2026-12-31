@@ -1,0 +1,51 @@
+name: macOS and Linux verification
+on:
+  push:
+    branches: [main, platforms]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-venv python3-pyatspi python3-xlib gir1.2-gtk-3.0 at-spi2-core dbus-x11 xvfb openbox xdotool libxcb-cursor0
+      - name: Native build and install a private browser bridge
+        run: |
+          uname -sm
+          rustc -V
+          cargo fetch --locked
+          cargo fmt --check
+          cargo clippy --locked --offline
+          sh scripts/setup-unix.sh install browser --root "$RUNNER_TEMP/install" --json
+          "$RUNNER_TEMP/install/keebzy" verify --json
+      - name: Rust lifecycle, policy and MCP tests
+        run: cargo test --locked --offline --no-fail-fast
+      - name: Install isolated Chrome for Testing
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          node "$RUNNER_TEMP/pw/node_modules/playwright/cli.js" install --no-shell chromium
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/pw/node_modules/playwright" >> "$GITHUB_ENV"
+      - name: Graphical session and extension
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a dbus-run-session -- sh tests/e2e/unix.sh
+          else
+            sh tests/e2e/unix.sh
+          fi

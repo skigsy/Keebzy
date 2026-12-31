@@ -31,7 +31,14 @@ pub fn installation_guard(root: &Path, removing: bool) -> io::Result<fs::File> {
             SHARE_READ_WRITE
         });
     }
-    opts.open(root.join("state/installation.lock"))
+    let file = opts.open(root.join("state/installation.lock"))?;
+    #[cfg(unix)]
+    if removing {
+        file.try_lock()?;
+    } else {
+        file.try_lock_shared()?;
+    }
+    Ok(file)
 }
 
 pub fn now_ms() -> u64 {

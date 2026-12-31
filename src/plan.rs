@@ -11,8 +11,17 @@ pub fn plan(mode: &str) -> Value {
     let desktop = mode != "browser";
     let os = env::consts::OS;
     let mut missing = Vec::new();
-    if browser && os != "windows" {
+    if browser && !matches!(os, "windows" | "macos" | "linux") {
         missing.push(format!("browser-registration:{os}"));
+    }
+    #[cfg(target_os = "linux")]
+    if desktop
+        && (env::var_os("WAYLAND_DISPLAY").is_some()
+            || env::var("XDG_SESSION_TYPE").is_ok_and(|v| v != "x11")
+            || env::var("DISPLAY").is_err())
+    {
+        missing.push("desktop-driver".into());
+        missing.push("interactive-x11-session".into());
     }
     if desktop && !crate::desktop::available() {
         missing.push("desktop-driver".into());
@@ -30,7 +39,7 @@ pub fn plan(mode: &str) -> Value {
         "desktop": desktop,
         "handoff": browser && desktop,
         "adapters": {"os": os, "browser": if browser { json!("chrome") } else { Value::Null },
-            "desktop": if desktop {json!("windows-uia")} else {Value::Null}, "client": "generic"},
+            "desktop": if desktop {json!(match os {"macos"=>"macos-ax","linux"=>"linux-atspi-x11",_=>"windows-uia"})} else {Value::Null}, "client": "generic"},
         "installable": missing.is_empty(),
         "missing": missing,
     })

@@ -148,6 +148,7 @@ version = "0.5.24"
 dependencies = [
  "getrandom",
  "hmac",
+ "libc",
  "rusqlite",
  "serde_json",
  "sha2",

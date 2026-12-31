@@ -1,4 +1,4 @@
-//! Windows desktop, Chrome and the generic MCP client
+//! Native desktop, Chrome and the generic MCP client
 //! adapter. Every change is recorded in receipt.json and undone by remove.
 use crate::{
     desktop, mcp, plan,
@@ -12,6 +12,11 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub const EXE: &str = if cfg!(windows) {
+    "keebzy.exe"
+} else {
+    "keebzy"
+};
 pub const EXTENSION_ID: &str = "igjgglpigbclamfdcgbncbjiifojkbho";
 pub const DEFAULT_HOST: &str = "keebzy";
 const DESKTOP_TOOLS: &[&str] = &[
@@ -98,11 +103,7 @@ impl Receipt {
         let allowed = |name: &str| {
             matches!(
                 name,
-                "keebzy.exe"
-                    | desktop::HELPER
-                    | state::CONFIG
-                    | "host.json"
-                    | "extension/config.json"
+                EXE | desktop::HELPER | state::CONFIG | "host.json" | "extension/config.json"
             ) || name
                 .strip_prefix("extension/")
                 .is_some_and(|file| EXTENSION.iter().any(|(known, _)| file == *known))
@@ -159,10 +160,13 @@ pub(crate) fn root_or_default(root: Option<PathBuf>) -> Result<PathBuf, String> 
                     }
                 }
             }
-            PathBuf::from(
+            #[cfg(unix)]
+            let base = crate::unix::data_dir().map_err(|e| e.to_string())?;
+            #[cfg(not(unix))]
+            let base = PathBuf::from(
                 std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set. Pass --root.")?,
-            )
-            .join("Keebzy")
+            );
+            base.join("Keebzy")
         }
     };
     if !root.is_absolute() {
@@ -171,7 +175,7 @@ pub(crate) fn root_or_default(root: Option<PathBuf>) -> Result<PathBuf, String> 
     Ok(root)
 }
 
-fn valid_host(name: &str) -> bool {
+pub(crate) fn valid_host(name: &str) -> bool {
     name.len() <= 64
         && name.split('.').all(|part| {
             !part.is_empty()
@@ -250,13 +254,23 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
         root_created: !root.exists(),
         ..Default::default()
     };
-    let exe = root.join("keebzy.exe");
+    let exe = root.join(EXE);
     let manifest = root.join("host.json");
     let result = (|| -> io::Result<()> {
-        fs::create_dir_all(&root)?;
+        if done.root_created {
+            fs::create_dir_all(
+                root.parent()
+                    .ok_or_else(|| io::Error::other("Invalid root"))?,
+            )?;
+            fs::create_dir(&root)?;
+        }
+        #[cfg(unix)]
+        acl::lock_down(&root)?;
         done.save(&root)?;
         fs::copy(std::env::current_exe()?, &exe)?;
-        done.files.push("keebzy.exe".into());
+        done.files.push(EXE.into());
+        #[cfg(unix)]
+        acl::lock_down(&exe)?;
         fs::create_dir(root.join("state"))?;
         done.dirs.push("state".into());
         done.save(&root)?;
@@ -349,7 +363,10 @@ fn settings_guard(root: &Path) -> io::Result<fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.share_mode(0);
     }
-    opts.open(root.join("state/settings.lock"))
+    let file = opts.open(root.join("state/settings.lock"))?;
+    #[cfg(unix)]
+    file.try_lock()?;
+    Ok(file)
 }
 
 // Windows scanners can hold a freshly closed executable briefly. Only retry
@@ -387,7 +404,12 @@ fn replace_set(
                 }
                 fs::copy(&dest, stage.join(format!("{i}.old")))?;
             }
-            fs::write(stage.join(format!("{i}.new")), body)?;
+            let staged = stage.join(format!("{i}.new"));
+            fs::write(&staged, body)?;
+            #[cfg(unix)]
+            if rel == EXE {
+                acl::lock_down(&staged)?;
+            }
         }
         for (i, (rel, body)) in items.iter().enumerate() {
             let dest = root.join(rel);
@@ -488,7 +510,7 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     };
     desktop::wait_until_free(&root);
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = root.join("keebzy.exe");
+    let exe = root.join(EXE);
     let running_here = exe.exists() && current.canonicalize().ok() == exe.canonicalize().ok();
     let mut items = Vec::new();
     if native || config["profile"] != "managed" {
@@ -513,7 +535,7 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     }
     items.push((state::CONFIG.into(), config.to_string().into_bytes()));
     receipt.files = items.iter().map(|(k, _)| k.clone()).collect();
-    receipt.files.insert(0, "keebzy.exe".into());
+    receipt.files.insert(0, EXE.into());
     items.push((
         "receipt.json".into(),
         receipt.bytes().map_err(|e| e.to_string())?,
@@ -521,10 +543,7 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     // The installed CLI can repair its own payload. Only an incoming executable
     // can supply a different version. Never schedule a delayed replacement.
     if !running_here {
-        items.push((
-            "keebzy.exe".into(),
-            fs::read(current).map_err(|e| e.to_string())?,
-        ));
+        items.push((EXE.into(), fs::read(current).map_err(|e| e.to_string())?));
     }
     replace_set(&root, items, register).map_err(|e| format!("Upgrade failed. {e}"))?;
     let finishing = false;
@@ -783,12 +802,15 @@ pub fn describe_install(done: &Value) -> String {
     let entry = json!({"mcpServers": {"keebzy": done["mcp"]}});
     let exe = done["mcp"]["command"].as_str().unwrap_or_default();
     let mode_name = done["yield_to"].as_str().unwrap_or("off");
+    #[cfg(not(unix))]
     let command = format!("& '{}'", exe.replace('\'', "''"));
+    #[cfg(unix)]
+    let command = format!("'{}'", exe.replace('\'', "'\"'\"'"));
     if done["mode"] == "desktop" {
-        return format!("Keebzy desktop is installed. External controller detection is {mode_name}.\nAdd this MCP entry to your client:\n{entry}\nUse Stop or Esc during desktop work.\nVerify in PowerShell:\n{command} verify");
+        return format!("Keebzy desktop is installed. External controller detection is {mode_name}.\nAdd this MCP entry to your client:\n{entry}\nUse Stop or Esc during desktop work.\nVerify:\n{command} verify");
     }
     let mode = if done["mode"] == "both" {
-        "Chrome and Windows desktop"
+        "Chrome and desktop"
     } else {
         "Chrome only"
     };
@@ -799,8 +821,8 @@ pub fn describe_install(done: &Value) -> String {
          3. Pin Keebzy. Its popup should say \"Connected to this profile\".\n\
          4. In Site access, enter a website address and choose Allow this site.\n\
          5. Add Keebzy to your agent client. Most clients accept this MCP entry:\n   {entry}\n\
-         Check the setup in PowerShell:\n   {command} verify\n\
-         Remove it in PowerShell:\n   {command} remove",
+         Check the setup:\n   {command} verify\n\
+         Remove it:\n   {command} remove",
         done["extension_dir"].as_str().unwrap_or_default()
     )
 }
@@ -826,7 +848,7 @@ fn undo(root: &Path, done: &Receipt) -> Result<(), String> {
     let mut busy = Vec::new();
     for rel in done.files.iter().rev() {
         let path = root.join(rel);
-        if rel == "keebzy.exe" && own.is_some() && path.canonicalize().ok() == own {
+        if cfg!(windows) && rel == EXE && own.is_some() && path.canonicalize().ok() == own {
             continue;
         }
         if let Err(e) = gone(fs::remove_file(&path)) {
@@ -879,8 +901,9 @@ pub fn remove(root: Option<PathBuf>) -> Result<Value, String> {
     desktop::wait_until_free(&root);
     undo(&root, &done)?;
     drop(guard);
-    let exe = root.join("keebzy.exe");
-    let running_here = exe.exists()
+    let exe = root.join(EXE);
+    let running_here = cfg!(windows)
+        && exe.exists()
         && std::env::current_exe()
             .ok()
             .and_then(|p| p.canonicalize().ok())
@@ -995,7 +1018,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         .config()
         .map_err(|_| format!("No Keebzy install found at {}.", root.display()))?;
     let host = config["host"].as_str().unwrap_or_default().to_owned();
-    let exe = root.join("keebzy.exe");
+    let exe = root.join(EXE);
     let mut checks = Vec::new();
     let mut check = |name: &str, ok: bool, detail: String| {
         checks.push(json!({"name": name, "ok": ok, "detail": detail}))
@@ -1013,7 +1036,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         check(
             "desktop_adapter",
             desktop::verified(&core),
-            "Windows UI Automation and native owner controls".into(),
+            "Verified native helper payload".into(),
         );
     }
     if !browser {
@@ -1069,11 +1092,15 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         );
     }
     let acl = acl::owner_only(&root.join("state"));
+    #[cfg(unix)]
+    let acl = acl
+        .and_then(|_| acl::owner_only(&root))
+        .and_then(|_| acl::owner_only(&exe));
     check(
         "state_private",
         acl.is_ok(),
         acl.err()
-            .unwrap_or_else(|| "current user, SYSTEM and Administrators only".into()),
+            .unwrap_or_else(|| "private installation state".into()),
     );
 
     let mut loaded_extension = Value::Null;
@@ -1139,7 +1166,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
             check("client_tools", found == expected_tools, found.join(", "));
             let has_desktop = found.iter().any(|s| s == "list_windows")
                 && found.iter().any(|s| s == "desktop_action")
-                && found.iter().any(|s| s == "focus_window")
+                && (cfg!(unix) || found.iter().any(|s| s == "focus_window"))
                 && (found.iter().any(|s| s == "desktop_handoff") == browser);
             check(
                 if native {
@@ -1262,7 +1289,9 @@ mod registry {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+use crate::unix::{acl, registry};
+#[cfg(not(any(windows, unix)))]
 mod registry {
     use std::{io, path::Path};
     pub fn get(_: &str) -> io::Result<Option<String>> {
@@ -1384,7 +1413,7 @@ foreach ($ace in $raw.DiscretionaryAcl) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 mod acl {
     use std::{io, path::Path};
     pub fn lock_down(_: &Path) -> io::Result<()> {

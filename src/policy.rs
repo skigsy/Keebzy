@@ -76,6 +76,8 @@ pub fn set(dir: &Path, scope: &str, subject: Option<&Value>, value: &Value) -> i
         options.share_mode(0);
     }
     let _guard = options.open(dir.join("modes.json.lock"))?;
+    #[cfg(unix)]
+    _guard.try_lock()?;
     let mut doc = load(dir);
     let invalid = || io::Error::other("invalid owner policy");
     if doc["revision"] == "invalid" || (!known(value) && value != "inherit") {

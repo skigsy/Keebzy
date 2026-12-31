@@ -14,7 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+const BINARY: &[u8] = include_bytes!("companion.py");
+#[cfg(unix)]
+pub const HELPER: &str = "companion.py";
+#[cfg(not(unix))]
 const BINARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/KeebzyDesktop.exe"));
+#[cfg(not(unix))]
 pub const HELPER: &str = "KeebzyDesktop.exe";
 
 fn framework() -> PathBuf {
@@ -22,6 +28,9 @@ fn framework() -> PathBuf {
         .join(r"Microsoft.NET\Framework64\v4.0.30319")
 }
 pub fn available() -> bool {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        return true;
+    }
     !BINARY.is_empty()
         && cfg!(all(windows, target_arch = "x86_64"))
         && [
@@ -151,7 +160,12 @@ fn visible_window(root: &Root, v: &Value) -> bool {
         .is_ok_and(|p| fs::canonicalize(root.file(HELPER)).is_ok_and(|expected| expected == p))
 }
 #[cfg(not(windows))]
-fn visible_window(_: &Root, _: &Value) -> bool {
+fn visible_window(root: &Root, report: &Value) -> bool {
+    #[cfg(unix)]
+    {
+        crate::unix::live(root, report)
+    }
+    #[cfg(not(unix))]
     false
 }
 
@@ -247,6 +261,9 @@ impl Desktop {
         if !verified(root) {
             return Err("desktop_unavailable: verify the native adapter. Nothing sent.".into());
         }
+        #[cfg(unix)]
+        let mut command = crate::unix::companion(root).map_err(|e| e.to_string())?;
+        #[cfg(not(unix))]
         let mut command = Command::new(root.file(HELPER));
         command
             .current_dir(&root.0)
@@ -318,7 +335,7 @@ impl Desktop {
         }
         let request = json!({"mode":policy["mode"],"modeKey":policy["modeKey"],"modeIntegration":policy["modeIntegration"],"modeRevision":policy["modeRevision"],"modeSource":policy["modeSource"],"client":client,"op":name,"args":args,"epoch":epoch,
             "title":cursor_title(root,&policy["modeKey"]),"color":crate::colors::effective_color(root,client),
-            "check_peer":self.monitor.enabled(),"protected":self.protected});
+            "check_peer":cfg!(unix)||self.monitor.enabled(),"protected":self.protected});
         let uncertain = if input {
             "desktop_interrupted: check the window. An action may have happened. Never replay it."
         } else {
@@ -354,6 +371,7 @@ impl Desktop {
             if crate::policy::suspended(root, key)
                 || current["mode"] != policy["mode"]
                 || current["modeSource"] != policy["modeSource"]
+                || (cfg!(unix) && current["modeRevision"] != policy["modeRevision"])
             {
                 return Err("mode_changed: Reobserve. Do not repeat uncertain input.".into());
             }
@@ -364,6 +382,15 @@ impl Desktop {
                 Ok(value) if value["check_peer"] == true && input => {
                     // The helper is waiting before dispatch. Dropping it on
                     // refusal discards the review and its observation tokens.
+                    if cfg!(unix)
+                        && (!visible(root)
+                            || root
+                                .config()
+                                .ok()
+                                .is_none_or(|cfg| cfg["protected_apps"] != self.protected))
+                    {
+                        return Err("controller_changed: observe again".into());
+                    }
                     if let Some(reason) = self.monitor.check() {
                         return Err(crate::peer::message(reason));
                     }
