@@ -92,10 +92,14 @@ pub fn cli(
         plan["arch"].as_str().unwrap()
     );
     println!("  Visible attribution, owner Stop and explicit resume");
-    match yield_to.as_str() {
+    if cfg!(unix) {
+        println!("  Unix standalone mode. Windows controller detection is unavailable.");
+    } else {
+        match yield_to.as_str() {
         "off" => println!("  External controller detection disabled."),
         "muse" => println!("  Yield to cooperating apps and require readable local Muse session events."),
         _ => println!("  Automatically yield to cooperating apps and read local Muse session events if present. Use --yield-to off to disable."),
+    }
     }
     if plan["browser"] == true {
         println!("  Browser extension and local bridge for one paired Chrome profile");

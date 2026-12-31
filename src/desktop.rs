@@ -64,21 +64,30 @@ pub fn build(root: &Path) -> io::Result<String> {
 }
 
 /// Only the exclusive installer may retire the persistent owner surface.
-pub fn wait_until_free(root: &Path) {
+pub fn wait_until_free(root: &Path) -> Result<(), String> {
     let exe = root.join(HELPER);
     let signal = root.join("state/overlay.shutdown");
     if !exe.exists() {
-        return;
+        return Ok(());
     }
     let _ = state::write_atomic(&signal, b"1");
     let deadline = Instant::now() + Duration::from_secs(8);
-    while exe.exists()
-        && fs::OpenOptions::new().write(true).open(&exe).is_err()
-        && Instant::now() < deadline
-    {
+    while exe.exists() {
+        #[cfg(unix)]
+        let busy = fs::File::open(root.join("state/overlay.lock"))
+            .is_ok_and(|lock| lock.try_lock().is_err());
+        #[cfg(not(unix))]
+        let busy = fs::OpenOptions::new().write(true).open(&exe).is_err();
+        if !busy {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("Owner controls are still running.".into());
+        }
         thread::sleep(Duration::from_millis(100));
     }
     let _ = fs::remove_file(signal);
+    Ok(())
 }
 
 pub fn verified(root: &Root) -> bool {

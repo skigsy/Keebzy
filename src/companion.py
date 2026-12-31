@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import stat
 
 MAC = sys.platform == "darwin"
 STATE = Path("state")
@@ -84,7 +85,7 @@ def overlay():
 
     def update():
         try:
-            if escape():
+            if escape() and read(STATE / "control.json", {}).get("state") != "stopped":
                 stop()
             lanes = []
             running = False
@@ -147,7 +148,7 @@ def eligible(app, title, binary, protected):
 
 class Linux:
     def __init__(self):
-        require(x11(), "desktop_unavailable: needs a local X11 session, not Wayland")
+        require(x11() and re.fullmatch(r":\d+(?:\.\d+)?", os.getenv("DISPLAY", "")), "desktop_unavailable: needs a local X11 session, not Wayland")
         import pyatspi
         from Xlib.display import Display
         self.api = pyatspi
@@ -163,7 +164,8 @@ class Linux:
         win = self.display.create_resource_object("window", xid)
         pid = prop(win, "_NET_WM_PID")
         binary = os.readlink(f"/proc/{pid}/exe")
-        require(os.stat(f"/proc/{pid}").st_uid == os.getuid(), "protected_window")
+        require(os.stat(f"/proc/{pid}").st_uid == os.getuid() and
+                not os.stat(binary).st_mode & (stat.S_ISUID | stat.S_ISGID), "protected_window")
         title = win.get_wm_name()
         frames = []
         for app in self.api.Registry.getDesktop(0):
@@ -249,7 +251,7 @@ class Mac:
         if self.attr(node, "AXEnabled", False):
             if role == "AXButton" and name:
                 action = "invoke"
-            elif role == "AXTextField" and self.attr(node, "AXSubrole") == "AXStandardTextField":
+            elif role == "AXTextField" and self.attr(node, "AXSubrole") in ("AXStandardTextField", "AXSearchField"):
                 action = "set_value"
         value = self.attr(node, "AXValue", "") if role in ("AXTextField", "AXStaticText") else ""
         return role, str(name), str(value), action, self.attr(node, "AXChildren", [])
@@ -282,6 +284,7 @@ def review(client, identity, action, name, value):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
     app = QApplication.instance() or QApplication([])
+    app.setApplicationName('Keebzy')
     box = QMessageBox()
     box.setWindowTitle("Keebzy · Copilot")
     box.setTextFormat(Qt.PlainText)
@@ -365,6 +368,8 @@ class Worker:
         require(not BLOCK.search(name), "protected_control")
         if req["mode"] == "copilot":
             require(review(req["client"], self.target[0], action, name, value), "owner_denied")
+        if req["mode"] == "copilot":
+            time.sleep(.2)  # Give the reviewed application time to regain focus.
         require(current().get(path) == original, "stale_element")
         send({"check_peer": True})
         require(sys.stdin.readline().strip() == "continue", "controller_changed")
@@ -373,7 +378,9 @@ class Worker:
         require(control["state"] == "running" and control["changed_ms"] == req["epoch"]
                 and report["visible"] and req["modeKey"] in report["colors"]
                 and abs(now() - report["heartbeat_ms"]) < 750, "controller_changed")
-        require(time.monotonic() - self.observed < 45 and now() < args.get("deadlineMs", now()+1),
+        require(read(STATE / "modes.json", {"revision": ""})["revision"] == req["modeRevision"],
+                "mode_changed")
+        require(time.monotonic() - self.observed < 45 and now() < args.get("deadlineMs", sys.maxsize),
                 "stale_element")
         try:
             require(self.driver.dispatch(node, action, value), "uncertain")

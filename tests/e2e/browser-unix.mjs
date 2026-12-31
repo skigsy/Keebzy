@@ -19,15 +19,12 @@ const mac = process.platform === "darwin";
 const base = join(process.env.HOME,mac?"Library/Application Support":".config");
 const host = join(base,mac?"Google/Chrome":"google-chrome","NativeMessagingHosts/keebzy.json");
 assert.equal(readlinkSync(host),join(root,"host.json"));
-// Chrome for Testing and Chromium have separate product directories.
-const aliases = [];
-for (const dir of mac ? ["Google/Chrome for Testing","Chromium"] : ["google-chrome-for-testing","chromium"]) {
-  const folder = join(base,dir,"NativeMessagingHosts");
-  mkdirSync(folder,{recursive:true});
-  const alias = join(folder,"keebzy.json");
-  symlinkSync(host,alias);
-  aliases.push(alias);
-}
+// Chrome discovers per-user manifests under --user-data-dir. Point the
+// disposable profile at the exact directory created by the installer.
+const profile=join(work,"disposable");
+mkdirSync(profile);
+const alias=join(profile,"NativeMessagingHosts");
+symlinkSync(join(base,mac?"Google/Chrome":"google-chrome","NativeMessagingHosts"),alias);
 const server = createServer((_,r)=>{
   r.setHeader("Content-Type","text/html");
   r.end('<title>Fixture</title><label>Name<input></label><button>Save</button>');
@@ -42,13 +39,21 @@ async function until(check) {
   throw Error("Timed out waiting for native messaging");
 }
 async function launch(ext) {
-  const ctx=await chromium.launchPersistentContext(join(work,"disposable"),{
+  const ctx=await chromium.launchPersistentContext(profile,{
     executablePath:chromium.executablePath(),headless:true,ignoreDefaultArgs:["--disable-extensions"],
     args:["--disable-extensions-except="+ext,"--load-extension="+ext]});
   console.log("Browser",ctx.browser()?.version());
   const worker=ctx.serviceWorkers()[0]||await ctx.waitForEvent("serviceworker");
   assert.equal(new URL(worker.url()).host,"igjgglpigbclamfdcgbncbjiifojkbho");
-  await until(()=>existsSync(join(root,"state/bridge.json")));
+  try { await until(()=>existsSync(join(root,"state/bridge.json"))); }
+  catch(error) {
+    console.error(await worker.evaluate(()=>new Promise(resolve=>{
+      const port=chrome.runtime.connectNative("keebzy");
+      port.onDisconnect.addListener(()=>resolve(chrome.runtime.lastError?.message));
+      setTimeout(()=>{port.disconnect();resolve("Native process started");},2000);
+    })));
+    throw error;
+  }
   assert.equal(cli("verify").status.browser_connected,true);
   return ctx;
 }
@@ -69,7 +74,6 @@ async function call(name,args={},denial=null){
   if (denial) return assert.match(text,denial);
   return JSON.parse(text);
 }
-agent.on("exit",()=>{});
 await request("initialize",{protocolVersion:"2025-06-18",clientInfo:{name:"Fixture",version:"1"},capabilities:{}});
 let ctx=await launch(join(root,"extension"));
 await call("list_pages");
@@ -91,7 +95,7 @@ await until(()=>!existsSync(join(root,"state/bridge.json")));
 agent.stdin.end();
 await new Promise(resolve=>agent.once("exit",resolve));
 server.close();
-for(const alias of aliases) unlinkSync(alias);
+unlinkSync(alias);
 cli("upgrade");
 cli("verify");
 cli("remove");

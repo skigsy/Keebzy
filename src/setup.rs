@@ -256,14 +256,13 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
     };
     let exe = root.join(EXE);
     let manifest = root.join("host.json");
+    if done.root_created {
+        // Losing a race for this path never authorizes rollback in the winner's folder.
+        fs::create_dir_all(root.parent().ok_or("Invalid root")?)
+            .and_then(|_| fs::create_dir(&root))
+            .map_err(|e| e.to_string())?;
+    }
     let result = (|| -> io::Result<()> {
-        if done.root_created {
-            fs::create_dir_all(
-                root.parent()
-                    .ok_or_else(|| io::Error::other("Invalid root"))?,
-            )?;
-            fs::create_dir(&root)?;
-        }
         #[cfg(unix)]
         acl::lock_down(&root)?;
         done.save(&root)?;
@@ -508,7 +507,7 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     } else {
         None
     };
-    desktop::wait_until_free(&root);
+    desktop::wait_until_free(&root)?;
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = root.join(EXE);
     let running_here = exe.exists() && current.canonicalize().ok() == exe.canonicalize().ok();
@@ -801,7 +800,11 @@ pub fn describe_doctor(report: &Value) -> String {
 pub fn describe_install(done: &Value) -> String {
     let entry = json!({"mcpServers": {"keebzy": done["mcp"]}});
     let exe = done["mcp"]["command"].as_str().unwrap_or_default();
-    let mode_name = done["yield_to"].as_str().unwrap_or("off");
+    let mode_name = if cfg!(unix) {
+        "unavailable on Unix"
+    } else {
+        done["yield_to"].as_str().unwrap_or("off")
+    };
     #[cfg(not(unix))]
     let command = format!("& '{}'", exe.replace('\'', "''"));
     #[cfg(unix)]
@@ -898,7 +901,7 @@ pub fn remove(root: Option<PathBuf>) -> Result<Value, String> {
         ))
         }
     };
-    desktop::wait_until_free(&root);
+    desktop::wait_until_free(&root)?;
     undo(&root, &done)?;
     drop(guard);
     let exe = root.join(EXE);

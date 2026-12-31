@@ -293,6 +293,23 @@ mod tests {
         assert_eq!(off.check(), None);
     }
 
+    // The matching process check uses the Windows image path. On Unix,
+    // requesting that signal explicitly must fail closed.
+    #[cfg(unix)]
+    #[test]
+    fn windows_session_cannot_be_verified_on_unix() {
+        let mut monitor = Monitor {
+            session: Some((42, "fixture".to_owned())),
+            ..Monitor::default()
+        };
+        assert_eq!(
+            monitor.check_process().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(monitor.session.is_some());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn partial_tail_waits_without_becoming_unavailable_or_changing_revision() {
         let mut monitor = Monitor::new(&json!({"yield_to":"auto"}));
