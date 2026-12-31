@@ -8,13 +8,13 @@ The computer controls live on your PC. Each agent connects to the same local run
 
 ## Connect from your app or terminal
 
-An app that supports local MCP starts Keebzy directly. The [terminal client](setup.md#terminal-access) keeps that same connection open for agents that can run local commands. Each conversation gets its own observations. Give independent agents separate sessions.
+An app that supports local MCP starts Keebzy directly. On Windows the [terminal client](setup.md#terminal-access) keeps that same connection open for agents that can run local commands. Each conversation gets its own observations. Give independent agents separate sessions.
 
 In both cases, Keebzy exposes only the tools for the chosen setup. The app still decides what its agent can do. Keebzy keeps local settings, Stop state and activity records on your PC. The AI app decides where it sends [tool results](reference.md#access-and-local-data).
 
 ## Switch between Chrome and Windows
 
-The Chrome extension works in the profile you pair. It reads the controls on permitted pages. The desktop helper uses Windows UI Automation to find controls by name and role in accessible windows. Elevated windows and protected apps stay out of reach.
+The Chrome extension works in the profile you pair. It reads the controls on permitted pages. On macOS and Linux the [Unix companion](unix.md#desktop-scope) uses Accessibility or AT-SPI and an on-screen Stop button. On Windows the desktop helper uses UI Automation to find controls by name and role in accessible windows. Elevated windows and protected apps stay out of reach.
 
 With both routes enabled, an agent can switch by reading the other surface. Its tabs stay open. A fresh read makes sure the next action targets the current page or window. Windows input takes turns on the shared desktop.
 

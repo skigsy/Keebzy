@@ -2,17 +2,19 @@
 
 # Set up Keebzy from your agent
 
-Give your agent the [request in the README](../README.md#install-on-windows). The agent handles the Windows setup and checks the connection from your conversation. You decide which apps, profile and sites it can use.
+Give your agent the [request in the README](../README.md#install-on-windows). The agent sets up the requested routes and checks the connection from your conversation. You decide which apps, profile and sites it can use.
 
 ## Requirements
 
-Keebzy runs on Windows x64. Browser control uses Chrome 116 or later. Desktop control needs a signed-in, non-elevated interactive desktop. This preview is unsigned. The setup script checks the [Windows release](https://github.com/skigsy/Keebzy/releases/tag/v0.5.24) against its pinned SHA-256 before launching it.
+On **macOS (Apple silicon or Intel) and Linux x64**, follow the [source setup and permission guide](unix.md). The installation commands below cover **Windows x64**. Browser control uses Chrome 116 or later. Desktop control needs a signed-in, non-elevated interactive desktop. This preview is unsigned. The setup script checks the [Windows release](https://github.com/skigsy/Keebzy/releases/tag/v0.5.24) against its pinned SHA-256 before launching it.
 
 An agent with permission to run local commands can set up Keebzy. Once connected, agents can use local MCP over standard input and output or the [terminal client](#terminal-access). A cloud chat with neither route cannot reach your PC. Your AI app may send results to its provider. Review [what agents can see](reference.md#access-and-local-data).
 
 ## Instructions for the agent
 
 Work in a trusted copy of this repository on the target PC. Use the host’s approved integration if it already provides Keebzy. Respect the current mode, blocked targets, holds and permissions. If you already have the tools, go straight to [the connection check](#verify-this-conversation).
+
+On macOS or Linux, follow [Unix setup](unix.md), then [pair Chrome](#pair-chrome) if needed and [verify the conversation](#verify-this-conversation) over MCP. The PowerShell setup and terminal client are for Windows.
 
 ### Find or set up the local runtime
 

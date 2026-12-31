@@ -323,9 +323,15 @@ def send(value):
 def review(client, identity, action, name, value):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
+    if MAC:
+        import AppKit
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     app = QApplication.instance() or QApplication([])
-    app.setApplicationName('Keebzy')
+    app.setApplicationName("Keebzy")
     box = QMessageBox()
+    box.setWindowFlag(Qt.WindowStaysOnTopHint)
+    box.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
+    box.setAttribute(Qt.WA_ShowWithoutActivating)
     box.setWindowTitle("Keebzy · Copilot")
     box.setTextFormat(Qt.PlainText)
     box.setText(f"{client}\n{identity[2]} — {identity[3]}\n{action}: {name}\n{value}")
@@ -408,7 +414,6 @@ class Worker:
         require(not BLOCK.search(name), "protected_control")
         if req["mode"] == "copilot":
             require(review(req["client"], self.target[0], action, name, value), "owner_denied")
-        if req["mode"] == "copilot":
             time.sleep(.2)  # Give the reviewed application time to regain focus.
         require(current().get(path) == original, "stale_element")
         send({"check_peer": True})

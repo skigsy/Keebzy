@@ -1,8 +1,22 @@
 [Keebzy](../README.md) · [Setup](setup.md) · [How it works](architecture.md) · [Reference](reference.md)
 
-# Windows verification
+# Platform verification
+
+## macOS and Linux
+
+Before running the Rust suite locally, prepare the [Unix prerequisites](unix.md#requirements) and use `sh scripts/setup-unix.sh plan browser` to build and prepare the shared runtime without registering Chrome. Run `python3 -B tests/e2e/unix-policy.py` for the simulated policy checks. The graphical fixtures are restricted to disposable hosted runners.
+
+The [native workflow](../.github/workflows/unix.yml) runs on Apple silicon, Intel Mac and Ubuntu x64 hosts. Check each job in [Actions](https://github.com/skigsy/Keebzy/actions/workflows/unix.yml). Each builds the release executable from source, installs it, starts MCP and checks the Rust test suite. The Windows workflow also assembles and compares two unsigned ZIPs. A source check does not publish a release.
+
+- **Browser** uses headless Chrome for Testing with a fresh data directory linked to the installer’s native host registration. The original extension pairs and refuses an ungranted site. A test-only copy grants loopback access to exercise reconnect, observation, input and readback. After the original extension reloads, the test uses **Remove site access** in its popup and requires a fresh denial. This skips Chrome’s manual permission dialog.
+- **Desktop** runs a disposable AppKit or GTK application. The test checks the fixture PID and title before sending input. It checks Passenger, token expiry on a mode change, window capture, a button press, readback and Escape. Linux uses Xvfb, Openbox and D-Bus. If a Mac runner lacks consent, its log records the denial and skips the affected operation. A green job alone does not prove interactive coverage.
+- **Manual checks** remain necessary for first-use macOS privacy prompts, Chrome’s site grant UI, human review and denial, revoking a grant during a request, multiple monitors, real keyboards and Wayland compositors. Never approve an unattended request on a real desktop.
+
+## Windows verification
 
 The Windows workflow checks the exact checkout for each run. It uploads a JSON receipt with the commit, tool versions, SHA-256 digests, Windows setup signature status and browser test names. No installer, profile, host ID, screenshots or desktop logs are uploaded. The job compares the complete unsigned ZIP from two builds with different source and target directories on the same runner. Compare a downloaded release with the digests for that release.
+
+An elevated hosted runner must refuse agent setup and withhold the fixture window title and controls. Its combined browser test still runs. The full UI Automation action and setup suites need a non-elevated interactive account.
 
 ## Repeat on Windows x64
 
@@ -23,7 +37,7 @@ The check builds from the lockfile offline, tests the controller, verifies an un
 
 ## Agent connections
 
-In PowerShell 7 from the checkout, use a new temporary directory for each test. The setup test requires the [pinned 0.5.20 Windows runtime](https://github.com/skigsy/Keebzy/releases/download/v0.5.20/keebzy.exe) as `$package`. The script verifies its digest before installation.
+In PowerShell 7 from the checkout, use a new temporary directory for each test. The setup test requires the [pinned 0.5.24 Windows runtime](https://github.com/skigsy/Keebzy/releases/download/v0.5.24/keebzy.exe) as `$package`. The script verifies its digest before installation.
 
 ```powershell
 $work = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))

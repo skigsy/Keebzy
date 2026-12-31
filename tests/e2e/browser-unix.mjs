@@ -95,6 +95,14 @@ await ctx.close();
 await until(()=>!existsSync(join(root,"state/bridge.json")));
 ctx=await launch(join(root,"extension"));
 await call("list_pages");
+// Chrome retains a required permission converted to optional on reload.
+// Exercise actual owner revocation on the isolated extension popup.
+const popup=await ctx.newPage();
+await popup.goto("chrome-extension://igjgglpigbclamfdcgbncbjiifojkbho/popup.html");
+await popup.locator("#access summary").click();
+await popup.locator("#clearAccess").click();
+await until(()=>popup.evaluate(async()=>!(await chrome.permissions.getAll()).origins?.length));
+await popup.close();
 await call("new_page",{url},/site_permission_required|No site access/);
 await ctx.close();
 await until(()=>!existsSync(join(root,"state/bridge.json")));

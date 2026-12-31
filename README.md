@@ -1,4 +1,4 @@
-![Keebzy · Chrome and Windows control for local AI agents](docs/media/keebzy-wordmark.png)
+![Keebzy · Local agent control for Windows, macOS and Linux](docs/media/keebzy-wordmark.png)
 
 <a href="https://github.com/skigsy/Keebzy/raw/refs/heads/main/docs/media/keebzy.mp4">
   <picture>
@@ -9,7 +9,15 @@
 
 # Switch AI apps. Keep the same controls.
 
-**Keebzy gives local MCP and CLI agents control of Chrome and Windows apps.** Connect Claude Code, Codex, Cursor, VS Code or other local tools to one Windows x64 install (Chrome, Windows apps or both), even if your AI app has no built-in computer controls.
+**Use your local AI agents in Chrome and desktop apps on Windows, macOS and Linux.** Connect Claude Code, Codex, Cursor or VS Code to the same local MCP server. You choose the sites, review actions and can stop every connected agent.
+
+| Platform | Chrome | Desktop | Setup |
+| --- | --- | --- | --- |
+| Windows x64 | Paired profile | Windows UI Automation | [Windows download 0.5.24](docs/setup.md#requirements) |
+| macOS · Apple silicon and Intel | Paired profile | Experimental Accessibility controls and window capture | [Source preview](docs/unix.md) |
+| Linux x64 | Paired profile | X11 with AT-SPI. Wayland desktop control is unavailable. | [Source preview](docs/unix.md) |
+
+Mac and Linux builds use the [active window](docs/unix.md#desktop-scope) for individual button and text actions. Mac requires Accessibility and separate screen recording consent. See [what the platform tests cover](docs/verification.md#macos-and-linux) before enabling input. The video shows Windows.
 
 <a id="install-on-windows"></a>
 <a id="install-in-one-prompt"></a>
@@ -18,7 +26,7 @@
 
 > Set up https://github.com/skigsy/Keebzy for me. Verify it works in this chat and use it for browser and desktop tasks.
 
-Windows x64 · Chrome 116+ for browser control · Local MCP or terminal access · [Windows download 0.5.24](docs/setup.md#requirements)
+Chrome 116+ for browser control · Local MCP · [Platform tests and limits](docs/verification.md)
 
 <a id="features"></a>
 <a id="compare"></a>
@@ -27,7 +35,7 @@ Windows x64 · Chrome 116+ for browser control · Local MCP or terminal access �
 | :--- | :--- |
 | **Use the AI you prefer** | |
 | [Switch agents freely](docs/setup.md#connect-another-agent) | Connect another agent to the same installation and paired Chrome profile. |
-| [Work across Chrome and Windows](docs/architecture.md#switch-between-chrome-and-windows) | Move between tabs and desktop apps in one task. Return to the same tab when you’re done. |
+| [Work across Chrome and desktop apps](docs/architecture.md#switch-between-chrome-and-windows) | Move between tabs and desktop apps in one task. Return to the same tab when you’re done. |
 | **Work faster** | |
 | [Fill a form in one call](docs/reference.md#browser-tools) | Set up to 30 fields, press a button and get the updated form back in a single request. |
 | [Check results as you go](docs/reference.md#verified-actions) | Keebzy waits for the right control and checks the result locally, saving trips back to the model. |
