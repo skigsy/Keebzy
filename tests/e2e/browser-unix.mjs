@@ -69,7 +69,9 @@ async function request(method,params) {
   return response.result;
 }
 async function call(name,args={},denial=null){
+  const start=Date.now();
   const r=await request("tools/call",{name,arguments:args});
+  console.log("MCP", name, Date.now()-start, "ms");
   const text=r.content[0].text;
   assert.equal(r.isError,!!denial,text);
   if (denial) return assert.match(text,denial);

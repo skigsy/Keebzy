@@ -77,10 +77,20 @@ def mode(value):
 def withdraw_review():
     # Do not click or approve anything. Require a real on-screen review, then
     # downgrade the isolated installation while the request is pending.
-    for _ in range(80):
+    import select
+    if mac:
+        # Only the request worker can present this review. Exclude the separate
+        # --overlay process and any unrelated windows, regardless of title.
+        worker = int(subprocess.check_output(["pgrep", "-P", str(mcp.pid), "-f", r"companion\.py$"]))
+    for _ in range(120):
+        if select.select([mcp.stdout], [], [], 0)[0]:
+            raise AssertionError("Request ended before review: " + mcp.stdout.readline()[:300])
         if mac:
             windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, 0)
-            visible = any("Copilot" in w.get("kCGWindowName", "") for w in windows)
+            visible = any(w.get("kCGWindowOwnerPID") == worker
+                          and w["kCGWindowBounds"]["Width"] > 90
+                          and w["kCGWindowBounds"]["Height"] > 45
+                          and w.get("kCGWindowAlpha", 0) > 0 for w in windows)
         else:
             visible = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Copilot"],
                                      capture_output=True).returncode == 0
@@ -139,7 +149,7 @@ else:
         mode("copilot")
         args = observe()
         text, r = call("desktop_action", pending=withdraw_review, **args)
-        assert r["isError"], text
+        assert r["isError"] and "mode_changed" in text, text
         time.sleep(.6)
         args = observe()  # The original button is unchanged.
         print("Visible Copilot review withdrawn by Passenger before dispatch")

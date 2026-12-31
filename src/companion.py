@@ -331,14 +331,27 @@ def review(client, identity, action, name, value):
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Keebzy")
     box = QMessageBox()
+    if MAC:
+        # A system sheet can lack a title and follow the inactive helper.
+        # Keep the same non-activating, persistent panel as the owner bar.
+        box.setOption(QMessageBox.Option.DontUseNativeDialog)
+        box.setWindowFlag(Qt.Tool)
+        box.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
     box.setWindowFlag(Qt.WindowStaysOnTopHint)
     box.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
     box.setAttribute(Qt.WA_ShowWithoutActivating)
     box.setWindowTitle("Keebzy · Copilot")
     box.setTextFormat(Qt.PlainText)
-    box.setText(f"{client}\n{identity[2]} — {identity[3]}\n{action}: {name}\n{value}")
+    box.setText(f"Keebzy · Copilot\n{client}\n{identity[2]} — {identity[3]}\n{action}: {name}\n{value}")
     box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
     box.setDefaultButton(QMessageBox.No)
+    if MAC:
+        box.show()
+        for window in AppKit.NSApplication.sharedApplication().windows():
+            if window.title() == box.windowTitle():
+                window.setHidesOnDeactivate_(False)
+                window.setCanHide_(False)
+                window.orderFrontRegardless()
     send({"reviewPending": True})
     return box.exec() == QMessageBox.Yes
 
