@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -264,7 +264,7 @@ impl Desktop {
         #[cfg(unix)]
         let mut command = crate::unix::companion(root).map_err(|e| e.to_string())?;
         #[cfg(not(unix))]
-        let mut command = Command::new(root.file(HELPER));
+        let mut command = std::process::Command::new(root.file(HELPER));
         command
             .current_dir(&root.0)
             .stdin(Stdio::piped())

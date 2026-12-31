@@ -5,7 +5,7 @@ umask 077
 cd "$(dirname "$0")/.."
 runtime="$HOME/.local/share/keebzy-runtime"
 case "$(uname)" in
-    Darwin) python=python3 ;;
+    Darwin) python=python3.12 ;;
     Linux) python=/usr/bin/python3 ;;
     *) echo "Expected macOS or Linux" >&2; exit 1 ;;
 esac

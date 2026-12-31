@@ -69,6 +69,7 @@ async function call(name,args={},denial=null){
   if (denial) return assert.match(text,denial);
   return JSON.parse(text);
 }
+agent.on("exit",()=>{});
 await request("initialize",{protocolVersion:"2025-06-18",clientInfo:{name:"Fixture",version:"1"},capabilities:{}});
 let ctx=await launch(join(root,"extension"));
 await call("list_pages");

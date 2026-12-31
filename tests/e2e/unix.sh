@@ -8,5 +8,8 @@ if [ "$(uname)" = Linux ]; then
     sleep 1
     WAYLAND_DISPLAY=wayland-0 target/release/keebzy plan desktop --json | grep 'interactive-x11-session'
 fi
-node tests/e2e/browser-unix.mjs
-"$py" -B tests/e2e/desktop-unix.py
+if [ "${1:-browser}" = desktop ]; then
+    "$py" -B tests/e2e/desktop-unix.py
+else
+    node tests/e2e/browser-unix.mjs
+fi

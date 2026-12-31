@@ -106,7 +106,9 @@ impl Board {
             // The MCP process holds a shared installation lock. No exclusive upgrade can be in progress.
             let _ = fs::remove_file(root.state("overlay.shutdown"));
             let _ = board.publish(&Tasks::default());
-            show_overlay(root, mutex);
+            if cfg!(windows) {
+                show_overlay(root, mutex);
+            }
         }
         board
     }

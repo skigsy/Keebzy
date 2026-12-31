@@ -23,6 +23,9 @@ def call(name, **args):
     return r["content"][0]["text"], r
 
 
+mcp.stdin.write(json.dumps({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Fixture","version":"1"},"capabilities":{}}})+"\n")
+mcp.stdin.flush()
+assert "result" in json.loads(mcp.stdout.readline())
 assert subprocess.run([exe, "remove"], capture_output=True).returncode != 0
 if sys.platform == "darwin":
     import ApplicationServices as ax
