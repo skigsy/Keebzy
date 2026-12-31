@@ -33,25 +33,12 @@ if mac:
     import ApplicationServices as ax
     import Quartz
     print("Accessibility", ax.AXIsProcessTrusted(), "Screen Recording", Quartz.CGPreflightScreenCaptureAccess())
-    fixture = subprocess.Popen([sys.executable, "-I", "-c", """
-import AppKit as a
-app = a.NSApplication.sharedApplication()
-app.setActivationPolicy_(a.NSApplicationActivationPolicyRegular)
-class Callback(a.NSObject):
-    def exercise_(self, sender):
-        sender.setTitle_("Observed")
-cb = Callback.alloc().init()
-w = a.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-    ((200, 200), (480, 240)), a.NSWindowStyleMaskTitled | a.NSWindowStyleMaskClosable,
-    a.NSBackingStoreBuffered, False)
-w.setTitle_("NativeTest")
-b = a.NSButton.buttonWithTitle_target_action_("Exercise", cb, "exercise:")
-b.setFrame_(((140, 96), (200, 40)))
-w.contentView().addSubview_(b)
-w.makeKeyAndOrderFront_(None)
-app.activateIgnoringOtherApps_(True)
-app.run()
-"""])
+    import AppKit
+    binary = root.parent / "NativeTest"
+    subprocess.run(["swiftc", "tests/e2e/MacFixture.swift", "-o", binary], check=True)
+    # Start the panel before the fixture, then verify the exact frontmost PID.
+    call("list_windows")
+    fixture = subprocess.Popen([binary])
 else:
     fixture = subprocess.Popen(["/usr/bin/python3", "-c", """
 import gi
@@ -73,7 +60,14 @@ def mode(value):
 
 
 def observe():
+    if mac:
+        front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        assert front.processIdentifier() == fixture.pid, "native fixture must be frontmost"
+        print("AppKit fixture is frontmost")
     text, r = call("list_windows")
+    if mac and r["isError"]:
+        front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        print("Fixture still active", front.processIdentifier() == fixture.pid)
     assert not r["isError"], text
     window = json.loads(text)["windows"][0]
     assert window["pid"] == fixture.pid and window["title"] == "NativeTest", "fixture lost focus"

@@ -63,13 +63,13 @@ def overlay():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return
+    if MAC:
+        import AppKit
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     app = QApplication([])
     require(app.platformName() in (("cocoa",) if MAC else ("xcb", "wayland", "wayland-egl")),
             "interactive display required")
     app.setApplicationName("Keebzy")
-    if MAC:
-        import AppKit
-        AppKit.NSApplication.sharedApplication().setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     panel = QWidget(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
     panel.setAttribute(Qt.WA_ShowWithoutActivating)
     panel.setWindowTitle("Keebzy owner controls")
@@ -241,9 +241,9 @@ class Mac:
         app = self.kit.NSWorkspace.sharedWorkspace().frontmostApplication()
         pid = app.processIdentifier()
         node = self.attr(self.ax.AXUIElementCreateApplication(pid), "AXFocusedWindow")
-        require(node and self.attr(node, "AXSubrole") == "AXStandardWindow", "protected_window")
+        require(node and self.attr(node, "AXSubrole") == "AXStandardWindow", "protected_window: standard window required")
         title = self.attr(node, "AXTitle")
-        require(title and not self.attr(node, "AXModal", False), "protected_window")
+        require(title and not self.attr(node, "AXModal", False), "protected_window: modal or untitled")
         return (int(pid), 0, str(app.localizedName()), str(title), str(app.executableURL().path())), node
 
     def describe(self, node):
@@ -310,7 +310,7 @@ class Worker:
         identity, frame = self.driver.active()
         config = read(Path("keebzy.json"))
         protected = config.get("protected_apps") or []
-        require(eligible(*identity[2:], protected), "protected_window")
+        require(eligible(*identity[2:], protected), "protected_window: excluded target")
         return identity, frame
 
     def scan(self, frame):
