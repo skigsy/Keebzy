@@ -68,6 +68,9 @@ def observe():
     if mac and r["isError"]:
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
         print("Fixture still active", front.processIdentifier() == fixture.pid)
+        report = root/"state/overlay.json"
+        if report.exists():
+            print("Owner bar visible", json.loads(report.read_text())["visible"])
     assert not r["isError"], text
     window = json.loads(text)["windows"][0]
     assert window["pid"] == fixture.pid and window["title"] == "NativeTest", "fixture lost focus"

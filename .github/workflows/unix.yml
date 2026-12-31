@@ -33,6 +33,7 @@ jobs:
       - name: Native build and install a private browser bridge
         run: |
           uname -sm
+          python3 -B tests/e2e/unix-policy.py
           rustc -V
           cargo fetch --locked
           cargo fmt --check

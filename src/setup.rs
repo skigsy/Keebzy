@@ -1202,11 +1202,15 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         check(
             "peer_detection",
             peer_status != Some("peer_unavailable"),
-            format!(
-                "{} · {}",
-                config["yield_to"].as_str().unwrap_or("unknown"),
-                peer_status.unwrap_or("idle")
-            ),
+            if cfg!(unix) && config["yield_to"] == "auto" {
+                "Windows peer observation unavailable on Unix".into()
+            } else {
+                format!(
+                    "{} · {}",
+                    config["yield_to"].as_str().unwrap_or("unknown"),
+                    peer_status.unwrap_or("idle")
+                )
+            },
         );
     }
     let controller = crate::authority::Desk::configured(&config).map_err(|err| err.to_string())?;

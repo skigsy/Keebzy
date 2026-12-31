@@ -342,6 +342,22 @@ impl Desktop {
                 );
             }
         }
+        // Serialize Unix reviews and native writes across MCP processes.
+        #[cfg(unix)]
+        let _turn = if input {
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.state("desktop.lock"))
+                .map_err(|_| "desktop_lock_unavailable")?;
+            lock.try_lock()
+                .map_err(|_| "desktop_busy: observe again when the current action finishes")?;
+            Some(lock)
+        } else {
+            None
+        };
         let request = json!({"mode":policy["mode"],"modeKey":policy["modeKey"],"modeIntegration":policy["modeIntegration"],"modeRevision":policy["modeRevision"],"modeSource":policy["modeSource"],"client":client,"op":name,"args":args,"epoch":epoch,
             "title":cursor_title(root,&policy["modeKey"]),"color":crate::colors::effective_color(root,client),
             "check_peer":cfg!(unix)||self.monitor.enabled(),"protected":self.protected});

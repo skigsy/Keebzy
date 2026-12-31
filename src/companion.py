@@ -1,6 +1,5 @@
 """Keebzy Unix companion. One locked owner window, one stdio worker per client."""
 import base64
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -55,6 +54,7 @@ def keyboard():
 
 
 def overlay():
+    import fcntl
     from PySide6.QtCore import Qt, QTimer, QPoint
     from PySide6.QtGui import QShortcut
     from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QHBoxLayout
@@ -71,6 +71,9 @@ def overlay():
             "interactive display required")
     app.setApplicationName("Keebzy")
     panel = QWidget(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+    if MAC:
+        # Qt tool windows normally disappear when another app gains focus.
+        panel.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
     panel.setAttribute(Qt.WA_ShowWithoutActivating)
     panel.setWindowTitle("Keebzy owner controls")
     panel.setStyleSheet("QWidget{background:#192238;color:white;font-size:14px;}"
@@ -86,12 +89,16 @@ def overlay():
     escape = keyboard()
     panel.move(app.primaryScreen().availableGeometry().topLeft() + QPoint(20, 12))
     panel.show()
+    if MAC:
+        for window in AppKit.NSApplication.sharedApplication().windows():
+            if window.title() == panel.windowTitle():
+                window.setHidesOnDeactivate_(False)
+                window.setCanHide_(False)
+                window.orderFrontRegardless()
     path = STATE / "overlay.json"
 
     def update():
         try:
-            if escape() and read(STATE / "control.json", {}).get("state") != "stopped":
-                stop()
             lanes = []
             running = False
             for p in (STATE / "activity").glob("*.json"):
@@ -107,7 +114,12 @@ def overlay():
                 app.quit()
                 return
             # A hidden or clipped lane must never acknowledge a write.
-            lines = ["Keebzy   ·   " + a["label"][:32] + "   ·   " + a["action"] for a in lanes]
+            modes = read(STATE / "modes.json", {"default": "copilot"})
+            lines = []
+            for lane in lanes:
+                fallback = modes.get("integrations", {}).get(lane["modeIntegration"], modes["default"])
+                mode = modes.get("sessions", {}).get(lane["modeKey"], fallback)
+                lines.append("   ·   ".join(["Keebzy", mode.title(), lane["label"][:32], lane["action"]]))
             if read(STATE / "control.json", {}).get("state") == "stopped":
                 lines = ["Keebzy   ·   Stopped"]
             label.setText("\n".join(lines) or "Keebzy   ·   Ready")
@@ -121,6 +133,16 @@ def overlay():
         except Exception:
             app.quit()
 
+    def check_escape():
+        try:
+            if escape() and read(STATE / "control.json", {}).get("state") != "stopped":
+                stop()
+        except Exception:
+            app.quit()
+
+    keys = QTimer()
+    keys.timeout.connect(check_escape)
+    keys.start(15)
     timer = QTimer()
     timer.timeout.connect(update)
     timer.start(70)
@@ -238,9 +260,15 @@ class Mac:
 
     def active(self):
         require(self.ax.AXIsProcessTrusted(), "Accessibility permission required in Privacy & Security")
-        app = self.kit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        pid = app.processIdentifier()
-        node = self.attr(self.ax.AXUIElementCreateApplication(pid), "AXFocusedWindow")
+        # Query the system-wide focus on every operation. NSWorkspace can
+        # cache an earlier foreground process without an AppKit event loop.
+        focused = self.attr(self.ax.AXUIElementCreateSystemWide(), "AXFocusedApplication")
+        require(focused is not None, "desktop_unavailable: no focused application")
+        error, pid = self.ax.AXUIElementGetPid(focused, None)
+        require(error == 0 and pid > 1, "desktop_unavailable: no focused process")
+        app = self.kit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        require(app and app.executableURL(), "protected_window: unknown application")
+        node = self.attr(focused, "AXFocusedWindow")
         require(node and self.attr(node, "AXSubrole") == "AXStandardWindow", "protected_window: standard window required")
         title = self.attr(node, "AXTitle")
         require(title and not self.attr(node, "AXModal", False), "protected_window: modal or untitled")
@@ -248,16 +276,20 @@ class Mac:
 
     def describe(self, node):
         role = self.attr(node, "AXRole")
-        require(role and role not in ("AXSheet", "AXWebArea", "AXDialog")
-                and self.attr(node, "AXSubrole") not in ("AXSecureTextField", "AXDialog", "AXSystemDialog"),
+        error, subrole = self.ax.AXUIElementCopyAttributeValue(node, "AXSubrole", None)
+        require(error in (0, self.ax.kAXErrorAttributeUnsupported, self.ax.kAXErrorNoValue)
+                and role and role not in ("AXSheet", "AXWebArea", "AXDialog")
+                and subrole not in ("AXSecureTextField", "AXDialog", "AXSystemDialog"),
                 "protected_window")
         name = self.attr(node, "AXTitle") or self.attr(node, "AXDescription") or ""
         action = None
         if self.attr(node, "AXEnabled", False):
             if role == "AXButton" and name:
                 action = "invoke"
-            elif role == "AXTextField" and self.attr(node, "AXSubrole") in ("AXStandardTextField", "AXSearchField"):
-                action = "set_value"
+            elif role == "AXTextField" and subrole in (None, "AXStandardTextField", "AXSearchField"):
+                status, editable = self.ax.AXUIElementIsAttributeSettable(node, "AXValue", None)
+                if status == 0 and editable:
+                    action = "set_value"
         value = self.attr(node, "AXValue", "") if role in ("AXTextField", "AXStaticText") else ""
         return str(role), str(name), str(value), action, self.attr(node, "AXChildren", []) or []
 
@@ -378,6 +410,7 @@ class Worker:
         require(current().get(path) == original, "stale_element")
         send({"check_peer": True})
         require(sys.stdin.readline().strip() == "continue", "controller_changed")
+        require(self.active(req) == self.target[:2], "stale_window")
         control = read(STATE / "control.json", {"state": "running", "changed_ms": 0})
         report = read(STATE / "overlay.json")
         require(control["state"] == "running" and control["changed_ms"] == req["epoch"]
@@ -404,9 +437,10 @@ def serve():
         except Refused as error:
             worker = None
             send({"error": str(error)})
-        except Exception:
+        except Exception as error:
             worker = None
-            send({"error": "desktop_unavailable: check consent, dependencies and active session"})
+            send({"error": "desktop_unavailable: check consent, dependencies and active session ("
+                  + type(error).__name__ + ")"})
 
 
 if __name__ == "__main__":
