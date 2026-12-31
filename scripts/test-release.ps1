@@ -18,7 +18,8 @@ $required=@('KeebzyMode.exe','keebzy-owner.ps1','stage-managed.ps1','test-releas
     'managed/T3PresenceOverlay.exe','managed/T3CuaDesktop.exe','managed/cua-pointer.mjs','managed/desk.mjs','managed/driver.mjs',
     'managed/handoff.mjs','managed/profile.mjs','managed/route.mjs','managed/verified.mjs')
 if ($m.ContainsKey('agentSetup')) {
-    if ($m.agentSetup -ne 1) { throw 'Unknown agent setup layout' }
+    if ($m.agentSetup -notin 1,2) { throw 'Unknown agent setup layout' }
+    if ($m.agentSetup -eq 2) { $required += 'docs/unix.md' }
     $required += @('AGENTS.md','scripts/agent-setup.ps1','scripts/terminal.ps1','assets/fonts/OFL.txt',
         'docs/setup.md','docs/architecture.md','docs/verification.md','docs/owner-signing.md','docs/adr/0001-architecture.md',
         'docs/media/keebzy-wordmark.png','docs/media/connections.png','docs/media/desk.png','docs/media/agent-colors.png')

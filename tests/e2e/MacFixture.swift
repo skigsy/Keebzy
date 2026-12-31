@@ -9,6 +9,9 @@ final class Callback: NSObject, NSApplicationDelegate {
         let button = NSButton(title: "Exercise", target: self, action: #selector(exercise(_:)))
         button.frame = NSRect(x: 120, y: 90, width: 210, height: 44)
         window.contentView?.addSubview(button)
+        let field = NSTextField(frame: NSRect(x: 120, y: 150, width: 210, height: 26))
+        field.setAccessibilityLabel("Example name")
+        window.contentView?.addSubview(field)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

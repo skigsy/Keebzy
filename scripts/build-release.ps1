@@ -71,7 +71,7 @@ try {
     Get-ChildItem extension -File | Sort-Object Name | ForEach-Object {
         $browser[$_.Name] = (Get-FileHash -LiteralPath $_.FullName).Hash
     }
-    [ordered]@{ version=$pkg.version; agentSetup=1; files=$files; extension=$browser; cargoLock=(Get-FileHash Cargo.lock).Hash } |
+    [ordered]@{ version=$pkg.version; agentSetup=2; files=$files; extension=$browser; cargoLock=(Get-FileHash Cargo.lock).Hash } |
         ConvertTo-Json -Depth 5 | Set-Content "$Output/manifest.json" -Encoding utf8NoBOM
     & "$PSScriptRoot/test-release.ps1" -Distribution $dest
     Write-Host "Staged release files in $dest"

@@ -55,7 +55,12 @@ from gi.repository import Gtk
 w=Gtk.Window(title='NativeTest')
 b=Gtk.Button(label='Exercise')
 b.connect('clicked', lambda _: b.set_label('Observed'))
-w.add(b)
+box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+entry=Gtk.Entry()
+entry.get_accessible().set_name('Example name')
+box.add(entry)
+box.add(b)
+w.add(box)
 w.show_all()
 w.present()
 Gtk.main()
@@ -123,6 +128,22 @@ else:
     text, r = call("desktop_action", **args)
     assert r["isError"], "reused a consumed control"
     print("Real native MCP action, readback, Passenger and stale tokens passed")
+    text, r = call("list_windows")
+    assert not r["isError"], text
+    window = json.loads(text)["windows"][0]
+    assert window["pid"] == fixture.pid and window["title"] == "NativeTest"
+    token = window["window"]
+    text, r = call("get_window_state", window=token)
+    assert not r["isError"], text
+    field, = [e for e in json.loads(text)["elements"] if e["action"] == "set_value"]
+    text, r = call("desktop_action", window=token, element=field["element"],
+                   action="set_value", value="Sample")
+    assert not r["isError"], text
+    text, r = call("get_window_state", window=token)
+    assert not r["isError"], text
+    assert any(e["action"] == "set_value" and e["value"] == "Sample"
+               for e in json.loads(text)["elements"])
+    print("Verified native plain text replacement and readback")
     subprocess.run([exe, "config", "set", "protected-apps", "NativeTest"], check=True)
     text, r = call("list_windows")
     assert r["isError"] and "protected_window" in text, text
