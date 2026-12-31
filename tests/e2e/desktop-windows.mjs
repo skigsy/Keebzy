@@ -182,7 +182,7 @@ async function closeFixture() {
   }
 }
 const muse = museFixture(work);
-try {
+desktopSuite: try {
   const info = cli('install', 'desktop');
   assert.equal(info.yield_to, 'auto');
   assert.equal(info.host, null);
@@ -249,6 +249,18 @@ try {
     const lane = 'window-cache';
     const { windows } = await call(lane, 'list_windows');
     const ours = windows.filter(w => w.pid === fixture.pid);
+    if (process.argv[4] === '--expect-elevated') {
+      // Hosted Windows workers can run elevated. Never make an exception
+      // for fixture windows in the production driver.
+      assert.ok(ours.length > 0, 'the fixture must be visible');
+      for (const w of ours) {
+        assert.equal(w.denied, 'elevated_window');
+        assert.equal(w.title, null);
+      }
+      await call(lane, 'get_window_state', {window: ours[0].window}, /elevated_window/);
+      console.log('ok  elevated fixture hidden and refused. Interactive action suite requires a standard desktop.');
+      break desktopSuite;
+    }
     const first = ours.find(w => w.title === 'Keebzy test target').window;
     const others = ours.filter(w => /^Cache [0-5]$/.test(w.title)).map(w => w.window);
     assert.equal(others.length, 6);

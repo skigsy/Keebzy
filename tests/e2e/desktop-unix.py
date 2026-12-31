@@ -34,8 +34,16 @@ if mac:
     import Quartz
     print("Accessibility", ax.AXIsProcessTrusted(), "Screen Recording", Quartz.CGPreflightScreenCaptureAccess())
     import AppKit
-    binary = root.parent / "NativeTest"
+    import plistlib
+    bundle = root.parent / "NativeTest.app/Contents"
+    binary = bundle / "MacOS/NativeTest"
+    binary.parent.mkdir(parents=True)
+    (bundle/"Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleExecutable": "NativeTest", "CFBundleIdentifier": "test.fixture.NativeTest",
+        "CFBundleName": "NativeTest", "CFBundlePackageType": "APPL", "CFBundleVersion": "1"
+    }))
     subprocess.run(["swiftc", "tests/e2e/MacFixture.swift", "-o", binary], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", bundle.parent], check=True)
     # Start the panel before the fixture, then verify the exact frontmost PID.
     call("list_windows")
     fixture = subprocess.Popen([binary])
@@ -64,6 +72,12 @@ def observe():
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
         assert front.processIdentifier() == fixture.pid, "native fixture must be frontmost"
         print("AppKit fixture is frontmost")
+        app = ax.AXUIElementCreateApplication(fixture.pid)
+        for name in ["AXFrontmost", "AXFocusedWindow", "AXWindows"]:
+            code, result = ax.AXUIElementCopyAttributeValue(app, name, None)
+            print("Fixture", name, code, bool(result))
+        code, _ = ax.AXUIElementCopyAttributeValue(ax.AXUIElementCreateSystemWide(), "AXFocusedApplication", None)
+        print("System focus status", code)
     text, r = call("list_windows")
     if mac and r["isError"]:
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
@@ -109,6 +123,10 @@ else:
     text, r = call("desktop_action", **args)
     assert r["isError"], "reused a consumed control"
     print("Real native MCP action, readback, Passenger and stale tokens passed")
+    subprocess.run([exe, "config", "set", "protected-apps", "NativeTest"], check=True)
+    text, r = call("list_windows")
+    assert r["isError"] and "protected_window" in text, text
+    print("Updated protected application list enforced on open client")
     if mac:
         def escape(down):
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateKeyboardEvent(None, 53, down))

@@ -97,6 +97,15 @@ use crate::state::Root;
 pub fn interpreter() -> io::Result<PathBuf> {
     Ok(home()?.join(".local/share/keebzy-runtime/bin/python3"))
 }
+pub fn runtime_installed() -> bool {
+    interpreter().is_ok_and(|py| {
+        py.is_file()
+            && py
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|p| p.join(".keebzy-runtime").is_file())
+    })
+}
 pub fn companion(root: &Root) -> io::Result<std::process::Command> {
     let mut cmd = std::process::Command::new(interpreter()?);
     cmd.current_dir(&root.0)

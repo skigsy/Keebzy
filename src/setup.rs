@@ -1035,6 +1035,12 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         .collect();
     let native = routes.iter().any(|r| r == "desktop");
     let browser = routes.iter().any(|r| r == "browser");
+    #[cfg(unix)]
+    check(
+        "owner_runtime",
+        crate::unix::runtime_installed(),
+        "Python runtime for the visible owner controls (scripts/setup-unix.sh)".into(),
+    );
     if native || config["profile"] != "managed" {
         check(
             "desktop_adapter",

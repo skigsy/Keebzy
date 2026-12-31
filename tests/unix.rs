@@ -35,6 +35,19 @@ fn private_chrome_host_lifecycle() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
+    let plan = Command::new(env!("CARGO_BIN_EXE_keebzy"))
+        .env("HOME", &dir)
+        .args(["plan", "browser", "--json"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("owner-runtime"));
+    // Only the shared dependency comes from the test account. All mutable
+    // Chrome and install state lives in this temporary home.
+    let data = dir.join(".local/share");
+    fs::create_dir_all(&data).unwrap();
+    let runtime = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".local/share/keebzy-runtime");
+    std::os::unix::fs::symlink(runtime, data.join("keebzy-runtime")).unwrap();
     run(false, &["install", "browser"]);
     assert_eq!(fs::read_link(&host).unwrap(), root.join("host.json"));
     for path in [&root, &root.join("state"), &exe] {

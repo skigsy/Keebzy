@@ -61,7 +61,12 @@ jobs:
         shell: pwsh
         run: |
           cargo build --offline --locked --features test-harness
-          node tests/e2e/desktop-windows.mjs target/debug/keebzy.exe "$env:RUNNER_TEMP/desktop"
+          $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          $arguments = @()
+          if ($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $arguments = @('--expect-elevated')
+          }
+          node tests/e2e/desktop-windows.mjs target/debug/keebzy.exe "$env:RUNNER_TEMP/desktop" @arguments
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: verification-${{ github.sha }}

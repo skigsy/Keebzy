@@ -14,6 +14,10 @@ pub fn plan(mode: &str) -> Value {
     if browser && !matches!(os, "windows" | "macos" | "linux") {
         missing.push(format!("browser-registration:{os}"));
     }
+    #[cfg(unix)]
+    if !crate::unix::runtime_installed() {
+        missing.push("owner-runtime: run sh scripts/setup-unix.sh".into());
+    }
     #[cfg(target_os = "linux")]
     if desktop
         && (env::var_os("WAYLAND_DISPLAY").is_some()
@@ -95,11 +99,12 @@ pub fn cli(
     if cfg!(unix) {
         println!("  Unix standalone mode. Windows controller detection is unavailable.");
     } else {
-        match yield_to.as_str() {
-        "off" => println!("  External controller detection disabled."),
-        "muse" => println!("  Yield to cooperating apps and require readable local Muse session events."),
-        _ => println!("  Automatically yield to cooperating apps and read local Muse session events if present. Use --yield-to off to disable."),
-    }
+        let notice=match yield_to.as_str() {
+            "off" => "External controller detection disabled.",
+            "muse" => "Yield to cooperating apps and require readable local Muse session events.",
+            _ => "Automatically yield to cooperating apps and read local Muse session events if present. Use --yield-to off to disable.",
+        };
+        println!("  {notice}");
     }
     if plan["browser"] == true {
         println!("  Browser extension and local bridge for one paired Chrome profile");

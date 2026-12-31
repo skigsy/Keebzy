@@ -252,7 +252,8 @@ class Mac:
         import ApplicationServices as ax
         import AppKit
         import Quartz
-        self.ax, self.kit, self.q = ax, AppKit, Quartz
+        import Foundation
+        self.ax, self.kit, self.q, self.foundation = ax, AppKit, Quartz, Foundation
 
     def attr(self, node, name, default=None):
         error, value = self.ax.AXUIElementCopyAttributeValue(node, name, None)
@@ -260,16 +261,18 @@ class Mac:
 
     def active(self):
         require(self.ax.AXIsProcessTrusted(), "Accessibility permission required in Privacy & Security")
-        # Query the system-wide focus on every operation. NSWorkspace can
-        # cache an earlier foreground process without an AppKit event loop.
-        focused = self.attr(self.ax.AXUIElementCreateSystemWide(), "AXFocusedApplication")
-        require(focused is not None, "desktop_unavailable: no focused application")
-        error, pid = self.ax.AXUIElementGetPid(focused, None)
-        require(error == 0 and pid > 1, "desktop_unavailable: no focused process")
-        app = self.kit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        # Drain AppKit notifications before resolving the frontmost PID.
+        # Cross-check that PID through Accessibility on every operation.
+        self.foundation.NSRunLoop.currentRunLoop().runUntilDate_(self.foundation.NSDate.dateWithTimeIntervalSinceNow_(.01))
+        app = self.kit.NSWorkspace.sharedWorkspace().frontmostApplication()
         require(app and app.executableURL(), "protected_window: unknown application")
-        node = self.attr(focused, "AXFocusedWindow")
-        require(node and self.attr(node, "AXSubrole") == "AXStandardWindow", "protected_window: standard window required")
+        pid = app.processIdentifier()
+        focused = self.ax.AXUIElementCreateApplication(pid)
+        code, active = self.ax.AXUIElementCopyAttributeValue(focused, "AXFrontmost", None)
+        require(code == 0 and active, f"desktop_unavailable: AXFrontmost ({code})")
+        code, node = self.ax.AXUIElementCopyAttributeValue(focused, "AXFocusedWindow", None)
+        require(code == 0 and node is not None, f"protected_window: AXFocusedWindow ({code})")
+        require(self.attr(node, "AXSubrole") == "AXStandardWindow", "protected_window: standard window required")
         title = self.attr(node, "AXTitle")
         require(title and not self.attr(node, "AXModal", False), "protected_window: modal or untitled")
         return (int(pid), 0, str(app.localizedName()), str(title), str(app.executableURL().path())), node
