@@ -1,4 +1,4 @@
-// The headless browser has no Chrome-owned permission dialog. A separate
+// The suite never approves a Chrome-owned permission dialog. A separate
 // test-only extension copy declares the granted state for loopback fixtures.
 // Never modify the installed extension or launch a persistent user profile.
 import {cpSync,existsSync,readFileSync,writeFileSync} from 'node:fs';

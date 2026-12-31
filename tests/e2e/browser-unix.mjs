@@ -41,9 +41,9 @@ async function until(check) {
 }
 async function launch(ext) {
   const ctx=await chromium.launchPersistentContext(profile,{
-    executablePath:chromium.executablePath(),headless:true,ignoreDefaultArgs:["--disable-extensions"],
+    executablePath:chromium.executablePath(),headless:false,ignoreDefaultArgs:["--disable-extensions"],
     args:["--disable-extensions-except="+ext,"--load-extension="+ext]});
-  console.log("Browser",ctx.browser()?.version());
+  console.log("Browser",ctx.browser()?.version(),"headed");
   const worker=ctx.serviceWorkers()[0]||await ctx.waitForEvent("serviceworker");
   assert.equal(new URL(worker.url()).host,"igjgglpigbclamfdcgbncbjiifojkbho");
   try { await until(()=>existsSync(join(root,"state/bridge.json"))); }
@@ -92,7 +92,9 @@ assert.ok(snapshot.controls.length);
 const input=snapshot.controls.find(c=>c.name==="Name");
 assert.ok(input);
 await call("fill",{pageId,uid:input.uid,value:"Example"});
-assert.equal(await ctx.pages().find(p=>p.url()===url).locator("input").inputValue(),"Example");
+const form=ctx.pages().find(p=>p.url()===url);
+assert.ok(await form.evaluate(()=>window.outerWidth>0 && window.outerHeight>0));
+assert.equal(await form.locator("input").inputValue(),"Example");
 await ctx.close();
 await until(()=>!existsSync(join(root,"state/bridge.json")));
 ctx=await launch(join(root,"extension"));
