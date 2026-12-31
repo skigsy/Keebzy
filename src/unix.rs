@@ -33,7 +33,7 @@ pub fn data_dir() -> io::Result<PathBuf> {
 pub mod registry {
     use super::*;
     fn location(host: &str) -> io::Result<PathBuf> {
-        if !super::super::setup::valid_host(host) {
+        if !crate::setup::valid_host(host) {
             return Err(io::Error::other("invalid host"));
         }
         let base = if cfg!(target_os = "macos") {

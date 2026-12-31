@@ -10,6 +10,7 @@ import {createServer} from "node:http";
 import {grantedFixture} from "./fixture-extension.mjs";
 
 assert.equal(process.env.GITHUB_ACTIONS, "true");
+assert.equal(process.env.RUNNER_ENVIRONMENT,"github-hosted");
 const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE);
 const work = process.env.RUNNER_TEMP;
 const root = join(work,"install");

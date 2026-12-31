@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-assert os.environ["GITHUB_ACTIONS"] == "true"
+assert os.environ["GITHUB_ACTIONS"] == "true" and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
 root = Path(os.environ["RUNNER_TEMP"]) / "desktop trial"
 exe = root / "keebzy"
 subprocess.run(["target/release/keebzy", "install", "desktop", "--root", root], check=True)
@@ -27,13 +27,31 @@ mcp.stdin.write(json.dumps({"jsonrpc":"2.0","id":0,"method":"initialize","params
 mcp.stdin.flush()
 assert "result" in json.loads(mcp.stdout.readline())
 assert subprocess.run([exe, "remove"], capture_output=True).returncode != 0
-if sys.platform == "darwin":
+
+mac = sys.platform == "darwin"
+if mac:
     import ApplicationServices as ax
     import Quartz
     print("Accessibility", ax.AXIsProcessTrusted(), "Screen Recording", Quartz.CGPreflightScreenCaptureAccess())
-    text, r = call("list_windows")
-    if not ax.AXIsProcessTrusted():
-        assert r["isError"] and "Accessibility" in text, text
+    fixture = subprocess.Popen([sys.executable, "-I", "-c", """
+import AppKit as a
+app = a.NSApplication.sharedApplication()
+app.setActivationPolicy_(a.NSApplicationActivationPolicyRegular)
+class Callback(a.NSObject):
+    def exercise_(self, sender):
+        sender.setTitle_("Observed")
+cb = Callback.alloc().init()
+w = a.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+    ((200, 200), (480, 240)), a.NSWindowStyleMaskTitled | a.NSWindowStyleMaskClosable,
+    a.NSBackingStoreBuffered, False)
+w.setTitle_("NativeTest")
+b = a.NSButton.buttonWithTitle_target_action_("Exercise", cb, "exercise:")
+b.setFrame_(((140, 96), (200, 40)))
+w.contentView().addSubview_(b)
+w.makeKeyAndOrderFront_(None)
+app.activateIgnoringOtherApps_(True)
+app.run()
+"""])
 else:
     fixture = subprocess.Popen(["/usr/bin/python3", "-c", """
 import gi
@@ -47,37 +65,73 @@ w.show_all()
 w.present()
 Gtk.main()
 """])
-    time.sleep(2)
+
+
+def mode(value):
+    # Test installation only. No live profile, approval or consent changes.
+    subprocess.run([exe, "mode", "set", value, "default"], check=True)
+
+
+def observe():
     text, r = call("list_windows")
     assert not r["isError"], text
     window = json.loads(text)["windows"][0]
-    assert window["pid"] == fixture.pid
+    assert window["pid"] == fixture.pid and window["title"] == "NativeTest", "fixture lost focus"
     token = window["window"]
     text, r = call("get_window_state", window=token)
-    assert "Exercise" in text, text
-    text, r = call("screenshot", window=token)
-    assert r["content"][1]["data"].startswith("iVBOR"), text
-    # Exercise the native dispatch primitive only against our own process.
-    sys.path.insert(0, str(root))
-    import companion
-    driver = companion.Linux()
-    identity, frame = driver.active()
-    assert identity[0] == fixture.pid
-    node = next(x for x in frame if x.name == "Exercise")
-    assert driver.dispatch(node, "invoke", "")
-    time.sleep(.5)
-    assert node.name == "Observed"
-    print("X11 real GTK observation, PNG and AT-SPI invocation passed")
-    subprocess.run(["xdotool", "keydown", "Escape"], check=True)
-    time.sleep(.4)
-    subprocess.run(["xdotool", "keyup", "Escape"], check=True)
+    assert not r["isError"], text
+    button = next(e for e in json.loads(text)["elements"] if e["name"] == "Exercise")
+    return {"window": token, "element": button["element"], "action": "invoke"}
+
+
+time.sleep(3)
+mode("passenger")
+if mac and not ax.AXIsProcessTrusted():
+    text, r = call("list_windows")
+    assert r["isError"] and "Accessibility" in text, text
+    print("Accessibility denied. No interactive actions tested.")
+else:
+    args = observe()
+    text, r = call("desktop_action", **args)
+    assert r["isError"] and "passenger" in text, text
+    text, r = call("screenshot", window=args["window"])
+    if mac and not Quartz.CGPreflightScreenCaptureAccess():
+        assert r["isError"] and "Screen Recording" in text, text
+    else:
+        assert len(r["content"]) == 2 and r["content"][1]["data"].startswith("iVBOR"), text
+        print("Observed native fixture and captured window PNG")
+    mode("autopilot")
+    text, r = call("desktop_action", **args)
+    assert r["isError"], "stale observation survived a mode change"
+    args = observe()
+    text, r = call("desktop_action", **args)
+    assert not r["isError"], text
+    time.sleep(.6)
+    text, r = call("get_window_state", window=args["window"])
+    assert "Observed" in text, text
+    text, r = call("desktop_action", **args)
+    assert r["isError"], "reused a consumed control"
+    print("Real native MCP action, readback, Passenger and stale tokens passed")
+    if mac:
+        def escape(down):
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateKeyboardEvent(None, 53, down))
+    else:
+        def escape(down):
+            subprocess.run(["xdotool", "keydown" if down else "keyup", "Escape"], check=True)
+    try:
+        escape(True)
+        time.sleep(.4)
+    finally:
+        escape(False)
     text, r = call("list_windows")
     assert r["isError"] and "stopped" in text.lower(), text
-    fixture.terminate()
-    fixture.wait()
+    print("Escape stopped MCP")
+fixture.terminate()
+fixture.wait(timeout=10)
 mcp.stdin.close()
 mcp.wait(timeout=10)
-time.sleep(1)
 subprocess.run([exe, "upgrade"], check=True)
+if (root/"state/control.json").exists():
+    assert json.loads((root/"state/control.json").read_text())["state"] == "stopped"
 subprocess.run([exe, "remove"], check=True)
 assert not root.exists()

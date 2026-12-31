@@ -55,7 +55,7 @@ def keyboard():
 
 
 def overlay():
-    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtCore import Qt, QTimer, QPoint
     from PySide6.QtGui import QShortcut
     from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QHBoxLayout
     lock = (STATE / "overlay.lock").open("a")
@@ -64,8 +64,13 @@ def overlay():
     except BlockingIOError:
         return
     app = QApplication([])
+    require(app.platformName() in (("cocoa",) if MAC else ("xcb", "wayland", "wayland-egl")),
+            "interactive display required")
     app.setApplicationName("Keebzy")
-    panel = QWidget(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+    if MAC:
+        import AppKit
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+    panel = QWidget(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
     panel.setAttribute(Qt.WA_ShowWithoutActivating)
     panel.setWindowTitle("Keebzy owner controls")
     panel.setStyleSheet("QWidget{background:#192238;color:white;font-size:14px;}"
@@ -79,7 +84,7 @@ def overlay():
     row.addWidget(button)
     QShortcut("Escape", panel, activated=stop)
     escape = keyboard()
-    panel.move(20, 28)
+    panel.move(app.primaryScreen().availableGeometry().topLeft() + QPoint(20, 12))
     panel.show()
     path = STATE / "overlay.json"
 
@@ -239,7 +244,7 @@ class Mac:
         require(node and self.attr(node, "AXSubrole") == "AXStandardWindow", "protected_window")
         title = self.attr(node, "AXTitle")
         require(title and not self.attr(node, "AXModal", False), "protected_window")
-        return (pid, 0, app.localizedName(), title, app.executableURL().path()), node
+        return (int(pid), 0, str(app.localizedName()), str(title), str(app.executableURL().path())), node
 
     def describe(self, node):
         role = self.attr(node, "AXRole")
@@ -254,7 +259,7 @@ class Mac:
             elif role == "AXTextField" and self.attr(node, "AXSubrole") in ("AXStandardTextField", "AXSearchField"):
                 action = "set_value"
         value = self.attr(node, "AXValue", "") if role in ("AXTextField", "AXStaticText") else ""
-        return role, str(name), str(value), action, self.attr(node, "AXChildren", [])
+        return str(role), str(name), str(value), action, self.attr(node, "AXChildren", []) or []
 
     def dispatch(self, node, action, value):
         if action == "set_value":

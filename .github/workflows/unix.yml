@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-24.04]
+        os: [macos-26, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -40,6 +40,8 @@ jobs:
           sh scripts/setup-unix.sh install browser --root "$RUNNER_TEMP/install" --json
           "$RUNNER_TEMP/install/keebzy" verify --json
       - name: Native desktop and permission checks
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a dbus-run-session -- sh tests/e2e/unix.sh desktop
@@ -54,6 +56,8 @@ jobs:
           echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/pw/node_modules/playwright" >> "$GITHUB_ENV"
       - name: Graphical session and extension
         if: success() || failure()
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a dbus-run-session -- sh tests/e2e/unix.sh
