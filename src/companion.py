@@ -346,6 +346,11 @@ def review(client, identity, action, name, value):
     box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
     box.setDefaultButton(QMessageBox.No)
     if MAC:
+        # An application-modal exec can activate the helper and move focus
+        # off the reviewed app. Wait for an explicit choice without that step.
+        from PySide6.QtCore import QEventLoop
+        loop = QEventLoop()
+        box.finished.connect(loop.quit)
         box.show()
         for window in AppKit.NSApplication.sharedApplication().windows():
             if window.title() == box.windowTitle():
@@ -353,6 +358,11 @@ def review(client, identity, action, name, value):
                 window.setCanHide_(False)
                 window.orderFrontRegardless()
     send({"reviewPending": True})
+    if MAC:
+        if box.isVisible():
+            loop.exec()
+        clicked = box.clickedButton()
+        return clicked is not None and clicked == box.button(QMessageBox.Yes)
     return box.exec() == QMessageBox.Yes
 
 

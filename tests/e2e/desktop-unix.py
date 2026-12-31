@@ -151,6 +151,23 @@ else:
         text, r = call("desktop_action", pending=withdraw_review, **args)
         assert r["isError"] and "mode_changed" in text, text
         time.sleep(.6)
+        if mac:
+            # The withdrawn panel can leave Finder in front. Activate only
+            # the disposable fixture after cancellation, like an owner
+            # returning to the test app. Never target the displaced window.
+            assert fixture.poll() is None
+            native = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(fixture.pid)
+            native.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+            import Foundation
+            for _ in range(50):
+                Foundation.NSRunLoop.currentRunLoop().runUntilDate_(
+                    Foundation.NSDate.dateWithTimeIntervalSinceNow_(.1))
+                code, active = ax.AXUIElementCopyAttributeValue(
+                    ax.AXUIElementCreateApplication(fixture.pid), "AXFrontmost", None)
+                if code == 0 and active and native.isActive():
+                    break
+            else:
+                raise AssertionError("Native fixture did not regain focus after cancellation")
         args = observe()  # The original button is unchanged.
         print("Visible Copilot review withdrawn by Passenger before dispatch")
     mode("autopilot")
