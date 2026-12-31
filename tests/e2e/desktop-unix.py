@@ -14,11 +14,13 @@ subprocess.run([exe, "verify"], check=True)
 mcp = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 
-def call(name, **args):
+def call(name, pending=None, **args):
     msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
            "params": {"name": name, "arguments": args}}
     mcp.stdin.write(json.dumps(msg) + "\n")
     mcp.stdin.flush()
+    if pending:
+        pending()
     r = json.loads(mcp.stdout.readline())["result"]
     return r["content"][0]["text"], r
 
@@ -72,6 +74,23 @@ def mode(value):
     subprocess.run([exe, "mode", "set", value, "default"], check=True)
 
 
+def withdraw_review():
+    # Do not click or approve anything. Require a real on-screen review, then
+    # downgrade the isolated installation while the request is pending.
+    for _ in range(80):
+        if mac:
+            windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, 0)
+            visible = any("Copilot" in w.get("kCGWindowName", "") for w in windows)
+        else:
+            visible = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Copilot"],
+                                     capture_output=True).returncode == 0
+        if visible:
+            mode("passenger")
+            return
+        time.sleep(.15)
+    raise AssertionError("No visible Copilot review")
+
+
 def observe():
     if mac:
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
@@ -116,6 +135,14 @@ else:
     else:
         assert len(r["content"]) == 2 and r["content"][1]["data"].startswith("iVBOR"), text
         print("Observed native fixture and captured window PNG")
+    if not mac or Quartz.CGPreflightScreenCaptureAccess():
+        mode("copilot")
+        args = observe()
+        text, r = call("desktop_action", pending=withdraw_review, **args)
+        assert r["isError"], text
+        time.sleep(.6)
+        args = observe()  # The original button is unchanged.
+        print("Visible Copilot review withdrawn by Passenger before dispatch")
     mode("autopilot")
     text, r = call("desktop_action", **args)
     assert r["isError"], "stale observation survived a mode change"

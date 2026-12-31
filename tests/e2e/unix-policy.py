@@ -84,7 +84,15 @@ class Policy(unittest.TestCase):
         with self.assertRaisesRegex(c.Refused, "Accessibility"):
             driver.active()
         with self.assertRaisesRegex(c.Refused, "Screen Recording"):
-            driver.capture()
+            driver.capture(None)
+
+    def test_capture_rechecks_observed_target(self):
+        for backend in (c.Mac, c.Linux):
+            driver = object.__new__(backend)
+            driver.q = type("Permission", (), {"CGPreflightScreenCaptureAccess": lambda: True})
+            driver.active = lambda: ((9, 13, "Other", "Other", "/bin/other"), "other")
+            with self.assertRaisesRegex(c.Refused, "stale_window"):
+                driver.capture(self.driver.active())
 
     def test_protected_names(self):
         for name in ("Chrome", "SecurityAgent", "System Settings", "Bitwarden", "polkit"):

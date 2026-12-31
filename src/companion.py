@@ -232,7 +232,8 @@ class Linux:
                 "unsupported_button")
         return actions.doAction(0)
 
-    def capture(self):
+    def capture(self, target):
+        require(self.active() == target, "stale_window")
         from Xlib import X
         from PySide6.QtGui import QImage
         from PySide6.QtCore import QBuffer, QIODevice
@@ -301,10 +302,11 @@ class Mac:
             return self.ax.AXUIElementSetAttributeValue(node, "AXValue", value) == 0
         return self.ax.AXUIElementPerformAction(node, "AXPress") == 0
 
-    def capture(self):
+    def capture(self, target):
         q = self.q
         require(q.CGPreflightScreenCaptureAccess(), "Screen Recording permission required in Privacy & Security")
-        (pid, _, _, title, _), _ = self.active()
+        require(self.active() == target, "stale_window")
+        (pid, _, _, title, _), _ = target
         windows = q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, 0)
         ids = [w["kCGWindowNumber"] for w in windows if w.get("kCGWindowOwnerPID") == pid
                and w.get("kCGWindowName") == title and w.get("kCGWindowLayer") == 0]
@@ -399,7 +401,7 @@ class Worker:
                                  "value": value[:512], "action": action, "enabled": bool(action)})
             return {"window": self.window, "elements": elements}
         if op == "screenshot":
-            data = self.driver.capture()
+            data = self.driver.capture(self.target[:2])
             current()
             require(data.startswith(b"\x89PNG") and len(data) < 5_000_000, "capture_failed")
             return {"image": base64.b64encode(data).decode()}
