@@ -35,12 +35,28 @@ fn private_chrome_host_lifecycle() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
-    let plan = Command::new(env!("CARGO_BIN_EXE_keebzy"))
-        .env("HOME", &dir)
-        .args(["plan", "browser", "--json"])
+    let ver = Command::new(env!("CARGO_BIN_EXE_keebzy"))
+        .args(["--version", "--json"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&plan.stdout).contains("owner-runtime"));
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains(env!("CARGO_PKG_VERSION")));
+    run(false, &["install", "browser"]);
+    assert_eq!(fs::read_link(&host).unwrap(), root.join("host.json"));
+    for path in [&root, &root.join("state"), &exe] {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    let missing_runtime = Command::new(exe.as_path())
+        .env("HOME", &dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CHROME_CONFIG_HOME")
+        .args(["verify", "--root"])
+        .arg(&root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!missing_runtime.status.success());
+    assert!(String::from_utf8_lossy(&missing_runtime.stdout).contains("owner_runtime"));
     // Only the shared dependency comes from the test account. All mutable
     // Chrome and install state lives in this temporary home.
     let data = dir.join(".local/share");
@@ -48,11 +64,6 @@ fn private_chrome_host_lifecycle() {
     let runtime = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
         .join(".local/share/keebzy-runtime");
     std::os::unix::fs::symlink(runtime, data.join("keebzy-runtime")).unwrap();
-    run(false, &["install", "browser"]);
-    assert_eq!(fs::read_link(&host).unwrap(), root.join("host.json"));
-    for path in [&root, &root.join("state"), &exe] {
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    }
     run(true, &["verify"]);
     fs::remove_file(&host).unwrap();
     run(false, &["upgrade"]);
