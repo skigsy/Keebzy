@@ -14,14 +14,12 @@ function Assert-ReleaseFile([string]$Folder,[string]$Name,[string]$Expected) {
     $path=Join-Path $Folder $Name
     if((Get-FileHash -LiteralPath $path).Hash -ne $Expected){throw "Shared file mismatch $Name"}
 }
-$required=@('KeebzyMode.exe','keebzy-owner.ps1','stage-managed.ps1','test-release.ps1','keebzy.exe','KeebzySetup.exe','LICENSE','README.md','docs/reference.md','docs/porting.md','docs/trials.md','Inter-OFL.txt',
-    'managed/T3PresenceOverlay.exe','managed/T3CuaDesktop.exe','managed/cua-pointer.mjs','managed/desk.mjs','managed/driver.mjs',
-    'managed/handoff.mjs','managed/profile.mjs','managed/route.mjs','managed/verified.mjs')
+$required=@('test-release.ps1','keebzy.exe','LICENSE','README.md','INSTALL.md','install.ps1','install.sh','docs/reference.md','docs/porting.md','docs/trials.md','Inter-OFL.txt')
 if ($m.ContainsKey('agentSetup')) {
-    if ($m.agentSetup -notin 1,2) { throw 'Unknown agent setup layout' }
-    if ($m.agentSetup -eq 2) { $required += 'docs/unix.md' }
-    $required += @('AGENTS.md','scripts/agent-setup.ps1','scripts/terminal.ps1','assets/fonts/OFL.txt',
-        'docs/setup.md','docs/architecture.md','docs/verification.md','docs/owner-signing.md','docs/adr/0001-architecture.md',
+    if ($m.agentSetup -notin 1,2,3) { throw 'Unknown agent setup layout' }
+    if ($m.agentSetup -ge 2) { $required += 'docs/unix.md' }
+    $required += @('AGENTS.md','assets/fonts/OFL.txt',
+        'docs/setup.md','docs/architecture.md','docs/verification.md','docs/adr/0001-architecture.md',
         'docs/media/keebzy-wordmark.png','docs/media/connections.png','docs/media/desk.png','docs/media/agent-colors.png')
 }
 $extension=@('approve.html','approve.js','idle.png','inter-OFL.txt','inter.woff2','keebzy-wordmark.png','keebzy-wordmark.svg','manifest.json','owner.css','paused.png','popup.html','popup.js','review.png','solid.png','worker.js')
@@ -32,7 +30,7 @@ foreach($hash in @($m.cargoLock)+@($m.files.Values)+@($m.extension.Values)){
     if($hash -notmatch '^[A-F0-9]{64}$'){throw 'Invalid release digest'}
 }
 foreach($name in $m.files.Keys){Assert-ReleaseFile $base $name $m.files[$name]}
-if(!$m.files['keebzy.exe'] -or $m.files['keebzy.exe'] -ne $m.files['KeebzySetup.exe'] -or !$m.extension['worker.js'] -or !$m.extension['solid.png']){throw 'Missing shared payload'}
+if(!$m.files['keebzy.exe'] -or !$m.extension['worker.js'] -or !$m.extension['solid.png']){throw 'Missing shared payload'}
 $seen=@(Get-ChildItem -File -Force -LiteralPath $base -Recurse |ForEach-Object {[IO.Path]::GetRelativePath($base,$_.FullName).Replace('\','/')})
 if(Compare-Object (@($m.files.Keys)+'manifest.json') $seen){throw 'Unexpected distribution contents'}
 if($Root){

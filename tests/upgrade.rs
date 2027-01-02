@@ -65,9 +65,11 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     };
     let done = json({
         let mut cmd = cli();
-        cmd.args(["install", "browser", "--profile", "managed", "--root"])
-            .arg(&root)
-            .args(["--host-name", &host, "--json"]);
+        cmd.args(["install", "browser", "--root"]).arg(&root).args([
+            "--host-name",
+            &host,
+            "--json",
+        ]);
         cmd
     });
     assert_eq!(done["installed"], true);
@@ -88,14 +90,11 @@ fn upgrade_preserves_state_and_repairs_configuration() {
 
     let upgraded = json({
         let mut cmd = Command::new(root.join(format!("keebzy{}", std::env::consts::EXE_SUFFIX)));
-        cmd.args(["upgrade", "--root"])
-            .arg(&root)
-            .args(["--yield-to", "muse", "--json"]);
+        cmd.args(["upgrade", "--root"]).arg(&root).arg("--json");
         cmd
     });
     assert_eq!(upgraded["upgraded"], true);
     assert_eq!(upgraded["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(upgraded["yield_to"], "muse");
     assert_eq!(
         fs::read_to_string(root.join("state/pairing.json")).unwrap(),
         pairing
@@ -110,8 +109,6 @@ fn upgrade_preserves_state_and_repairs_configuration() {
     );
     let config: Value =
         serde_json::from_slice(&fs::read(root.join("keebzy.json")).unwrap()).unwrap();
-    assert_eq!(config["yield_to"], "muse");
-    assert_eq!(config["profile"], "managed");
     let extension: Value =
         serde_json::from_slice(&fs::read(root.join("extension/config.json")).unwrap()).unwrap();
     assert_eq!(
@@ -123,7 +120,6 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         serde_json::from_slice(&fs::read(root.join("receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt_before["host"], receipt_after["host"]);
     assert!(receipt_after["files"].as_array().unwrap().len() > 6);
-    // The staged executable is moved into place after this process exits.
     let staged = |root: &Path| -> Vec<_> {
         fs::read_dir(root)
             .unwrap()
@@ -140,26 +136,11 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         staged(&root).is_empty(),
         "staged executable was not moved into place"
     );
-    // Explicit Muse mode requires a readable log, even when no session is active.
-    // Exercise both states without consulting the developer's installed apps.
-    let local = dir.join("local-app-data");
-    let verify = || {
+    let verified = json({
         let mut cmd = Command::new(root.join(format!("keebzy{}", std::env::consts::EXE_SUFFIX)));
-        cmd.env("LOCALAPPDATA", &local)
-            .args(["verify", "--root"])
-            .arg(&root)
-            .arg("--json");
+        cmd.args(["verify", "--root"]).arg(&root).arg("--json");
         cmd
-    };
-    let missing = verify().output().unwrap();
-    assert!(!missing.status.success());
-    let report: Value = serde_json::from_slice(&missing.stdout).unwrap();
-    assert_eq!(report["status"]["peer"], "peer_unavailable");
-
-    let logs = local.join("Packages/Facebook.Muse_8xx8rvfyw5nnt/LocalState/logs");
-    fs::create_dir_all(&logs).unwrap();
-    fs::write(logs.join("debug.jsonl"), b"").unwrap();
-    let verified = json(verify());
+    });
     assert_eq!(verified["status"]["browser_connected"], false);
     assert_eq!(
         verified["checks"]
@@ -171,15 +152,6 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         true
     );
 
-    let off = json({
-        let mut cmd = cli();
-        cmd.args(["config", "set", "yield-to", "off", "--root"])
-            .arg(&root)
-            .arg("--json");
-        cmd
-    });
-    assert_eq!(off["updated"], true);
-    assert_eq!(off["value"], "off");
     let protected = json({
         let mut cmd = cli();
         cmd.args([
@@ -226,7 +198,6 @@ fn upgrade_preserves_state_and_repairs_configuration() {
         cmd.args(["config", "--root"]).arg(&root).arg("--json");
         cmd
     });
-    assert_eq!(shown["yield_to"], "off");
     assert_eq!(
         shown["protected_apps"],
         serde_json::json!(["1password", "bitwarden"])
@@ -277,128 +248,35 @@ fn upgrade_preserves_state_and_repairs_configuration() {
 }
 
 #[test]
-fn client_adapters_back_up_and_reverse_their_edits() {
-    let dir = work("clients");
+fn idempotent_install_and_cdp_mode_lifecycle() {
+    let dir = work("cdp-lifecycle");
     let root = dir.join("install");
-    let host = format!("keebzy_test_clients_{}", std::process::id());
-    let _installed = Installed {
-        root: root.clone(),
-        host: host.clone(),
+    let invoke = |args: &[&str]| {
+        let mut cmd = cli();
+        cmd.args(args).arg("--root").arg(&root).arg("--json");
+        json(cmd)
     };
-    json({
-        let mut cmd = cli();
-        cmd.args(["install", "browser", "--root"]).arg(&root).args([
-            "--host-name",
-            &host,
-            "--json",
-        ]);
-        cmd
-    });
-    let config = dir.join("mcp.json");
-    fs::write(
-        &config,
-        "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\"other\": {\"command\": \"x\"}}\n}\n",
-    )
-    .unwrap();
-    let connected = json({
-        let mut cmd = cli();
-        cmd.args(["connect", "cursor", "--config"])
-            .arg(&config)
-            .arg("--root")
-            .arg(&root)
-            .arg("--json");
-        cmd
-    });
-    assert_eq!(connected["connected"], true);
-    assert_eq!(connected["verified"], true);
-    let saved: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(saved["theme"], "dark");
-    assert_eq!(saved["mcpServers"]["other"]["command"], "x");
-    assert_eq!(
-        saved["mcpServers"]["keebzy"]["args"],
-        serde_json::json!(["mcp"])
-    );
-    assert_eq!(
-        saved["mcpServers"]["keebzy"]["command"],
-        root.join(format!("keebzy{}", std::env::consts::EXE_SUFFIX))
-            .display()
-            .to_string()
-    );
-    assert!(dir.join("mcp.json.keebzy.bak").exists());
-    let disconnected = json({
-        let mut cmd = cli();
-        cmd.args(["disconnect", "cursor", "--config"])
-            .arg(&config)
-            .arg("--json");
-        cmd
-    });
-    assert_eq!(disconnected["disconnected"], true);
-    let restored: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert!(restored["mcpServers"].get("keebzy").is_none());
-    assert_eq!(restored["mcpServers"]["other"]["command"], "x");
+    // Default mode (both) with Direct Raw CDP requires zero Chrome extension files or registry.
+    let first = invoke(&["install", "--browser", "cdp"]);
+    assert_eq!(first["installed"], true);
+    assert_eq!(first["mode"], "both");
+    assert_eq!(first["browser_transport"], "cdp");
+    assert!(!root.join("extension").exists());
+    assert!(!root.join("host.json").exists());
+    assert!(first["mcp"]["command"].is_string());
 
-    let vscode = dir.join("vscode-mcp.json");
-    fs::write(&vscode, "{}\n").unwrap();
-    json({
-        let mut cmd = cli();
-        cmd.args(["connect", "vscode", "--config"])
-            .arg(&vscode)
-            .arg("--root")
-            .arg(&root)
-            .arg("--json");
-        cmd
-    });
-    let saved: Value = serde_json::from_slice(&fs::read(&vscode).unwrap()).unwrap();
-    assert_eq!(saved["servers"]["keebzy"]["type"], "stdio");
+    // Re-running install upgrades cleanly in place without error.
+    let again = invoke(&["install", "--browser", "cdp"]);
+    assert_eq!(again["upgraded"], true);
+    assert_eq!(again["mode"], "both");
 
-    let codex = dir.join("config.toml");
-    fs::write(&codex, "model = \"test\"\n").unwrap();
-    json({
-        let mut cmd = cli();
-        cmd.args(["connect", "codex", "--config"])
-            .arg(&codex)
-            .arg("--root")
-            .arg(&root)
-            .arg("--json");
-        cmd
-    });
-    let text = fs::read_to_string(&codex).unwrap();
-    assert!(text.starts_with("model = \"test\""));
-    assert!(text.contains("[mcp_servers.keebzy]"));
-    json({
-        let mut cmd = cli();
-        cmd.args(["disconnect", "codex", "--config"])
-            .arg(&codex)
-            .arg("--json");
-        cmd
-    });
-    assert_eq!(fs::read_to_string(&codex).unwrap(), "model = \"test\"\n");
+    let doc = invoke(&["doctor"]);
+    assert_eq!(doc["ok"], true, "{doc}");
+    assert_eq!(doc["status"]["browser_transport"], "cdp");
 
-    let home = dir.join("home");
-    fs::create_dir_all(home.join(".claude")).unwrap();
-    let settings = home.join(".claude/settings.json");
-    fs::write(&settings, "{\"permissions\":{\"allow\":[\"Read\"]}}\n").unwrap();
-    let claude_config = dir.join("claude.json");
-    fs::write(&claude_config, "{}\n").unwrap();
-    let result = json({
-        let mut cmd = cli();
-        cmd.args(["connect", "claude-code", "--config"])
-            .arg(&claude_config)
-            .arg("--root")
-            .arg(&root)
-            .arg("--allow")
-            .arg("--json");
-        cmd.env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("APPDATA", &home);
-        cmd
-    });
-    assert_eq!(result["permissions"]["allowed"], true);
-    let settings: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
-    assert_eq!(
-        settings["permissions"]["allow"],
-        serde_json::json!(["Read", "mcp__keebzy"])
-    );
+    let removed = invoke(&["remove"]);
+    assert_eq!(removed["removed"], true);
+    assert!(!root.exists());
 }
 
 #[cfg(windows)]

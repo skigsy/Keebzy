@@ -32,7 +32,6 @@ try {
     & "$PSScriptRoot/test-release.ps1" -Distribution "$dest/unpacked" -ExpectedManifest $manifest
     $exe = "$dest/unpacked/keebzy.exe"
     $digest = (Get-FileHash $exe).Hash
-    & ./tests/terminal.ps1 -Work "$dest/terminal"
     node tests/e2e/browser-windows.mjs $exe "$dest/browser"
     $receipt = Get-Content "$dest/browser/e2e-receipt.json" -Raw | ConvertFrom-Json
     if ($receipt.failed -or !$receipt.passed.Count -or $receipt.installLeft -ne $false -or $receipt.registrationLeft -ne $false) {
@@ -47,7 +46,7 @@ try {
         archiveSha256 = (Get-FileHash $zip).Hash
         manifestSha256 = $manifest
         setupSha256 = $digest
-        setupSignature = (Get-AuthenticodeSignature "$dest/unpacked/KeebzySetup.exe").Status.ToString()
+        setupSignature = (Get-AuthenticodeSignature "$dest/unpacked/keebzy.exe").Status.ToString()
         checks = @($receipt.passed.name)
         fixtureRemoved = $true
         interactiveDesktop = 'Not tested'

@@ -45,13 +45,11 @@ try {
     $docs = Join-Path $Output 'docs'
     New-Item -ItemType Directory -Force $docs | Out-Null
     Copy-Item -LiteralPath $artifacts.executable -Destination "$Output/keebzy.exe"
-    Copy-Item -LiteralPath "$Output/keebzy.exe" -Destination "$Output/KeebzySetup.exe"
-    Copy-Item AGENTS.md, LICENSE, scripts/stage-managed.ps1, scripts/test-release.ps1, scripts/keebzy-owner.ps1 -Destination $Output
-    # Keep the guides and agent entry points usable offline without bundling either film.
-    foreach ($folder in 'scripts','docs/media','docs/adr','assets/fonts') {
+    Copy-Item AGENTS.md, LICENSE, INSTALL.md, install.ps1, install.sh, scripts/test-release.ps1 -Destination $Output
+    # Keep the guides usable offline without bundling either film.
+    foreach ($folder in 'docs/media','docs/adr','assets/fonts') {
         New-Item -ItemType Directory -Path (Join-Path $Output $folder) | Out-Null
     }
-    Copy-Item scripts/agent-setup.ps1,scripts/terminal.ps1 -Destination "$Output/scripts"
     Copy-Item docs/*.md -Destination $docs
     Copy-Item docs/adr/0001-architecture.md -Destination "$docs/adr"
     Copy-Item docs/media/keebzy-wordmark.png,docs/media/connections.png,docs/media/desk.png,docs/media/agent-colors.png -Destination "$docs/media"
@@ -61,8 +59,6 @@ try {
     Set-Content -LiteralPath (Join-Path $Output 'README.md') -Value $readme -NoNewline -Encoding utf8NoBOM
     Copy-Item assets/fonts/OFL.txt -Destination "$Output/Inter-OFL.txt"
     $dest = (Resolve-Path -LiteralPath $Output).ProviderPath
-    & "$PSScriptRoot/build-controller.ps1" -Output (Join-Path $dest 'managed')
-    Move-Item -LiteralPath "$dest/managed/KeebzyMode.exe" -Destination "$dest/KeebzyMode.exe"
     $files = [ordered]@{}
     Get-ChildItem $dest -File -Recurse | Sort-Object FullName | ForEach-Object {
         $files[[IO.Path]::GetRelativePath($dest,$_.FullName).Replace('\','/')] = (Get-FileHash -LiteralPath $_.FullName).Hash
@@ -71,7 +67,7 @@ try {
     Get-ChildItem extension -File | Sort-Object Name | ForEach-Object {
         $browser[$_.Name] = (Get-FileHash -LiteralPath $_.FullName).Hash
     }
-    [ordered]@{ version=$pkg.version; agentSetup=2; files=$files; extension=$browser; cargoLock=(Get-FileHash Cargo.lock).Hash } |
+    [ordered]@{ version=$pkg.version; agentSetup=3; files=$files; extension=$browser; cargoLock=(Get-FileHash Cargo.lock).Hash } |
         ConvertTo-Json -Depth 5 | Set-Content "$Output/manifest.json" -Encoding utf8NoBOM
     & "$PSScriptRoot/test-release.ps1" -Distribution $dest
     Write-Host "Staged release files in $dest"

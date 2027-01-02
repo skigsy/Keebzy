@@ -188,7 +188,7 @@ sealed class Overlay : PresenceWindow {
         try{
             var cfg=json.Deserialize<Map>(Read(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"keebzy.json")));
             string scope=Str(cfg,"mode");
-            installation=(scope=="both"?"Chrome + Windows":scope=="desktop"?"Windows":"Chrome")+"  ·  Controller detection  "+Str(cfg,"yield_to");
+            installation=(scope=="both"?"Chrome + Windows":scope=="desktop"?"Windows":"Chrome");
         }catch{}
         queue.Label=r=>{var a=shown.FirstOrDefault(x=>x.session==r.modeKey);return a==null?r.client:a.label;};
         queue.Accent=r=>{var a=shown.FirstOrDefault(x=>x.session==r.modeKey);return a==null?Gold:a.ink;};

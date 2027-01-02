@@ -24,7 +24,6 @@ const BROWSER_TOOLS: &[&str] = &[
     "scroll",
     "go_back",
     "reload_page",
-    "take_screenshot",
     "screenshot",
     "press_key",
     "resume_control",
@@ -133,7 +132,6 @@ fn clients_can_distinguish_observations_from_changes() {
                 | "list_windows"
                 | "get_window_state"
                 | "screenshot"
-                | "take_screenshot"
         );
         assert_eq!(tool["annotations"]["readOnlyHint"], read, "{name}");
     }
@@ -270,7 +268,11 @@ fn tool_arguments_are_validated_before_any_dispatch() {
             json!({"pageId": 1, "direction": "sideways"}),
             "allowed values",
         ),
-        ("press_key", json!({"key": "Enter"}), "pageId is required"),
+        (
+            "press_key",
+            json!({"key": "Enter"}),
+            "pass either pageId or window",
+        ),
         (
             "fill_form",
             json!({"pageId": 1, "fields": []}),

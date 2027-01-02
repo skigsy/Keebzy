@@ -9,40 +9,45 @@
 
 # Switch AI apps. Keep the same controls.
 
-**Use your local AI agents in Chrome and desktop apps on Windows, macOS and Linux.** Connect Claude Code, Codex, Cursor or VS Code to the same local MCP server. You choose the sites, review actions and can stop every connected agent.
+**Use your local AI agents in Chrome and desktop apps on Windows, macOS and Linux.** Connect Claude Code, Codex, Cursor, VS Code or any MCP client to one local binary. Choose your sites, review sensitive actions and stop every connected agent with one click or `Esc`.
+
+## Get started in one chat
+
+Copy this into your AI app of choice (Claude Code, Codex, Cursor, VS Code or any assistant that can run commands):
+
+> Install https://github.com/skigsy/Keebzy for me, set up Chrome and desktop control, and connect the AI apps I want to use with it. Walk me through it in plain English with zero jargon by default, ask only what you need, and finish everything in this chat.
+
+Your assistant installs Keebzy, sets up Chrome (via the paired extension or zero-extension Direct CDP) and desktop control, wires up the AI apps you name, and verifies a live check before finishing.
+
+Prefer manual commands or direct downloads? See [INSTALL.md](INSTALL.md).
 
 | Platform | Chrome | Desktop | Setup |
 | --- | --- | --- | --- |
-| Windows x64 | Paired profile | Windows UI Automation | [Windows download 0.5.24](docs/setup.md#requirements) |
-| macOS · Apple silicon and Intel | Paired profile | Experimental Accessibility controls and window capture | [Source preview](docs/unix.md) |
-| Linux x64 | Paired profile | X11 with AT-SPI. Wayland desktop control is unavailable. | [Source preview](docs/unix.md) |
+| Windows x64 | Paired extension or Direct CDP | Parallel Windows UI Automation | [INSTALL.md](INSTALL.md) (Windows download `0.6.0`) |
+| macOS · Apple silicon and Intel | Paired extension or Direct CDP | Experimental Accessibility controls and window capture | [INSTALL.md](INSTALL.md) · [Unix notes](docs/unix.md) |
+| Linux x64 | Paired extension or Direct CDP | X11 with AT-SPI (Wayland desktop control unavailable) | [INSTALL.md](INSTALL.md) · [Unix notes](docs/unix.md) |
 
-Mac and Linux builds use the [active window](docs/unix.md#desktop-scope) for individual button and text actions. Mac requires Accessibility and separate screen recording consent. See [what the platform tests cover](docs/verification.md#macos-and-linux) before enabling input. The video shows Windows.
+Chrome 116+ (extension) or Chrome 144+ (Direct CDP) · Local MCP · [Platform tests and limits](docs/verification.md)
+
+macOS and Linux desktop control acts on the active window (macOS also requires Accessibility and Screen Recording consent); the video shows Windows.
 
 <a id="install-on-windows"></a>
 <a id="install-in-one-prompt"></a>
-
-**[Tell your agent](docs/setup.md)**
-
-> Set up https://github.com/skigsy/Keebzy for me. Verify it works in this chat and use it for browser and desktop tasks.
-
-Chrome 116+ for browser control · Local MCP · [Platform tests and limits](docs/verification.md)
-
 <a id="features"></a>
 <a id="compare"></a>
 
 | Feature | What it does |
 | :--- | :--- |
 | **Use the AI you prefer** | |
-| [Switch agents freely](docs/setup.md#connect-another-agent) | Connect another agent to the same installation and paired Chrome profile. |
-| [Work across Chrome and desktop apps](docs/architecture.md#switch-between-chrome-and-windows) | Move between tabs and desktop apps in one task. Return to the same tab when you’re done. |
+| [Switch agents freely](INSTALL.md#step-3--connect-their-ai-apps-in-this-same-chat) | Connect another agent to the same installation and browser session. |
+| [Work across Chrome and desktop apps](docs/architecture.md#switch-between-chrome-and-windows) | Move seamlessly between Chrome tabs and Windows apps in one task with no route handoffs. |
 | **Work faster** | |
-| [Fill a form in one call](docs/reference.md#browser-tools) | Set up to 30 fields, press a button and get the updated form back in a single request. |
-| [Check results as you go](docs/reference.md#verified-actions) | Keebzy waits for the right control and checks the result locally, saving trips back to the model. |
+| [Run agents in parallel](docs/architecture.md#share-a-browser) | Agents work across separate Chrome tabs and separate Windows apps simultaneously without stealing focus. |
+| [Fill a form in one call](docs/reference.md#browser-tools) | Set up to 30 fields, submit and get the updated page back in a single request. |
+| [Check results as you go](docs/reference.md#verified-actions) | Keebzy waits for the right control and verifies the result locally, saving trips back to the model. |
 | **Stay in control** | |
-| [Keep agents on separate tabs](docs/architecture.md#share-a-browser) | One agent can work while another waits for approval. Keebzy blocks conflicting clicks on the same tab. |
-| [Choose how much to delegate](docs/reference.md#choose-how-agents-work) | Limit agents to reading, review sensitive actions or let authorized work proceed automatically. |
-| [Stop actions across apps](docs/reference.md#while-it-works) | One Stop blocks new Keebzy actions. An action already sent may finish. |
+| [Choose how much to delegate](docs/reference.md#choose-how-agents-work) | Passenger (read-only), Copilot (review sensitive actions) or Autopilot (authorized work runs automatically). |
+| [Stop actions across apps](docs/reference.md#while-it-works) | One Stop or `Esc` blocks new Keebzy actions across browser and desktop. An action already sent may finish. |
 
 <a id="windows-apps"></a>
 <a id="running-several-agents"></a>

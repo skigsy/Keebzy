@@ -3,7 +3,7 @@ use crate::state::{self, Root};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Stdio},
     sync::{
@@ -249,8 +249,6 @@ fn cursor_title(root: &Root, key: &Value) -> String {
 }
 
 pub struct Desktop {
-    monitor: crate::peer::Monitor,
-    observed_revision: Option<u64>,
     protected: Value,
     proc: Child,
     replies: mpsc::Receiver<Value>,
@@ -266,7 +264,6 @@ impl Drop for Desktop {
 impl Desktop {
     pub fn start(root: &Root) -> Result<Self, String> {
         let config = root.config().map_err(|_| "desktop_unavailable")?;
-        let monitor = crate::peer::Monitor::new(&config);
         if !verified(root) {
             return Err("desktop_unavailable: verify the native adapter. Nothing sent.".into());
         }
@@ -303,8 +300,6 @@ impl Desktop {
         Ok(Self {
             proc,
             replies,
-            monitor,
-            observed_revision: None,
             protected: config["protected_apps"].clone(),
         })
     }
@@ -324,24 +319,10 @@ impl Desktop {
         if cancel.load(Ordering::Acquire) {
             return Err("request_cancelled".into());
         }
-        let blocked = self.monitor.check();
-        let revision = self.monitor.revision;
         let input = matches!(
             name,
             "desktop_action" | "desktop_fill" | "focus_window" | "press_key" | "clipboard_write"
         );
-        if self.monitor.enabled() && input {
-            // Preflight refused before sending anything. Preserve the helper's
-            // current window tokens for a fresh control observation.
-            if let Some(reason) = blocked {
-                return Ok(json!({"error":crate::peer::message(reason)}));
-            }
-            if self.observed_revision != Some(revision) {
-                return Ok(
-                    json!({"error":"observe_windows_first: Get a fresh window state before acting."}),
-                );
-            }
-        }
         // Serialize Unix reviews and native writes across MCP processes.
         #[cfg(unix)]
         let _turn = if input {
@@ -358,9 +339,21 @@ impl Desktop {
         } else {
             None
         };
-        let request = json!({"mode":policy["mode"],"modeKey":policy["modeKey"],"modeIntegration":policy["modeIntegration"],"modeRevision":policy["modeRevision"],"modeSource":policy["modeSource"],"client":client,"op":name,"args":args,"epoch":epoch,
-            "title":cursor_title(root,&policy["modeKey"]),"color":crate::colors::effective_color(root,client),
-            "check_peer":cfg!(unix)||self.monitor.enabled(),"protected":self.protected});
+        let request = json!({
+            "mode": policy["mode"],
+            "modeKey": policy["modeKey"],
+            "modeIntegration": policy["modeIntegration"],
+            "modeRevision": policy["modeRevision"],
+            "modeSource": policy["modeSource"],
+            "client": client,
+            "op": name,
+            "args": args,
+            "epoch": epoch,
+            "title": cursor_title(root, &policy["modeKey"]),
+            "color": crate::colors::effective_color(root, client),
+            "check_peer": cfg!(unix),
+            "protected": self.protected
+        });
         let uncertain = if input {
             "desktop_interrupted: check the window. An action may have happened. Never replay it."
         } else {
@@ -404,43 +397,19 @@ impl Desktop {
                 Ok(value) if value["reviewPending"] == true && policy["mode"] == "copilot" => {
                     deadline = Instant::now() + budget;
                 }
+                #[cfg(unix)]
                 Ok(value) if value["check_peer"] == true && input => {
-                    // The helper is waiting before dispatch. Dropping it on
-                    // refusal discards the review and its observation tokens.
-                    if cfg!(unix)
-                        && (!visible(root)
-                            || root
-                                .config()
-                                .ok()
-                                .is_none_or(|cfg| cfg["protected_apps"] != self.protected))
+                    use std::io::Write;
+                    if !visible(root)
+                        || root
+                            .config()
+                            .ok()
+                            .is_none_or(|cfg| cfg["protected_apps"] != self.protected)
                     {
                         return Err("controller_changed: observe again".into());
                     }
-                    if let Some(reason) = self.monitor.check() {
-                        return Err(crate::peer::message(reason));
-                    }
-                    if revision != self.monitor.revision {
-                        return Err(
-                            "observe_windows_first: Controller status changed during review."
-                                .into(),
-                        );
-                    }
                     writeln!(self.proc.stdin.as_mut().unwrap(), "continue")
                         .map_err(|_| uncertain)?;
-                }
-                Ok(value) if name == "get_window_state" && value.get("error").is_none() => {
-                    // A failed read minted no controls. Let the helper explain
-                    // stale windows itself unless the peer actually changed.
-                    self.observed_revision = blocked.is_none().then_some(revision);
-                    return Ok(value);
-                }
-                // Input that returns the window afterwards also observed it.
-                Ok(value) if value.get("after").is_some_and(Value::is_object) => {
-                    self.observed_revision = (blocked.is_none()
-                        && self.monitor.check().is_none()
-                        && self.monitor.revision == revision)
-                        .then_some(revision);
-                    return Ok(value);
                 }
                 Ok(value) => return Ok(value),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,

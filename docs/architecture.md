@@ -16,7 +16,7 @@ In both cases, Keebzy exposes only the tools for the chosen setup. The app still
 
 The Chrome extension works in the profile you pair. It reads the controls on permitted pages. On macOS and Linux the [Unix companion](unix.md#desktop-scope) uses Accessibility or AT-SPI and an on-screen Stop button. On Windows the desktop helper uses UI Automation to find controls by name and role in accessible windows. Elevated windows and protected apps stay out of reach.
 
-With both routes enabled, an agent can switch by reading the other surface. Its tabs stay open. A fresh read makes sure the next action targets the current page or window. Windows input takes turns on the shared desktop.
+With both routes enabled, an agent can work across Chrome and desktop windows seamlessly in the same session without switching modes or losing observations. Background Windows UI Automation runs in parallel across separate windows while foreground mouse and keyboard input stay serialized.
 
 ## Share a browser
 

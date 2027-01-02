@@ -35,24 +35,6 @@ jobs:
       - name: Rebuild from the same commit in a fresh directory
         run: ./scripts/test-rebuild.ps1 -Trial "$env:RUNNER_TEMP/trial"
         shell: pwsh
-      - name: Verify pinned Windows agent setup with disposable settings
-        shell: pwsh
-        run: |
-          $package = "$env:RUNNER_TEMP/keebzy.exe"
-          Invoke-WebRequest https://github.com/skigsy/Keebzy/releases/download/v0.5.24/keebzy.exe -OutFile $package
-          $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-          if ($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or ![Environment]::UserInteractive) {
-            try {
-              ./scripts/agent-setup.ps1 -Root "$env:RUNNER_TEMP/denied" -Package $package -Mode desktop -Apply
-              throw "Expected refusal"
-            } catch {
-              if ($_.Exception.Message -ne 'Use a non-elevated interactive Windows session.') { throw }
-              if (Test-Path "$env:RUNNER_TEMP/denied") { throw "Unexpected installation" }
-              Write-Host "Elevated or noninteractive agent setup refused. Full setup needs a standard desktop."
-            }
-          } else {
-            ./tests/agent-setup.ps1 -Work "$env:RUNNER_TEMP/setup" -Package $package
-          }
       - name: Combined Chrome and Windows routes
         shell: pwsh
         run: node tests/e2e/browser-windows.mjs "$env:RUNNER_TEMP/trial/unpacked/keebzy.exe" "$env:RUNNER_TEMP/combined" both
@@ -67,6 +49,9 @@ jobs:
             $arguments = @('--expect-elevated')
           }
           node tests/e2e/desktop-windows.mjs target/debug/keebzy.exe "$env:RUNNER_TEMP/desktop" @arguments
+          if (!$user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            node tests/e2e/parallel-windows.mjs target/debug/keebzy.exe "$env:RUNNER_TEMP/parallel"
+          }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: verification-${{ github.sha }}

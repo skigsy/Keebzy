@@ -117,6 +117,7 @@ class Owner : Form {
     string session,integration,client,testDecision;
     bool input;
     ModePolicy policy;
+    internal string Mode {get{return policy!=null?policy.mode:"passenger";}}
     string grant="",grantId="";
     long grantEpoch;
     void KeepFrame(){
@@ -214,7 +215,7 @@ class Owner : Form {
         Guard(epoch);
     }
     public bool Review(string what,long epoch,System.Windows.Rect bounds,IntPtr window,Action checkWindow,bool consequential,string binding=null){
-        CheckPeer();checkWindow();Check(epoch);
+        checkWindow();Check(epoch);
         Invoke((Action)(()=>marker.PointAt(bounds,window)));
         string scope=window.ToInt64().ToString()+"|"+binding+"|"+what;
         bool repeatable=!String.IsNullOrEmpty(binding);
@@ -232,7 +233,7 @@ class Owner : Form {
         try{
             Overlay.Write(path,json.Serialize(review));
             for(;;){
-                Check(epoch);checkWindow();CheckPeer();
+                Check(epoch);checkWindow();
                 long now=clock.ElapsedMilliseconds;
                 if(now>=notify){Console.WriteLine("{\"reviewPending\":true}");notify=now+3000;}
                 string choice=File.Exists(answer)?Overlay.Read(answer):null;
@@ -259,14 +260,6 @@ class Owner : Form {
         }));}catch{}
     }
     readonly BlockingCollection<string> lines=new BlockingCollection<string>(2);
-    bool monitorPeer;
-    // Only the worker thread reads the parent's replies. No new IPC endpoint.
-    public void CheckPeer(){
-        if(!monitorPeer)return;
-        Console.WriteLine("{\"check_peer\":true}");
-        string answer;
-        if(!lines.TryTake(out answer,3000)||answer!="continue")Environment.Exit(4);
-    }
     void Worker(){
         var json=new JavaScriptSerializer();
         var driver=new DesktopDriver(this);
@@ -274,7 +267,6 @@ class Owner : Form {
             object result;
             try{
                 var q=json.Deserialize<Map>(line);
-                monitorPeer=q.ContainsKey("check_peer")&&(bool)q["check_peer"];
                 driver.SetProtected(q.ContainsKey("protected")?q["protected"]:null);
                 var epoch=Convert.ToInt64(q["epoch"]);Guard(epoch);
                 string op=(string)q["op"];
@@ -305,10 +297,6 @@ class Owner : Form {
     [STAThread] static void Main(string[] args){
         try{SetProcessDpiAwarenessContext(new IntPtr(-4));}catch{try{SetProcessDPIAware();}catch{}}
         Application.EnableVisualStyles();
-        if(args.Length==3&&args[0]=="--setup"){
-            float scale;using(var g=Graphics.FromHwnd(IntPtr.Zero))scale=g.DpiX/96f;
-            SetupWizard.Run(args[1],args[2],scale);return;
-        }
         if(args.Length==2&&args[0]=="--overlay"){Overlay.Run(args[1]);return;}
         string testMode=null;
 #if KEEBZY_FIXTURE
@@ -454,6 +442,7 @@ sealed class DesktopDriver {
     [DllImport("user32.dll")]static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")]static extern int GetWindowLong(IntPtr window,int index);
     [DllImport("user32.dll")]static extern IntPtr SendMessageTimeout(IntPtr window,uint message,IntPtr wParam,IntPtr lParam,uint flags,uint timeout,out IntPtr result);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern IntPtr SendMessageTimeout(IntPtr window,uint message,IntPtr wParam,string lParam,uint flags,uint timeout,out IntPtr result);
     [DllImport("user32.dll")]static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr window,int command);
     [DllImport("user32.dll")]static extern bool SetForegroundWindow(IntPtr window);
@@ -523,10 +512,34 @@ sealed class DesktopDriver {
         if(Protection.builtinProtected.Contains(lower))return true;
         return Protection.passwordApps.Contains(lower)||(configuredProtected!=null&&configuredProtected.Contains(lower));
     }
-    // One conservative invalidation barrier per installation. Even if a UIA
-    // provider reuses an element ID, a competing write retires this observation.
-    static readonly string barrier=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state","desktop-generation");
-    static string Generation(){return File.Exists(barrier)?File.ReadAllText(barrier):"";}
+    // Per-window invalidation barriers and mutexes allow background UIA on
+    // separate windows to run in parallel, while writes to the same window
+    // serialize and invalidate stale observations for that window only.
+    static readonly string genDir=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state","gen");
+    static string WindowMutexName(IntPtr handle){return @"Local\Keebzy.Win."+handle.ToInt64().ToString("x");}
+    static string BarrierPath(IntPtr handle){return Path.Combine(genDir,"w-"+handle.ToInt64().ToString("x"));}
+    static string Generation(IntPtr handle){
+        string path=BarrierPath(handle);
+        for(int i=0;i<3;i++){
+            try{
+                if(!File.Exists(path))return "";
+                using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                using(var reader=new StreamReader(stream))return reader.ReadToEnd();
+            }catch(IOException){Thread.Sleep(5);}
+        }
+        return "";
+    }
+    static void BumpGeneration(IntPtr handle){
+        Directory.CreateDirectory(genDir);
+        Overlay.Write(BarrierPath(handle),Token());
+        try{
+            var files=Directory.GetFiles(genDir,"w-*");
+            if(files.Length>64){
+                foreach(var old in files.OrderBy(f=>File.GetLastWriteTimeUtc(f)).Take(files.Length-32))
+                    try{File.Delete(old);}catch{}
+            }
+        }catch{}
+    }
     long version;
     static string Token(){return Guid.NewGuid().ToString("N");}
     internal const string WindowChanged="window_changed: call list_windows and observe the intended window again. No input sent.";
@@ -611,9 +624,9 @@ sealed class DesktopDriver {
         if(w.denied!=null)throw new Exception(w.denied);
         return w;
     }
-    Observation CurrentObservation(string key){
+    Observation CurrentObservation(string key,Window win){
         Observation obs;
-        if(!observations.TryGetValue(key,out obs)||obs.generation!=Generation()||DateTime.UtcNow.Ticks-obs.observed>TimeSpan.TicksPerMinute)
+        if(!observations.TryGetValue(key,out obs)||obs.generation!=Generation(win.handle)||DateTime.UtcNow.Ticks-obs.observed>TimeSpan.TicksPerMinute)
             throw new Exception("stale_element");
         return obs;
     }
@@ -685,12 +698,14 @@ sealed class DesktopDriver {
             using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
                 try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
                 try{
-                    string generation=Generation();
-                    if(!observations.Values.Any(o=>o.generation==generation&&DateTime.UtcNow.Ticks-o.observed<=TimeSpan.TicksPerMinute))
-                        throw new Exception("observe_windows_first");
-                    owner.CheckPeer();
+                    bool fresh=observations.Any(pair=>{
+                        Window observedWin;
+                        return windows.TryGetValue(pair.Key,out observedWin)&&
+                            pair.Value.generation==Generation(observedWin.handle)&&
+                            DateTime.UtcNow.Ticks-pair.Value.observed<=TimeSpan.TicksPerMinute;
+                    });
+                    if(!fresh)throw new Exception("observe_windows_first");
                     owner.Check(epoch);
-                    File.WriteAllText(barrier,Token());
                     observations.Clear();
                     owner.Check(epoch);
 #if KEEBZY_FIXTURE
@@ -729,14 +744,19 @@ sealed class DesktopDriver {
             using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
                 try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
                 try{
-                    Validate(key);owner.CheckPeer();owner.Check(epoch);
-                    File.WriteAllText(barrier,Token());observations.Clear();
-                    if(IsIconic(win.handle)){owner.Check(epoch);ShowWindow(win.handle,9);}
-                    Validate(key);owner.CheckPeer();owner.Check(epoch);
-                    SetForegroundWindow(win.handle);
-                    System.Threading.Thread.Sleep(40);
-                    Validate(key);owner.CheckPeer();owner.Check(epoch);
-                    return new {window=key,app=win.app,title=win.title,foreground=GetForegroundWindow()==win.handle};
+                    using(var winGate=new Mutex(false,WindowMutexName(win.handle))){
+                        try{if(!winGate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
+                        try{
+                            Validate(key);owner.Check(epoch);
+                            BumpGeneration(win.handle);observations.Remove(key);
+                            if(IsIconic(win.handle)){owner.Check(epoch);ShowWindow(win.handle,9);}
+                            Validate(key);owner.Check(epoch);
+                            SetForegroundWindow(win.handle);
+                            System.Threading.Thread.Sleep(40);
+                            Validate(key);owner.Check(epoch);
+                            return new {window=key,app=win.app,title=win.title,foreground=GetForegroundWindow()==win.handle};
+                        }finally{winGate.ReleaseMutex();}
+                    }
                 }finally{gate.ReleaseMutex();}
             }
         }
@@ -748,7 +768,7 @@ sealed class DesktopDriver {
             if(width>8000||height>8000)throw new Exception("window_unavailable");
             using(var bmp=new Bitmap(width,height))
             using(var g=Graphics.FromImage(bmp)){
-                var before=Generation();
+                var before=Generation(win.handle);
                 CheckCapture(win);Validate(key);owner.Check(epoch);
                 var dc=g.GetHdc();
                 try{
@@ -763,7 +783,7 @@ sealed class DesktopDriver {
                             if((bmp.GetPixel(x,y).ToArgb()&0xffffff)!=first){painted=true;break;}
                     if(!painted)throw new Exception("window_unavailable");
                     bmp.Save(ms,ImageFormat.Png);
-                    if(before!=Generation())throw new Exception(WindowChanged);
+                    if(before!=Generation(win.handle))throw new Exception(WindowChanged);
                     Validate(key);CheckCapture(win);owner.Check(epoch);
                     return new {window=key,app=win.app,title=win.title,width=width,height=height,image=Convert.ToBase64String(ms.ToArray())};
                 }
@@ -772,7 +792,7 @@ sealed class DesktopDriver {
         if(op=="press_key"){
             string keySpec=Arg(args,"key");
             var keys=ParseKeys(keySpec);
-            var pressObs=CurrentObservation(key);
+            var pressObs=CurrentObservation(key,win);
             if(GetForegroundWindow()!=win.handle)
                 throw new Exception("foreground_required: Bring the window to the foreground with focus_window before sending keys. No input sent.");
             Action keyWindow=()=>{
@@ -785,12 +805,17 @@ sealed class DesktopDriver {
             using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
                 try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
                 try{
-                    if(pressObs.generation!=Generation())throw new Exception("stale_element");
-                    Validate(key);owner.Check(epoch);owner.CheckPeer();keyWindow();
-                    File.WriteAllText(barrier,Token());
-                    owner.Check(epoch);keyWindow();
-                    try{SendKeys(keys);}catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
-                    return Sent(key,epoch,null);
+                    using(var winGate=new Mutex(false,WindowMutexName(win.handle))){
+                        try{if(!winGate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
+                        try{
+                            if(pressObs.generation!=Generation(win.handle))throw new Exception("stale_element");
+                            Validate(key);owner.Check(epoch);keyWindow();
+                            BumpGeneration(win.handle);
+                            owner.Check(epoch);keyWindow();
+                            try{SendKeys(keys);}catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
+                            return Sent(key,epoch,null);
+                        }finally{winGate.ReleaseMutex();}
+                    }
                 }finally{gate.ReleaseMutex();}
             }
         }
@@ -798,7 +823,7 @@ sealed class DesktopDriver {
         if(op!="desktop_action")throw new Exception("unknown_tool");
         string action=Arg(args,"action"),value=Arg(args,"value");
         if(action!="invoke"&&action!="set_value"&&action!="click"&&action!="scroll")throw new Exception("unsupported_action");
-        var obs=CurrentObservation(key);
+        var obs=CurrentObservation(key,win);
         bool rootScroll=action=="scroll"&&Arg(args,"element")==key;
         Target target;
         if(rootScroll){
@@ -815,7 +840,7 @@ sealed class DesktopDriver {
                obs.controls.Values.Count(t=>t.label==name)!=1||
                (absent!=""&&obs.controls.Values.Any(t=>t.label==absent))||
                (action=="invoke"&&target.kind!="Button"))throw new Exception("verified_target_changed");
-            if(action=="invoke"&&!Routine(name))
+            if(action=="invoke"&&owner.Mode!="autopilot"&&!Routine(name))
                 throw new Exception("single_action_required");
         }
         // Only a unique, named export on this exact window and UIA control
@@ -830,21 +855,13 @@ sealed class DesktopDriver {
             if(target.kind!="Edit"||!args.ContainsKey("value")||!(args["value"] is string)||value.Length>2000)throw new Exception("unsupported_field");
         }
         if(action=="scroll"&&value!="up"&&value!="down"&&value!="left"&&value!="right")throw new Exception("unsupported_action");
-        if(obs.generation!=Generation())throw new Exception("stale_element");
+        if(obs.generation!=Generation(win.handle))throw new Exception("stale_element");
         if(!rootScroll)CheckTarget(win,target);
         bool physical=action=="click";
-        IntPtr startForeground=GetForegroundWindow();
         Action checkFocus=()=>{
-            if(physical){
-                if(startForeground!=win.handle||GetForegroundWindow()!=win.handle)
-                    throw new Exception("foreground_required: Bring the window to the foreground with focus_window before a physical click. No input sent.");
-            }else{
-                if(startForeground==IntPtr.Zero||GetForegroundWindow()!=startForeground)
-                    throw new Exception("foreground_changed: No input sent. Observe the intended window again.");
-            }
+            if(physical&&GetForegroundWindow()!=win.handle)
+                throw new Exception("foreground_required: Bring the window to the foreground with focus_window before a physical click. No input sent.");
         };
-        if(physical&&startForeground!=win.handle)
-            throw new Exception("foreground_required: Bring the window to the foreground with focus_window before a physical click. No input sent.");
         checkFocus();
         var what=action=="set_value"?"Replace text ("+value.Length+" characters)":action=="click"?"Physical click":action=="scroll"?"Scroll "+value:"Activate";
         if(target.fullLabel.Length>4096)throw new Exception("approval_details_too_large");
@@ -852,65 +869,78 @@ sealed class DesktopDriver {
         if(!owner.Review(what+" in "+win.app+" · "+target.kind+" "+Clean(target.fullLabel,4096)+"\n"+Clean(win.fullTitle,4096),
             epoch,target.bounds,win.handle,()=>{CheckReviewWindow(win);checkFocus();},target.sensitive||physical||action=="invoke"&&!Routine(target.label),binding))
             throw new Exception("owner_declined");
-        using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
-            try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
-            try{
-                if(obs.generation!=Generation())throw new Exception("stale_element");
-                Validate(key);if(!rootScroll)CheckTarget(win,target);owner.Check(epoch);
-                owner.CheckPeer();checkFocus();
-                if(verified||named){
-                    // The screen may have changed while the owner was reviewing.
-                    Observe(key,Validate(key),epoch);
-                    var fresh=observations[key];
-                    observations.Remove(key);
-                    var exact=fresh.controls.Values.Where(t=>t.label==target.label).ToArray();
-                    if(fresh.truncated||fresh.generation!=obs.generation||exact.Length!=1||(named&&obs.context!=fresh.context)||
-                       exact[0].sensitive||!exact[0].runtime.SequenceEqual(target.runtime)||
-                       fresh.controls.Values.Any(t=>t.label==Arg(args,"expectedAbsent")))throw new Exception("verified_target_changed");
-                    CheckTarget(win,target);owner.Check(epoch);owner.CheckPeer();checkFocus();
-                    if(verified&&(!args.ContainsKey("deadlineMs")||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"])))
-                        throw new Exception("deadline_before_input");
-                }
-                bool synchronous=false;
-                var invoke=action=="invoke"?PrepareInvoke(win,target,out synchronous):null;
-                var edit=action=="set_value"?(ValuePattern)target.el.GetCurrentPattern(ValuePattern.Pattern):null;
-                File.WriteAllText(barrier,Token());
-                Action beforeInput=()=>{
-                    owner.CheckPeer();owner.Check(epoch);checkFocus();
-                    if(args.ContainsKey("deadlineMs")&&DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"]))
-                        throw new ExpiredDispatch();
-                };
-                beforeInput();
+        // Physical clicks lock the shared foreground seat first, then the window.
+        // Background UIA locks only the target window so separate windows run in parallel.
+        Mutex seatGate=physical?new Mutex(false,@"Local\Keebzy.DesktopInput"):null;
+        bool seatHeld=false;
+        try{
+            if(seatGate!=null){
+                try{if(!seatGate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
+                seatHeld=true;
+            }
+            using(var winGate=new Mutex(false,WindowMutexName(win.handle))){
+                try{if(!winGate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
                 try{
-                    if(action=="invoke")invoke();
-                    else if(action=="set_value"){
-                        edit.SetValue(value);
-                        if(args.ContainsKey("expectedName")){
-                            Validate(key);owner.CheckPeer();owner.Check(epoch);
-                            CheckTarget(win,target);
-                            if(!String.Equals(edit.Current.Value,value,StringComparison.Ordinal))throw new InvalidOperationException();
-                        }else{
-                            // A delayed or unavailable value still gets the usual settling time.
-                            try{synchronous=!target.el.Current.IsPassword&&edit.Current.Value==value;}catch{}
+                    if(obs.generation!=Generation(win.handle))throw new Exception("stale_element");
+                    Validate(key);if(!rootScroll)CheckTarget(win,target);owner.Check(epoch);
+                    checkFocus();
+                    if(verified||named){
+                        // The screen may have changed while the owner was reviewing.
+                        Observe(key,Validate(key),epoch);
+                        var fresh=observations[key];
+                        observations.Remove(key);
+                        var exact=fresh.controls.Values.Where(t=>t.label==target.label).ToArray();
+                        if(fresh.truncated||fresh.generation!=obs.generation||exact.Length!=1||(named&&obs.context!=fresh.context)||
+                           exact[0].sensitive||!exact[0].runtime.SequenceEqual(target.runtime)||
+                           fresh.controls.Values.Any(t=>t.label==Arg(args,"expectedAbsent")))throw new Exception("verified_target_changed");
+                        CheckTarget(win,target);owner.Check(epoch);checkFocus();
+                        if(verified&&(!args.ContainsKey("deadlineMs")||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"])))
+                            throw new Exception("deadline_before_input");
+                    }
+                    bool synchronous=false;
+                    var invoke=action=="invoke"?PrepareInvoke(win,target,out synchronous):null;
+                    var edit=action=="set_value"?(ValuePattern)target.el.GetCurrentPattern(ValuePattern.Pattern):null;
+                    var setValue=action=="set_value"?PrepareSetValue(win,target,edit,value):null;
+                    BumpGeneration(win.handle);
+                    Action beforeInput=()=>{
+                        owner.Check(epoch);checkFocus();
+                        if(args.ContainsKey("deadlineMs")&&DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()>=Convert.ToInt64(args["deadlineMs"]))
+                            throw new ExpiredDispatch();
+                    };
+                    beforeInput();
+                    try{
+                        if(action=="invoke")invoke();
+                        else if(action=="set_value"){
+                            setValue();
+                            if(args.ContainsKey("expectedName")){
+                                Validate(key);owner.Check(epoch);
+                                CheckTarget(win,target);
+                                if(!String.Equals(edit.Current.Value,value,StringComparison.Ordinal))throw new InvalidOperationException();
+                            }else{
+                                try{synchronous=!target.el.Current.IsPassword&&edit.Current.Value==value;}catch{}
+                            }
                         }
-                    }
-                    else if(action=="scroll"){
-                        object pattern;
-                        if(!target.el.TryGetCurrentPattern(ScrollPattern.Pattern,out pattern))throw new NotSupportedException();
-                        var scroll=(ScrollPattern)pattern;
-                        ScrollAmount horizontal=value=="left"?ScrollAmount.LargeIncrement:value=="right"?ScrollAmount.LargeDecrement:ScrollAmount.NoAmount;
-                        ScrollAmount vertical=value=="up"?ScrollAmount.LargeDecrement:value=="down"?ScrollAmount.LargeIncrement:ScrollAmount.NoAmount;
-                        beforeInput();
-                        scroll.Scroll(horizontal,vertical);
-                    }
-                    else Physical(win,target,epoch,beforeInput);
-                }catch(ExpiredDispatch){throw;}
-                catch(NotSupportedException){throw new Exception("unsupported_scroll: Observe a scrollable control and try again.");}
-                catch(InvalidOperationException){throw new Exception("unsupported_or_uncertain: observe again, never replay");}
-                catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
-                if(action=="click"||action=="invoke")owner.Flash(target.bounds,win.handle);
-                return Sent(key,epoch,null,verified,synchronous);
-            }finally{gate.ReleaseMutex();}
+                        else if(action=="scroll"){
+                            object pattern;
+                            if(!target.el.TryGetCurrentPattern(ScrollPattern.Pattern,out pattern))throw new NotSupportedException();
+                            var scroll=(ScrollPattern)pattern;
+                            ScrollAmount horizontal=value=="left"?ScrollAmount.LargeIncrement:value=="right"?ScrollAmount.LargeDecrement:ScrollAmount.NoAmount;
+                            ScrollAmount vertical=value=="up"?ScrollAmount.LargeDecrement:value=="down"?ScrollAmount.LargeIncrement:ScrollAmount.NoAmount;
+                            beforeInput();
+                            scroll.Scroll(horizontal,vertical);
+                        }
+                        else Physical(win,target,epoch,beforeInput);
+                    }catch(ExpiredDispatch){throw;}
+                    catch(NotSupportedException){throw new Exception("unsupported_scroll: Observe a scrollable control and try again.");}
+                    catch(InvalidOperationException){throw new Exception("unsupported_or_uncertain: observe again, never replay");}
+                    catch{throw new Exception("dispatch_uncertain: observe again, never replay");}
+                    if(action=="click"||action=="invoke")owner.Flash(target.bounds,win.handle);
+                    return Sent(key,epoch,null,verified,synchronous);
+                }finally{winGate.ReleaseMutex();}
+            }
+        }finally{
+            if(seatHeld)seatGate.ReleaseMutex();
+            if(seatGate!=null)seatGate.Dispose();
         }
     }
     object Sent(string key,long epoch,Map extra,bool verified=false,bool synchronous=false){
@@ -925,11 +955,11 @@ sealed class DesktopDriver {
         return error+(done==0?". No field was changed.":". "+done+" of "+total+" fields were set before this and the rest were not touched.")+" Observe again and never replay fields that were already set.";
     }
     // Several plain text fields, then optionally one control to activate, under
-    // one review. Every field passes the same checks as desktop_action, in order.
+    // one review. Background UIA runs per-window so separate windows work in parallel.
     object Fill(string key,Window win,Map args,long epoch){
         var raw=args.ContainsKey("fields")?args["fields"] as System.Collections.ArrayList:null;
         if(raw==null||raw.Count==0||raw.Count>30)throw new Exception("unsupported_field");
-        var obs=CurrentObservation(key);
+        var obs=CurrentObservation(key,win);
         var steps=new List<KeyValuePair<Target,string>>();
         foreach(object item in raw){
             var f=item as Map;Target t;
@@ -946,32 +976,24 @@ sealed class DesktopDriver {
         if(press!=null&&press.sensitive)throw new Exception("owner_input_required: Ask the owner to activate "+press.label+" directly. Nothing was changed.");
         foreach(var st in steps)CheckTarget(win,st.Key);
         if(press!=null)CheckTarget(win,press);
-        IntPtr start=GetForegroundWindow();
-        Action focus=()=>{
-            if(start==IntPtr.Zero||GetForegroundWindow()!=start)
-                throw new Exception("foreground_changed: No input sent. Observe the intended window again.");
-        };
-        focus();
         if(press!=null&&press.fullLabel.Length>4096||steps.Any(st=>st.Key.fullLabel.Length>4096))throw new Exception("approval_details_too_large");
         obs.controls.Clear();
         string what="Fill "+steps.Count+(steps.Count==1?" field":" fields")+(press!=null?" and activate "+press.kind+" "+Clean(press.fullLabel,4096):"")+" in "+win.app+"\n"+Clean(win.fullTitle,4096)+"\n"+String.Join(", ",steps.Select(st=>Clean(st.Key.fullLabel,4096)));
-        if(!owner.Review(what,epoch,steps[0].Key.bounds,win.handle,()=>{CheckReviewWindow(win);focus();},press!=null&&!Routine(press.label)))
+        if(!owner.Review(what,epoch,steps[0].Key.bounds,win.handle,()=>CheckReviewWindow(win),press!=null&&!Routine(press.label)))
             throw new Exception("owner_declined");
         int done=0;bool pressed=false,synchronous=press==null;
-        using(var gate=new Mutex(false,@"Local\Keebzy.DesktopInput")){
-            try{if(!gate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
+        using(var winGate=new Mutex(false,WindowMutexName(win.handle))){
+            try{if(!winGate.WaitOne(3000))throw new Exception("input_busy");}catch(AbandonedMutexException){}
             try{
-                if(obs.generation!=Generation())throw new Exception("stale_element");
-                Validate(key);owner.Check(epoch);owner.CheckPeer();focus();
-                File.WriteAllText(barrier,Token());
+                if(obs.generation!=Generation(win.handle))throw new Exception("stale_element");
+                Validate(key);owner.Check(epoch);
+                BumpGeneration(win.handle);
                 foreach(var st in steps){
                     try{
-                        // Each field gets the same foreground check as its own
-                        // desktop_action: the owner may switch apps between fields.
-                        if(done>0)start=GetForegroundWindow();
-                        Validate(key);CheckTarget(win,st.Key);owner.CheckPeer();focus();owner.Check(epoch);
+                        Validate(key);CheckTarget(win,st.Key);owner.Check(epoch);
                         var edit=(ValuePattern)st.Key.el.GetCurrentPattern(ValuePattern.Pattern);
-                        focus();owner.Check(epoch);edit.SetValue(st.Value);
+                        var setValue=PrepareSetValue(win,st.Key,edit,st.Value);
+                        owner.Check(epoch);setValue();
                     }catch(Exception ex){
                         string reason=ex.GetBaseException().Message;
                         if(String.IsNullOrEmpty(reason)||ex is InvalidOperationException||ex is ElementNotAvailableException)reason="dispatch_uncertain";
@@ -982,23 +1004,22 @@ sealed class DesktopDriver {
                 }
                 if(press!=null){
                     try{
-                        start=GetForegroundWindow();
-                        Validate(key);CheckTarget(win,press);owner.CheckPeer();focus();owner.Check(epoch);
+                        Validate(key);CheckTarget(win,press);owner.Check(epoch);
                         var invoke=PrepareInvoke(win,press,out synchronous);
-                        focus();owner.Check(epoch);invoke();
+                        owner.Check(epoch);invoke();
                         pressed=true;owner.Flash(press.bounds,win.handle);
                     }catch(Exception ex){
                         throw new Exception("invoke_uncertain: all "+done+" fields were set, but activating "+press.label+" failed or is uncertain ("+ex.GetBaseException().Message+"). Observe again and never replay.");
                     }
                 }
-            }finally{gate.ReleaseMutex();}
+            }finally{winGate.ReleaseMutex();}
         }
         var extra=new Map();extra["filled"]=done;extra["invoked"]=pressed;
         return Sent(key,epoch,extra,synchronous:synchronous);
     }
     // One fresh observation of a window: accessible controls with single-use tokens.
     object Observe(string key,Window win,long epoch){
-            string generation=Generation();
+            string generation=Generation(win.handle);
             var root=AutomationElement.FromHandle(win.handle);
             if(root.Current.ProcessId!=win.pid||root.Current.IsPassword)throw new Exception("protected_window");
             var walker=TreeWalker.ControlViewWalker;
@@ -1036,7 +1057,7 @@ sealed class DesktopDriver {
                 }catch(ElementNotAvailableException){}
             }
             Validate(key);owner.Check(epoch);
-            if(generation!=Generation())throw new Exception("stale_element");
+            if(generation!=Generation(win.handle))throw new Exception("stale_element");
             if(observations.Count>=6&&!observations.ContainsKey(key)){
                 string oldestKey=null;long oldest=long.MaxValue;
                 foreach(var entry in observations)if(entry.Value.observed<oldest){oldest=entry.Value.observed;oldestKey=entry.Key;}
@@ -1125,6 +1146,31 @@ sealed class DesktopDriver {
     }
     // The WinForms UIA proxy can wait several seconds before activating an
     // ordinary button. Use its own synchronous button message only when the
+    // Avoid Win32 UIA ValuePattern.SetValue stealing foreground focus on native
+    // Edit/WinForms TextBox controls. Fall back to ValuePattern for non-Win32 UIA.
+    static Action PrepareSetValue(Window win,Target target,ValuePattern pattern,string value){
+        if(target.kind!="Edit"||target.sensitive||pattern.Current.IsReadOnly)return ()=>pattern.SetValue(value);
+        var hwnd=new IntPtr(target.el.Current.NativeWindowHandle);
+        var cls=new StringBuilder(256);
+        const int GWL_STYLE=-16,ES_PASSWORD=0x20,ES_READONLY=0x800;
+        if(hwnd==IntPtr.Zero||GetClassName(hwnd,cls,cls.Capacity)==0)return ()=>pattern.SetValue(value);
+        string name=cls.ToString();
+        bool nativeEdit=name.Equals("Edit",StringComparison.OrdinalIgnoreCase)||
+            name.StartsWith("WindowsForms10.EDIT.app.",StringComparison.Ordinal);
+        int style=nativeEdit?GetWindowLong(hwnd,GWL_STYLE):0;
+        if(!nativeEdit||(style&(ES_PASSWORD|ES_READONLY))!=0)return ()=>pattern.SetValue(value);
+        if(!Automation.Compare(AutomationElement.FromHandle(hwnd),target.el))throw new Exception("target_changed");
+        return ()=>{
+            int pid;
+            if(GetWindowThreadProcessId(hwnd,out pid)==0||pid!=win.pid||GetAncestor(hwnd,2)!=win.handle||
+               !IsWindowVisible(hwnd)||!IsWindowEnabled(hwnd)||
+               (GetWindowLong(hwnd,GWL_STYLE)&(ES_PASSWORD|ES_READONLY))!=0)throw new Exception("target_changed");
+            const uint WM_SETTEXT=0x000C,SMTO_ABORTIFHUNG=2,SMTO_ERRORONEXIT=32;
+            IntPtr result;
+            if(SendMessageTimeout(hwnd,WM_SETTEXT,IntPtr.Zero,value,SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,5000,out result)==IntPtr.Zero||result==IntPtr.Zero)
+                throw new Exception("dispatch_uncertain");
+        };
+    }
     // native control and the already checked UIA element are the same.
     static Action PrepareInvoke(Window win,Target target,out bool synchronous){
         synchronous=false;

@@ -2,7 +2,7 @@
 
 # Set up Keebzy on macOS or Linux
 
-Use the current source checkout as the signed-in desktop user. The **0.5.24 download is Windows-only**. Current source still uses that version for host and extension compatibility. Record the Git revision when reporting problems.
+Use the current source checkout as the signed-in desktop user. The **0.6.0 download is Windows-only**; macOS and Linux build from source. Record the Git revision when reporting problems.
 
 ## Requirements
 

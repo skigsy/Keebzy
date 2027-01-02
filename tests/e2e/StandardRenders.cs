@@ -182,26 +182,6 @@ static class StandardRenders {
             Set(marker,"Agent","Review the quarterly forecast");Set(marker,"Ink",Color.FromArgb(92,161,255));
             Save((Bitmap)Call(marker,"Draw",s,.55f),"cursor"+suffix);
         }
-        using(var setup=(Form)New("SetupWizard","invalid","0.5.2",Path.Combine(dir,"Keebzy"),s)){
-            var next=(Button)Field(setup,"next");
-            Require(!next.Enabled,"implicit mode");
-            var modes=(RadioButton[])Field(setup,"modes");
-            Require(!modes.Any(r=>r.Checked),"unexpected selection");
-            Capture(setup,"choose"+suffix);
-            modes[2].Checked=true;
-            Require(next.Enabled&&Equals(Field(setup,"mode"),"both"),"mode selection");
-            Capture(setup,"setup"+suffix);
-            Call(setup,"Pair");
-            ((TextBox)Field(setup,"path")).Text=@"C:\Users\Example\AppData\Local\Keebzy\extension";
-            Capture(setup,"pair"+suffix);
-            var result=new JavaScriptSerializer().Deserialize<Map>(
-                "{\"ok\":true,\"status\":{\"paired\":true,\"browser_connected\":false,\"control\":\"running\",\"extension_version\":\"0.5.2\"},\"mcp\":{\"command\":\"keebzy.exe\",\"args\":[\"mcp\"]}}");
-            Require(!(bool)Call(setup,"Check",result),"offline reported as paired");
-            var status=(Map)result["status"];status["browser_connected"]=true;status["extension_version"]="older";
-            Require(!(bool)Call(setup,"Check",result),"stale extension reported as current");
-            status["extension_version"]="0.5.2";
-            Require((bool)Call(setup,"Check",result),"verification failed");Capture(setup,"verified"+suffix);
-        }
     }
     static void Lifecycle(){
         // All state files are beneath the render harness. Never touch the install.
@@ -282,30 +262,6 @@ static class StandardRenders {
         }
         Console.WriteLine("Native layers passed over a non-activating window, owned dialog and nested popup. Click-through, covered click suppression, movement and foreground preserved.");
     }
-    static void ExerciseDesktopSetup(string exe){
-        string root=Path.Combine(dir,"Setup fixture");
-        Require(!Directory.Exists(root),"Fixture path must be empty");
-        foreach(bool upgrade in new[]{false,true}){
-            using(var setup=(Form)New("SetupWizard",exe,"0.5.2",root,1f)){
-                Require(Equals(Field(setup,"upgrade"),upgrade),"Incorrect setup state");
-                if(!upgrade)((RadioButton[])Field(setup,"modes"))[1].Checked=true;
-                var task=(Task)Call(setup,"Advance",false);
-                var watch=System.Diagnostics.Stopwatch.StartNew();
-                while(!task.IsCompleted){
-                    if(watch.Elapsed.TotalSeconds>90)throw new TimeoutException("Setup did not finish");
-                    Application.DoEvents();System.Threading.Thread.Sleep(5);
-                }
-                task.GetAwaiter().GetResult();
-                Require(Equals(Field(setup,"verified"),true),((Label)Field(setup,"status")).Text);
-                Require(!Directory.Exists(Path.Combine(root,"extension")),"Desktop setup widened mode");
-            }
-        }
-        using(var setup=(Form)New("SetupWizard",exe,"0.5.2",root,1f)){
-            Call(setup,"Command","remove --root \""+root+"\"");
-            Require(!File.Exists(Path.Combine(root,"keebzy.exe")),"Test installation not removed");
-        }
-        Console.WriteLine("Wizard desktop install, verify, upgrade, re-verify and CLI removal passed.");
-    }
     [STAThread] static void Main(string[] args){
         Application.EnableVisualStyles();
         app=Assembly.LoadFile(Path.GetFullPath(args[0]));
@@ -314,11 +270,10 @@ static class StandardRenders {
         Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"state"));
         string fixture=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"keebzy.json");
         using(var f=new FileStream(fixture,FileMode.CreateNew))
-        using(var writer=new StreamWriter(f))writer.Write("{\"mode\":\"both\",\"yield_to\":\"auto\"}");
+        using(var writer=new StreamWriter(f))writer.Write("{\"mode\":\"both\"}");
         try{Lifecycle();foreach(float s in new[]{1f,1.25f,1.5f,2f})Draw(s);}
         finally{File.Delete(fixture);}
         if(args.Contains("--layers"))Layers();
-        if(args.Length>2&&args[2]!="--layers")ExerciseDesktopSetup(Path.GetFullPath(args[2]));
-        Console.WriteLine("Standard desktop and installer rendered at 100, 125, 150 and 200 percent. Assertions passed.");
+        Console.WriteLine("Standard desktop rendered at 100, 125, 150 and 200 percent. Assertions passed.");
     }
 }

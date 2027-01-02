@@ -27,10 +27,9 @@ vm.runInContext(source.replace(/^connect\(\);$/m,''),env);
 env.channel={postMessage:msg=>{
   sent.push(msg);
   if (msg.op==='color') return env.fromHost({colorReply:{id:msg.id,ok:true,color:'blue'}});
-  if (msg.op==='check_peer') return env.fromHost({checked:msg.id,authorized:true});
   if (msg.data && !msg.data.progress) replies.get(msg.data.id)?.(msg.data);
 }};
-vm.runInContext("port=channel; link={checkPeer:true,control:'running',paired:'this',connected:true}",env);
+vm.runInContext("port=channel; link={control:'running',paired:'this',connected:true}",env);
 const reviews=()=>sent.filter(m=>m.op==='review');
 let n=0;
 function tool(id,method,params={},mode='copilot',peer='p'+id,taskTitle) {
@@ -480,10 +479,7 @@ async function captureRecovery() {
       assert.equal(sent.filter(x=>x.data?.id===response.id).length,count);
       chrome.tabs.captureVisibleTab=async()=>'data:image/png;base64,new';
       chrome.debugger.sendCommand=async()=>({data:'new'});
-      const start=sent.length;
       assert.equal((await tool(23,'screenshot',{allowDebugger})).result.image,'new');
-      const checks=sent.slice(start).filter(x=>x.op==='check_peer').length;
-      assert.equal(checks,allowDebugger?4:3,'initial, pre/post capture and debugger attachment only');
     }
   }
   chrome.tabs.captureVisibleTab=async()=>'data:image/png;base64,'+'A'.repeat(4*1024*1024);
@@ -545,10 +541,7 @@ async function openingObservation(){
       assert.equal(result.after.group,result.group);
       assert.equal(result.after.url,url);
       assert.equal(result.after.match,'ambiguous');
-      const checks=sent.slice(start).filter(x=>x.op==='check_peer').length;
-      console.log(method,'peer checks',checks,'group reads',groupReads);
       assert.equal(groupReads,1);
-      assert.equal(checks,method==='open'?3:4);
     }
   }finally{
     chrome.tabs=original;
@@ -944,12 +937,10 @@ async function validatedForm(){
       console.log('validated form',mode,reply.error?.code||'ok',events);
       if(mode==='ready')assert.equal(reply.result?.submitted,true);
       else assert.equal(reply.error?.code,mode==='replaced'?'stale_uid':'value_mismatch');
-      assert.deepEqual(reads,[1,1,1,3],'individual field checks and one batched check before submit');
+      assert.deepEqual(reads,[3],'one batched readback check before submit');
       assert.deepEqual(events,['Portland','OR','97201',...(mode==='ready'?['apply']:[])]);
     }
-    const start=sent.length;
     assert.ok((await tool(id,'scroll')).result);
-    assert.equal(sent.slice(start).filter(x=>x.op==='check_peer').length,2,'target and post-notice check');
   }finally{chrome.scripting.executeScript=execute;env.revoke('p'+id,true);await p.close()}
 }
 async function verifiedEnable(){

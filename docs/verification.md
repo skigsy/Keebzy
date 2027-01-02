@@ -4,7 +4,7 @@
 
 ## macOS and Linux
 
-Before running the Rust suite locally, prepare the [Unix prerequisites](unix.md#requirements) and use `sh scripts/setup-unix.sh plan browser` to build and prepare the shared runtime without registering Chrome. Run `python3 -B tests/e2e/unix-policy.py` for the simulated policy checks. The graphical fixtures are restricted to disposable hosted runners.
+Before running the Rust suite locally, prepare the [Unix prerequisites](unix.md#requirements) and use `sh scripts/setup-unix.sh install browser --root <temp>` to build and prepare the runtime cleanly. Run `python3 -B tests/e2e/unix-policy.py` for the simulated policy checks. The graphical fixtures are restricted to disposable hosted runners.
 
 The [native workflow](../.github/workflows/unix.yml) runs on Apple silicon, Intel Mac and Ubuntu x64 hosts. Check each job in [Actions](https://github.com/skigsy/Keebzy/actions/workflows/unix.yml). Each builds the release executable from source, installs it, starts MCP and checks the Rust test suite. The Windows workflow also assembles and compares two unsigned ZIPs. A source check does not publish a release.
 
@@ -33,23 +33,22 @@ node "$env:PLAYWRIGHT_MODULE/cli.js" install --no-shell chromium
 Get-Content "$tools/trial/verification.json"
 ```
 
-The check builds from the lockfile offline, tests the controller, verifies an unpacked ZIP against the original manifest and exercises its browser executable. Two clients contend for a tab. The test checks the original URL again after the second client uses a separate tab. It also covers stale controls, Stop, observation after resume and removal.
+The check builds from the lockfile offline, verifies an unpacked ZIP against the original manifest and exercises its browser executable. Two clients contend for a tab. The test checks the original URL again after the second client uses a separate tab. It also covers stale controls, Stop, observation after resume and removal.
 
-## Agent connections
+## Direct CDP and Parallel Windows Verification
 
-In PowerShell 7 from the checkout, use a new temporary directory for each test. The setup test requires the [pinned 0.5.24 Windows runtime](https://github.com/skigsy/Keebzy/releases/download/v0.5.24/keebzy.exe) as `$package`. The script verifies its digest before installation.
+Run the Direct Raw CDP and parallel Windows UIA suites against the built release executable in fresh temp folders:
 
 ```powershell
-$work = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
-.\tests\agent-setup.ps1 -Work "$work\setup" -Package $package
-.\tests\terminal.ps1 -Work "$work\terminal"
+node tests/e2e/cdp-windows.mjs dist/keebzy.exe "$env:TEMP\keebzy-cdp"
+node tests/e2e/parallel-windows.mjs dist/keebzy.exe "$env:TEMP\keebzy-parallel"
 ```
 
-The setup test uses temporary client settings. It checks reuse, backups, scope and Stop. The terminal test uses an isolated protocol fixture. The browser suite also starts a terminal session and uses one tab across separate shell processes. Run the combined suite to check the return from a Windows read.
+The CDP suite verifies zero-extension installation, shared vs isolated `BrowserContext` cookie isolation, batched `fill_form`, shadow DOM clicks, password masking, background screenshots, per-tab ownership across 4 multiplexed agents on one WebSocket, blocked sites, and trusted `Esc` Stop. The parallel Windows suite verifies concurrent background UIA across separate windows with zero focus steals.
 
 ## Reproducing the unsigned package
 
-Release builds use Roslyn deterministic mode for the embedded desktop helper and managed executables. The Rust linker uses `/Brepro`. Git enforces LF for text inputs, and ZIP entries have a fixed order and timestamp. Use a new checkout after changing line-ending rules. Old working copies can retain converted files even when Git reports a clean tree.
+Release builds use Roslyn deterministic mode for the embedded desktop helper. The Rust linker uses `/Brepro`. Git enforces LF for text inputs, and ZIP entries have a fixed order and timestamp. Use a new checkout after changing line-ending rules. Old working copies can retain converted files even when Git reports a clean tree.
 
 The first pass validates the extracted files and exercises the browser. The second pass exports the same Git revision, recompiles into an empty target and checks both the manifest and ZIP against the first receipt. Match the Rust, MSVC, Roslyn, SDK, PowerShell and .NET versions when comparing separate machines. Signing changes the bytes. Retain the unsigned build receipt separately.
 

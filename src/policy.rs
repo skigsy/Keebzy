@@ -10,12 +10,7 @@ use std::{
 pub const READ_ONLY:&str="passenger_read_only: inspect existing pages or windows only. No action sent. Report findings without asking to escalate.";
 pub const GUIDE:&str=" Owner modes are enforced per session. Passenger inspects existing pages and windows only; do not navigate, change state or request escalation. Autopilot: complete authorized work unattended, resolve routine choices, verify actual effects, reobserve stale targets, and try an alternative only after a confirmed no-op. Copilot: use the owner's task decision for matching items. For named browser tasks include click.task on the first action. For example: task={\"operation\":\"archive\",\"items\":[\"A\",\"B\"],\"destination\":\"Archive A\"}. Operations are delete, archive, export or send. Supply the exact requested names (attachment names for send) and exact destination for transfers. Only include collection when it matches the observed collection. Use task.preflight to resolve missing names without input. Never widen the list. After interruption, reconcile uncertain effects from independent readback, never replay them. Continue independent authorized work and report unresolved blockers together. Stop and Esc always end the turn.";
 
-pub fn directory(root: &Root, config: &Value) -> PathBuf {
-    if config["profile"] == "managed" {
-        if let Some(path) = config["controller"].as_str() {
-            return Path::new(path).join("desk");
-        }
-    }
+pub fn directory(root: &Root) -> PathBuf {
     root.file("state")
 }
 pub fn integration() -> String {

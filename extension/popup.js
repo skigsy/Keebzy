@@ -61,20 +61,13 @@ function render() {
   const ready = s.connected && s.paired === 'this';
   const stopped = s.control === 'stopped';
   const offline = s.control === 'offline';
-  const mixed = s.managed && s.scopedPause;
   const restrictions = [];
   if (ready) {
     if (offline) restrictions.push('Controller unavailable. Work is blocked until Keebzy reconnects.');
-    else if (stopped) restrictions.push(s.managed ? 'Stopped. Resume at the Keebzy desk.' : 'Stopped. Resume to allow new work.');
-    else {
-      if (mixed) restrictions.push('Some agents are paused. Only resumed agents can work.');
-      if (s.peerBlock) restrictions.push(s.peerBlock === 'peer_control'
-        ? 'Another app is controlling this PC. Agents can only read.' : 'Controller status unavailable. Agents can only read.');
-    }
+    else if (stopped) restrictions.push('Stopped. Resume to allow new work.');
   }
   $('control').textContent = restrictions.join(' ');
-  $('link').parentElement.dataset.state = !ready || offline ? 'waiting' : stopped ? 'stopped' :
-    mixed || s.peerBlock ? 'limited' : 'running';
+  $('link').parentElement.dataset.state = !ready || offline ? 'waiting' : stopped ? 'stopped' : 'running';
   renderReviews(ready && s.control === 'running' ? s.reviews : []);
   $('default').hidden=!ready || !s.defaultMode;
   if (s.defaultMode && document.activeElement!==$('mode')) selectMode($('mode'),'default',null,s.defaultMode);
@@ -197,7 +190,7 @@ function render() {
     }
   }
   $('stop').hidden = !ready || s.control !== 'running';
-  $('resume').hidden = !ready || s.managed || s.control !== 'stopped';
+  $('resume').hidden = !ready || s.control !== 'stopped';
   $('pair').hidden = !s.connected || s.paired === 'this';
   $('version').textContent = s.version ? 'v' + s.version : '';
 }

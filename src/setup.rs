@@ -1,7 +1,7 @@
 //! Native desktop, Chrome and the generic MCP client
 //! adapter. Every change is recorded in receipt.json and undone by remove.
 use crate::{
-    desktop, mcp, plan,
+    cdp, desktop, mcp,
     state::{self, Root},
 };
 use serde_json::{json, Value};
@@ -26,7 +26,6 @@ const DESKTOP_TOOLS: &[&str] = &[
     "desktop_fill",
     "clipboard_write",
     "focus_window",
-    "desktop_handoff",
 ];
 
 pub const EXTENSION: &[(&str, &[u8])] = &[
@@ -60,11 +59,11 @@ pub const EXTENSION: &[(&str, &[u8])] = &[
 ];
 
 pub struct Options {
-    pub profile: String,
-    pub yield_to: String,
     pub root: Option<PathBuf>,
     pub host: String,
     pub label: Option<String>,
+    pub browser_transport: String,
+    pub cdp_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -207,18 +206,11 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
     if !matches!(mode, "browser" | "desktop" | "both") {
         return Err("Choose browser, desktop or both. No changes made.".into());
     }
-    let plan = plan::plan(mode);
-    if plan["installable"] != true {
-        let missing: Vec<_> = plan["missing"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        return Err(format!(
-            "{mode} is not installable yet. Missing: {}. No changes made.",
-            missing.join(", ")
-        ));
+    if !matches!(opts.browser_transport.as_str(), "extension" | "cdp") {
+        return Err("Choose --browser extension or cdp. No changes made.".into());
+    }
+    if let Some(url) = &opts.cdp_url {
+        cdp::validate_loopback_ws(url)?;
     }
     if !valid_host(&opts.host) {
         return Err(
@@ -226,6 +218,36 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
         );
     }
     let root = root_or_default(opts.root)?;
+    if root.join(state::CONFIG).is_file() {
+        let existing = Root(root.clone()).config().map_err(|e| {
+            format!(
+                "Existing installation at {} is unreadable: {e}",
+                root.display()
+            )
+        })?;
+        let same_mode = existing["mode"].as_str() == Some(mode);
+        let existing_transport = existing["browser_transport"]
+            .as_str()
+            .unwrap_or("extension");
+        let same_transport = mode == "desktop" || existing_transport == opts.browser_transport;
+        if same_mode && same_transport {
+            let mut upgraded = upgrade(Some(root.clone()))?;
+            let exe = root.join(EXE);
+            let label = existing["client"]["label"].as_str().map(str::to_owned);
+            let mcp = json!({"command": exe, "args": mcp_args(&label)});
+            upgraded["installed"] = json!(true);
+            upgraded["browser_transport"] = json!(existing_transport);
+            upgraded["mcp"] = mcp.clone();
+            upgraded["mcp_snippet"] = json!({"mcpServers": {"keebzy": mcp}});
+            return Ok(upgraded);
+        }
+        return Err(format!(
+            "{} already has Keebzy ({} / {}). Run keebzy remove first or choose another --root.",
+            root.display(),
+            existing["mode"].as_str().unwrap_or("unknown"),
+            existing_transport
+        ));
+    }
     if root.exists()
         && fs::read_dir(&root)
             .map_err(|e| e.to_string())?
@@ -233,13 +255,14 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
             .is_some()
     {
         return Err(format!(
-            "{} is not empty. Run keebzy verify or keebzy remove, or choose another --root.",
+            "{} is not empty. Run keebzy doctor or keebzy remove, or choose another --root.",
             root.display()
         ));
     }
-    let browser = plan["browser"] == true;
-    let native = plan["desktop"] == true;
-    if browser
+    let browser = matches!(mode, "browser" | "both");
+    let native = matches!(mode, "desktop" | "both");
+    let use_extension = browser && opts.browser_transport == "extension";
+    if use_extension
         && registry::get(&opts.host)
             .map_err(|e| e.to_string())?
             .is_some()
@@ -277,40 +300,42 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
         let mut routes = Vec::new();
         let mut install =
             json!({"schema":1,"mode":mode,"client":{"adapter":"generic","label":opts.label}});
-        install["profile"] = json!(opts.profile);
-        install["yield_to"] = json!(opts.yield_to);
-        if native || opts.profile != "managed" {
-            done.files.push(desktop::HELPER.into());
-            done.save(&root)?;
-            install["desktop_sha256"] = json!(desktop::build(&root)?);
-        }
+        done.files.push(desktop::HELPER.into());
+        done.save(&root)?;
+        install["desktop_sha256"] = json!(desktop::build(&root)?);
         if native {
             routes.push("desktop");
         }
         if browser {
-            fs::create_dir(root.join("extension"))?;
-            done.dirs.push("extension".into());
-            for (name, body) in EXTENSION {
-                write(&root, &mut done, &format!("extension/{name}"), body)?;
-            }
-            let config = json!({"host": opts.host});
-            write(
-                &root,
-                &mut done,
-                "extension/config.json",
-                config.to_string().as_bytes(),
-            )?;
-            let host = json!({"name": opts.host, "description": "Keebzy browser bridge",
-            "path": exe, "type": "stdio", "allowed_origins": [origin()]});
-            write(
-                &root,
-                &mut done,
-                "host.json",
-                serde_json::to_string_pretty(&host)?.as_bytes(),
-            )?;
-            install["extension_id"] = json!(EXTENSION_ID);
-            install["host"] = json!(opts.host);
             install["browser"] = json!("chrome");
+            install["browser_transport"] = json!(opts.browser_transport);
+            if let Some(url) = &opts.cdp_url {
+                install["cdp_url"] = json!(url);
+            }
+            if use_extension {
+                fs::create_dir(root.join("extension"))?;
+                done.dirs.push("extension".into());
+                for (name, body) in EXTENSION {
+                    write(&root, &mut done, &format!("extension/{name}"), body)?;
+                }
+                let config = json!({"host": opts.host});
+                write(
+                    &root,
+                    &mut done,
+                    "extension/config.json",
+                    config.to_string().as_bytes(),
+                )?;
+                let host = json!({"name": opts.host, "description": "Keebzy browser bridge",
+                "path": exe, "type": "stdio", "allowed_origins": [origin()]});
+                write(
+                    &root,
+                    &mut done,
+                    "host.json",
+                    serde_json::to_string_pretty(&host)?.as_bytes(),
+                )?;
+                install["extension_id"] = json!(EXTENSION_ID);
+                install["host"] = json!(opts.host);
+            }
             routes.push("browser");
         }
         install["routes"] = json!(routes);
@@ -321,7 +346,7 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
             serde_json::to_string_pretty(&install)?.as_bytes(),
         )?;
         // Last, so a partial install never exposes a host to the browser.
-        if browser {
+        if use_extension {
             registry::set(&opts.host, &manifest)?;
             done.registry = Some(manifest.display().to_string());
         }
@@ -339,16 +364,17 @@ pub fn install(mode: &str, opts: Options) -> Result<Value, String> {
             Err(left) => format!("Install failed: {error}. Rollback incomplete: {left}"),
         });
     }
+    let mcp = json!({"command": exe, "args": mcp_args(&opts.label)});
     Ok(json!({
         "installed": true,
-        "profile":opts.profile,
-        "yield_to":opts.yield_to,
         "root": root,
-        "mode":mode,
-        "host": browser.then_some(opts.host),
-        "extension_id": browser.then_some(EXTENSION_ID),
-        "extension_dir": browser.then(|| root.join("extension")),
-        "mcp": {"command": exe, "args": mcp_args(&opts.label)},
+        "mode": mode,
+        "browser_transport": browser.then_some(opts.browser_transport),
+        "host": use_extension.then_some(opts.host),
+        "extension_id": use_extension.then_some(EXTENSION_ID),
+        "extension_dir": use_extension.then(|| root.join("extension")),
+        "mcp": mcp,
+        "mcp_snippet": {"mcpServers": {"keebzy": mcp}},
     }))
 }
 
@@ -449,11 +475,10 @@ fn replace_set(
     result
 }
 
-pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value, String> {
+pub fn upgrade(root: Option<PathBuf>) -> Result<Value, String> {
     let root = root_or_default(root)?;
     let _guard = state::installation_guard(&root, true)
         .map_err(|e| format!("Keebzy is still in use or inaccessible ({e})"))?;
-    // An older client still holds the config file without write sharing.
     let _legacy = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -463,12 +488,6 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     let mut config = core
         .config()
         .map_err(|_| format!("No Keebzy install found at {}.", root.display()))?;
-    if let Some(mode) = &yield_to {
-        if !matches!(mode.as_str(), "auto" | "muse" | "off") {
-            return Err("Use --yield-to auto, muse or off.".into());
-        }
-        config["yield_to"] = json!(mode);
-    }
     let mut receipt = Receipt::load(&root).map_err(|e| {
         format!(
             "Cannot verify the Keebzy receipt at {}. No changes made. ({e})",
@@ -483,18 +502,20 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
         .collect();
     let browser = routes.iter().any(|r| r == "browser");
     let native = routes.iter().any(|r| r == "desktop");
+    let use_extension =
+        browser && config["browser_transport"].as_str().unwrap_or("extension") != "cdp";
     let host = config["host"].as_str().unwrap_or_default().to_owned();
-    if browser && (!valid_host(&host) || config["extension_id"] != EXTENSION_ID) {
+    if use_extension && (!valid_host(&host) || config["extension_id"] != EXTENSION_ID) {
         return Err("The install configuration is invalid. No changes made.".into());
     }
-    if receipt.registry.is_some() != browser
-        || (browser && receipt.host != host)
+    if receipt.registry.is_some() != use_extension
+        || (use_extension && receipt.host != host)
         || (!native && !browser)
     {
         return Err("Inconsistent installation receipt. No changes made.".into());
     }
     let manifest = root.join("host.json");
-    let register = if browser {
+    let register = if use_extension {
         match registry::get(&host).map_err(|e| e.to_string())? {
             Some(found) if Path::new(&found) != manifest => {
                 return Err(
@@ -512,12 +533,10 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
     let exe = root.join(EXE);
     let running_here = exe.exists() && current.canonicalize().ok() == exe.canonicalize().ok();
     let mut items = Vec::new();
-    if native || config["profile"] != "managed" {
-        let bytes = desktop::payload().map_err(|e| e.to_string())?;
-        config["desktop_sha256"] = json!(state::sha256_hex(bytes));
-        items.push((desktop::HELPER.to_owned(), bytes.to_vec()));
-    }
-    if browser {
+    let bytes = desktop::payload().map_err(|e| e.to_string())?;
+    config["desktop_sha256"] = json!(state::sha256_hex(bytes));
+    items.push((desktop::HELPER.to_owned(), bytes.to_vec()));
+    if use_extension {
         if !root.join("extension").is_dir() {
             return Err("Extension folder missing. Restore installation first.".into());
         }
@@ -539,20 +558,16 @@ pub fn upgrade(root: Option<PathBuf>, yield_to: Option<String>) -> Result<Value,
         "receipt.json".into(),
         receipt.bytes().map_err(|e| e.to_string())?,
     ));
-    // The installed CLI can repair its own payload. Only an incoming executable
-    // can supply a different version. Never schedule a delayed replacement.
     if !running_here {
         items.push((EXE.into(), fs::read(current).map_err(|e| e.to_string())?));
     }
     replace_set(&root, items, register).map_err(|e| format!("Upgrade failed. {e}"))?;
-    let finishing = false;
     Ok(json!({
         "upgraded": true,
         "root": root,
         "version": env!("CARGO_PKG_VERSION"),
         "mode": config["mode"],
-        "yield_to": config["yield_to"],
-        "finishing_after_exit": finishing,
+        "finishing_after_exit": false,
     }))
 }
 
@@ -573,8 +588,7 @@ pub fn describe_upgrade(report: &Value) -> String {
 pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Value, String> {
     let root = root_or_default(root)?;
     let core = Root(root.clone());
-    let exclusive = change.as_ref().is_some_and(|(key, _)| *key == "controller");
-    let _read = state::installation_guard(&root, exclusive).map_err(|e| e.to_string())?;
+    let _read = state::installation_guard(&root, false).map_err(|e| e.to_string())?;
     let _writer = settings_guard(&root).map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     let mut data = core
@@ -584,33 +598,29 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
         return Ok(json!({
             "root": root,
             "mode": data["mode"],
-            "controller":data.get("controller").is_some(),
-            "profile": data["profile"].as_str().unwrap_or("custom"),
-            "yield_to": data["yield_to"],
+            "browser_transport": data["browser_transport"].as_str().unwrap_or("extension"),
+            "cdp_url": data.get("cdp_url").cloned().unwrap_or(Value::Null),
             "protected_apps": data.get("protected_apps").cloned().unwrap_or(Value::Null),
             "blocked_sites": data.get("blocked_sites").cloned().unwrap_or(Value::Null),
         }));
     };
     let normalized = key.replace('_', "-");
     match normalized.as_str() {
-        "yield-to" => {
-            if !matches!(raw, "auto" | "muse" | "off") {
-                return Err("Use auto, muse or off.".into());
+        "browser-transport" => {
+            let v = raw.trim().to_lowercase();
+            if !matches!(v.as_str(), "extension" | "cdp") {
+                return Err("Use extension or cdp.".into());
             }
-            data["yield_to"] = json!(raw);
+            data["browser_transport"] = json!(v);
         }
-        "controller" => {
-            if data.get("controller").is_some() {
-                return Err("Controller already enrolled.".into());
+        "cdp-url" => {
+            let v = raw.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+                data.as_object_mut().map(|m| m.remove("cdp_url"));
+            } else {
+                cdp::validate_loopback_ws(v)?;
+                data["cdp_url"] = json!(v);
             }
-            if core.control().stopped {
-                return Err("Owner Stop is active. Enrollment refused.".into());
-            }
-            data["controller"] = json!(raw);
-            let desk = crate::authority::Desk::configured(&data)
-                .map_err(|e| e.to_string())?
-                .ok_or("Invalid controller.")?;
-            desk.signal(&crate::authority::identifier(), "status", None)?;
         }
         "protected-apps" => {
             let list: Vec<String> = raw
@@ -639,6 +649,7 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
             if data["routes"]
                 .as_array()
                 .is_some_and(|routes| routes.iter().any(|r| r == "browser"))
+                && root.join("extension").is_dir()
             {
                 let extension = root.join("extension");
                 let current: Value = fs::read(extension.join("config.json"))
@@ -657,17 +668,23 @@ pub fn config(root: Option<PathBuf>, change: Option<(&str, &str)>) -> Result<Val
         }
         _ => {
             return Err(
-                "Use config set yield-to, protected-apps, blocked-sites or controller.".into(),
+                "Use config set protected-apps, blocked-sites, browser-transport or cdp-url."
+                    .into(),
             )
         }
     }
     items.push((state::CONFIG.into(), data.to_string().into_bytes()));
     replace_set(&root, items, None).map_err(|e| e.to_string())?;
+    let field = normalized.replace('-', "_");
     Ok(json!({
         "updated": true,
         "key": normalized,
-        "value": data[match normalized.as_str() { "controller"=>"controller","yield-to" => "yield_to", "protected-apps" => "protected_apps", _ => "blocked_sites" }],
-        "note": if normalized=="controller" {"Restart the paired browser connection with the owner controller running."} else if normalized == "blocked-sites" { "Reload the extension in chrome://extensions to apply the new site rules." } else if normalized == "yield-to" { "Running browser hosts reload the yield-to setting automatically." } else { "New desktop conversations use the updated protected apps list." },
+        "value": data.get(&field).cloned().unwrap_or(Value::Null),
+        "note": if normalized == "blocked-sites" && root.join("extension").is_dir() {
+            "Reload the extension in chrome://extensions to apply the new site rules."
+        } else {
+            "New conversations use the updated setting."
+        },
     }))
 }
 
@@ -681,11 +698,9 @@ pub fn describe_config(report: &Value) -> String {
         );
     }
     format!(
-        "Keebzy at {}\nMode: {}\nProfile: {}\nYield to: {}\nProtected apps: {}\nBlocked sites: {}",
+        "Keebzy at {}\nMode: {}\nProtected apps: {}\nBlocked sites: {}",
         report["root"].as_str().unwrap_or_default(),
         report["mode"],
-        report["profile"],
-        report["yield_to"],
         report["protected_apps"],
         report["blocked_sites"]
     )
@@ -732,10 +747,9 @@ pub fn doctor(root: Option<PathBuf>) -> Value {
         if !alive {
             diagnostics.push("A browser bridge record exists but no host answered. Open the paired Chrome profile and reload the Keebzy extension in chrome://extensions.".to_owned());
         }
-    } else if report["status"]["yield_to"].as_str().is_some()
-        && report["checks"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|x| x["name"] == "extension_files"))
+    } else if report["checks"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|x| x["name"] == "extension_files"))
         && report["status"]["browser_connected"] != true
     {
         diagnostics.push(
@@ -749,8 +763,7 @@ pub fn doctor(root: Option<PathBuf>) -> Value {
         }
         match check["name"].as_str().unwrap_or("") {
             "extension_version" => diagnostics.push("Chrome is running a different extension build. Open chrome://extensions, press Reload on Keebzy and reopen the profile.".to_owned()),
-            "peer_detection" => diagnostics.push("Controller status could not be read. Check the local Muse log or use --yield-to off only if you do not need coexistence.".to_owned()),
-            "desktop_adapter" => diagnostics.push("The desktop helper hash differs. Run keebzy upgrade or reinstall the desktop mode.".to_owned()),
+            "desktop_adapter" => diagnostics.push("The desktop helper hash differs. Run keebzy upgrade or reinstall.".to_owned()),
             "browser_registration" => diagnostics.push("Chrome's native host registration is missing or stale. Run keebzy upgrade or reinstall the browser mode.".to_owned()),
             "state_private" => diagnostics.push("State folder permissions differ. Move the install to a fresh folder and reinstall.".to_owned()),
             "client_tools" => diagnostics.push("The installed command did not answer with the expected tools. Reinstall or check antivirus blocking.".to_owned()),
@@ -800,31 +813,35 @@ pub fn describe_doctor(report: &Value) -> String {
 pub fn describe_install(done: &Value) -> String {
     let entry = json!({"mcpServers": {"keebzy": done["mcp"]}});
     let exe = done["mcp"]["command"].as_str().unwrap_or_default();
-    let mode_name = if cfg!(unix) {
-        "unavailable on Unix"
-    } else {
-        done["yield_to"].as_str().unwrap_or("off")
-    };
     #[cfg(not(unix))]
     let command = format!("& '{}'", exe.replace('\'', "''"));
     #[cfg(unix)]
     let command = format!("'{}'", exe.replace('\'', "'\"'\"'"));
     if done["mode"] == "desktop" {
-        return format!("Keebzy desktop is installed. External controller detection is {mode_name}.\nAdd this MCP entry to your client:\n{entry}\nUse Stop or Esc during desktop work.\nVerify:\n{command} verify");
+        return format!("Keebzy desktop is installed.\nAdd this MCP entry to your client:\n{entry}\nUse Stop or Esc during desktop work.\nCheck:\n{command} doctor");
     }
     let mode = if done["mode"] == "both" {
         "Chrome and desktop"
     } else {
         "Chrome only"
     };
+    if done["browser_transport"] == "cdp" {
+        return format!(
+            "Keebzy is set up for {mode} (Direct CDP — no extension required).\n\
+             1. In Chrome 144+, open chrome://inspect/#remote-debugging and enable remote debugging (or set --cdp-url).\n\
+             2. Add Keebzy to your agent client:\n   {entry}\n\
+             Check the setup:\n   {command} doctor\n\
+             Remove it:\n   {command} remove"
+        );
+    }
     format!(
-        "Keebzy is set up for {mode}. External controller detection is {mode_name}.\n\
+        "Keebzy is set up for {mode}.\n\
          1. In the Chrome profile the agent should use, open chrome://extensions.\n\
          2. Turn on Developer mode, choose Load unpacked and select:\n   {}\n\
          3. Pin Keebzy. Its popup should say \"Connected to this profile\".\n\
          4. In Site access, enter a website address and choose Allow this site.\n\
-         5. Add Keebzy to your agent client. Most clients accept this MCP entry:\n   {entry}\n\
-         Check the setup:\n   {command} verify\n\
+         5. Add Keebzy to your agent client:\n   {entry}\n\
+         Check the setup:\n   {command} doctor\n\
          Remove it:\n   {command} remove",
         done["extension_dir"].as_str().unwrap_or_default()
     )
@@ -1035,24 +1052,36 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         .collect();
     let native = routes.iter().any(|r| r == "desktop");
     let browser = routes.iter().any(|r| r == "browser");
+    let transport = config["browser_transport"].as_str().unwrap_or("extension");
+    let use_extension = browser && transport != "cdp";
     #[cfg(unix)]
     check(
         "owner_runtime",
         crate::unix::runtime_installed(),
         "Python runtime for the visible owner controls (scripts/setup-unix.sh)".into(),
     );
-    if native || config["profile"] != "managed" {
-        check(
-            "desktop_adapter",
-            desktop::verified(&core),
-            "Verified native helper payload".into(),
-        );
-    }
+    check(
+        "desktop_adapter",
+        desktop::verified(&core),
+        "Verified native helper payload".into(),
+    );
     if !browser {
         check(
             "browser_absent",
             native && !root.join("extension").exists() && !root.join("host.json").exists(),
             "desktop-only install".into(),
+        );
+    } else if !use_extension {
+        let endpoint = cdp::discover_url(&core);
+        check(
+            "cdp_transport",
+            true,
+            match endpoint {
+                Ok(url) => format!("ready ({url})"),
+                Err(note) => format!(
+                    "configured (enable chrome://inspect/#remote-debugging or set cdp-url: {note})"
+                ),
+            },
         );
     } else {
         let stale: Vec<_> = EXTENSION
@@ -1114,7 +1143,7 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
 
     let mut loaded_extension = Value::Null;
     let mut browser_connected = false;
-    if browser {
+    if use_extension {
         match mcp::browser_info(&core) {
             Ok(info) => {
                 browser_connected = true;
@@ -1157,26 +1186,21 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
     }
 
     let label = config["client"]["label"].as_str().map(str::to_owned);
-    let expected_tools: Vec<String> =
-        mcp::installed_tools(&routes, config.get("controller").is_some())
-            .iter()
-            .filter_map(|t| t["name"].as_str().map(str::to_owned))
-            .collect();
+    let expected_tools: Vec<String> = mcp::tools(&routes)
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
     match client_tools(&exe, &mcp_args(&label)) {
         Ok(found) => {
             let desktop: Vec<_> = found
                 .iter()
-                .filter(|t| {
-                    DESKTOP_TOOLS.contains(&t.as_str())
-                        && !(config.get("controller").is_some() && *t == "desktop_handoff")
-                })
+                .filter(|t| DESKTOP_TOOLS.contains(&t.as_str()))
                 .cloned()
                 .collect();
             check("client_tools", found == expected_tools, found.join(", "));
             let has_desktop = found.iter().any(|s| s == "list_windows")
                 && found.iter().any(|s| s == "desktop_action")
-                && (cfg!(unix) || found.iter().any(|s| s == "focus_window"))
-                && (found.iter().any(|s| s == "desktop_handoff") == browser);
+                && (cfg!(unix) || found.iter().any(|s| s == "focus_window"));
             check(
                 if native {
                     "desktop_tools"
@@ -1202,47 +1226,23 @@ pub fn verify(root: Option<PathBuf>) -> Result<Value, String> {
         ),
     }
 
-    let mut peer = crate::peer::Monitor::new(&config);
-    let peer_status = peer.check();
-    if peer.enabled() {
-        check(
-            "peer_detection",
-            peer_status != Some("peer_unavailable"),
-            if cfg!(unix) && config["yield_to"] == "auto" {
-                "Windows peer observation unavailable on Unix".into()
-            } else {
-                format!(
-                    "{} · {}",
-                    config["yield_to"].as_str().unwrap_or("unknown"),
-                    peer_status.unwrap_or("idle")
-                )
-            },
-        );
-    }
-    let controller = crate::authority::Desk::configured(&config).map_err(|err| err.to_string())?;
     let status = if core.control().stopped {
         "stopped"
-    } else if let Some(desk) = controller {
-        desk.control_status()
     } else {
         "running"
     };
-    if config.get("controller").is_some() {
-        checks.push(json!({"name":"managed_controller","ok":status!="offline","detail":status}));
-    }
     let ok = checks.iter().all(|c| c["ok"] == true);
     Ok(json!({
         "ok": ok,
         "root": root,
         "checks": checks,
         "status": {
-            "yield_to": config["yield_to"],
-            "peer":peer_status,
-            "paired": matches!(core.paired(), Ok(Some(_))),
-            "browser_connected": browser && browser_connected,
+            "paired": if use_extension { matches!(core.paired(), Ok(Some(_))) } else { false },
+            "browser_transport": browser.then_some(transport),
+            "browser_connected": if use_extension { browser_connected } else if browser { cdp::discover_url(&core).is_ok() } else { false },
             "extension_version": loaded_extension,
-            "defaultMode":crate::policy::load(&crate::policy::directory(&core,&config))["default"],
-            "control":status,
+            "defaultMode": crate::policy::load(&crate::policy::directory(&core))["default"],
+            "control": status,
         },
         "mcp": {"command": exe, "args": mcp_args(&label)},
     }))
@@ -1260,7 +1260,7 @@ pub fn describe_checks(report: &Value) -> String {
     }
     let s = &report["status"];
     text += &format!(
-        "Profile paired: {} · Browser connected: {} · Control: {} · Yield to: {}",
+        "Profile paired: {} · Browser connected: {} · Control: {}",
         if s["paired"] == true {
             "yes"
         } else {
@@ -1272,7 +1272,6 @@ pub fn describe_checks(report: &Value) -> String {
             "no"
         },
         s["control"].as_str().unwrap_or(""),
-        s["yield_to"].as_str().unwrap_or("off")
     );
     text
 }

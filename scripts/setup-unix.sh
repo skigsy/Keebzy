@@ -38,4 +38,4 @@ cargo build --release --locked --target-dir target
 if [ "$#" -gt 0 ]; then
     exec target/release/keebzy "$@"
 fi
-exec target/release/keebzy setup
+exec target/release/keebzy install

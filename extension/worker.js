@@ -26,7 +26,6 @@ const grants = new Map();
 const uncertain = new Map();
 // The per-tab busy lock cannot protect the same resource in two tabs.
 const reserving = new Set();
-const checks = new Map();
 
 // One shared color record per agent lives under the install's state/colors.
 // The host resolves and persists random defaults and the owner's choices;
@@ -256,9 +255,7 @@ function updatePolicy(session, data) {
 }
 function ink(session) {
   const palette=agentInk[agentColor(session.preference)];
-  // A toolbar edit reaches the native palette before its next face refresh.
-  // Never show the old automatic hue in place of a newly selected swatch.
-  if (agentCustom(session.preference) && !link.managed) return palette;
+  if (agentCustom(session.preference)) return palette;
   return session.colorHex || palette;
 }
 
@@ -266,51 +263,6 @@ function current(call) {
   if (link.control === 'offline' || call.peerError === 'control_offline') throw fail('control_offline');
   if (call.cancelled || port !== call.port || link.control !== 'running' || link.paired !== 'this') throw fail('stopped');
   if (call.peerError) throw fail(call.peerError);
-}
-
-// The host sends any changed status first, on the same ordered port.
-async function hostCheck(call, request, timeoutMs) {
-  current(call);
-  const id = crypto.randomUUID();
-  let timer;
-  try {
-    const reply = await new Promise((resolve, reject) => {
-      const refresh=()=>{
-        clearTimeout(timer);
-        timer=setTimeout(()=>reject(fail('peer_unavailable')),timeoutMs);
-      };
-      refresh();
-      call.cancelCheck = () => reject(fail(call.peerError || 'stopped'));
-      checks.set(id, {resolve,refresh});
-      call.port.postMessage({ ...request, id, peer:call.peer, call:call.id });
-    });
-    current(call);
-    if (reply.authorized !== true) throw fail(reply.reason || 'stopped');
-    return reply;
-  } finally {
-    clearTimeout(timer);
-    checks.delete(id);
-    delete call.cancelCheck;
-  }
-}
-
-function recheck(call, site = call.site) {
-  return hostCheck(call, { op:'check_peer', site }, site ? 32000 : 3000);
-}
-
-// Scope every decision to this call. A listing never requests a new grant.
-async function listedTabs(call, tabs) {
-  const ready = tabs.filter(tab => !tab.pendingUrl);
-  const origins = [...new Set(ready.map(tab => new URL(tab.url).origin))];
-  const visible = new Set();
-  for (let i = 0; i < origins.length; i += 128) {
-    const sites = origins.slice(i, i + 128);
-    const { allowed } = await hostCheck(call, { op:'check_sites', sites }, 5000);
-    if (!Array.isArray(allowed) || allowed.length > sites.length ||
-        !allowed.every(site => sites.includes(site))) throw fail('peer_unavailable');
-    for (const site of allowed) visible.add(site);
-  }
-  return ready.filter(tab => visible.has(new URL(tab.url).origin));
 }
 
 function fail(code, message) {
@@ -380,8 +332,6 @@ async function fromHost(msg) {
     if (decision === 'revoke') return revokeReview(id);
     return settleApproval(id,decision);
   }
-  if (msg.checking) return checks.get(msg.checking)?.refresh();
-  if (msg.checked) return checks.get(msg.checked)?.resolve(msg);
   if (msg.colorReply) {
     const finish = colorRequests.get(msg.colorReply.id);
     if (finish) { colorRequests.delete(msg.colorReply.id); finish(msg.colorReply); }
@@ -392,7 +342,6 @@ async function fromHost(msg) {
     return;
   }
   if (msg.status) {
-    const changed = link.peerRevision !== msg.status.peerRevision;
     link = { connected: true, error: '', ...msg.status };
     if (link.paired !== 'this') { reset(true); colors.clear(); }
     if (link.control === 'stopped') {
@@ -401,14 +350,6 @@ async function fromHost(msg) {
     } else if (link.control === 'offline') {
       // A controller outage invalidates observations but never confirms Stop.
       reset(false, 'control_offline');
-    } else if (changed) {
-      const reason = link.peerBlock || 'observe_first';
-      for (const session of peers.values()) {
-        session.snapshots.clear();
-        session.refresh = true;
-        if (session.call && !['pages', 'snapshot', 'screenshot','wait'].includes(session.method)) session.call.peerError ||= reason;
-      }
-      for (const id of approvals.keys()) settleApproval(id, reason);
     }
     return badge();
   }
@@ -439,7 +380,7 @@ const activityNames = {
   pages:'Listing tabs', open:'Opening a tab', navigate:'Navigating', snapshot:'Reading', wait:'Waiting',
   click:'Clicking', fill:'Filling', fill_form:'Filling', append:'Typing', close:'Closing a tab', hover:'Hovering',
   scroll:'Scrolling', back:'Going back', reload:'Reloading', screenshot:'Capturing', key:'Typing',
-  handoff:'Switching to desktop', verified:'Checking progress', finish:'Finishing',
+  verified:'Checking progress', finish:'Finishing',
 };
 function taskTitle(value) {
   // Only the authenticated host command envelope supplies display metadata.
@@ -485,8 +426,6 @@ function badge() {
   }
   chrome.action.setBadgeText({ text });
   chrome.action.setBadgeBackgroundColor({ color: active.length && link.control === 'running' ? '#715223' : color });
-  if (link.scopedPause && link.paired === 'this' && link.control === 'running')
-    title = active.length ? title + ' · Some agents paused' : 'Keebzy · Only resumed agents can work';
   chrome.action.setTitle({ title });
 }
 
@@ -507,9 +446,8 @@ async function handle(peer, data) {
     return reply({error:{code:'stale_host',message:'Reconnect the matching Keebzy host. Nothing sent.'}});
   if (session.mode === 'passenger' && (!read || data.params?.allowDebugger))
     return reply({error:{code:'passenger',message:'Read only. Inspect existing tabs and report findings without input.'}});
-  const revision = link.peerRevision;
-  if (!read && (link.peerBlock || session.refresh)) {
-    return reply({ error: { code: link.peerBlock || 'observe_first' } });
+  if (!read && session.refresh) {
+    return reply({ error: { code: 'observe_first' } });
   }
   const params = data.params || {};
   const tab = !['open', 'pages','finish'].includes(data.method);
@@ -552,7 +490,6 @@ async function handle(peer, data) {
     if (result.match&&result.match!=='unique')session.outcome='Control '+result.match;
     if (result.ok===false) session.outcome=result.uncertain?'Check result':'Not completed';
     if(data.method==='verified' && result.ok===false) return reply({result});
-    if(link.managed && call.site)await recheck(call);
     current(call);
     if (data.method==='finish' && result.ok!==false && !hasUnresolved(session)) {
       session.finished=true;
@@ -560,8 +497,7 @@ async function handle(peer, data) {
     }
     // An action that returns the page afterwards has also observed it.
     if (read || (result && typeof result.after === 'object' && result.after)) {
-      if (!link.peerBlock && revision === link.peerRevision) session.refresh = false;
-      else { session.snapshots.clear(); session.refresh = true; }
+      session.refresh = false;
     }
     // Avoid disconnecting the entire native host over one oversized PNG.
     if (data.method === 'screenshot' && new TextEncoder().encode(
@@ -600,10 +536,6 @@ async function requireSite(href) {
   if(!await chrome.permissions.contains({origins:[permission]}))
     throw fail('site_permission_required','No site access. Ask the owner to use Site access in the Keebzy popup.');
 }
-async function checkSite(call,url) {
-  call.site=new URL(url).origin;
-  if(link.checkPeer || link.managed)await recheck(call);
-}
 async function target(pageId,call) {
   const tab = await chrome.tabs.get(pageId).catch(() => null);
   if (!tab) throw fail('no_page', 'No tab has that pageId. Call list_pages.');
@@ -614,12 +546,8 @@ async function target(pageId,call) {
   if (siteBlocked(tab.url || tab.pendingUrl)) throw fail('site_blocked', 'That site is blocked in Keebzy config. Nothing sent.');
   await requireSite(tab.url||tab.pendingUrl);
   if(tab.pendingUrl||!tab.url) throw fail('target_changed');
-  await checkSite(call,tab.url);
-  if (link.managed) {
-    const now=await chrome.tabs.get(pageId);
-    current(call);
-    if(now.pendingUrl||now.url!==tab.url||now.windowId!==tab.windowId) throw fail('target_changed');
-  }
+  call.site = new URL(tab.url).origin;
+  current(call);
   return tab;
 }
 
@@ -880,7 +808,6 @@ async function scopedFallback(tab, call, action, expected) {
     const now = await target(tabId,call);
     if (now.pendingUrl || now.url !== tab.url || now.windowId !== tab.windowId ||
         seen !== call.session.snapshots.get(tabId)) throw fail('target_changed');
-    if (action.kind!=='capture' && link.checkPeer) await recheck(call);
     current(call);
   };
   await guard();
@@ -984,7 +911,7 @@ async function act(pageId, call, action, glide = 160) {
   if (action.kind==='click') action.revision=snapshots.revisions?.get(action.uid);
   const tab = await target(pageId,call);
   await notice(pageId, call, action.append ? 'append' : action.kind);
-  if (link.checkPeer) await recheck(call);
+  current(call);
   invalidateOthers(pageId, call.session);
   if (!call.task && (action.kind === 'click' || action.kind === 'fill')) {
     // Glide the owner-visible pointer to the target before dispatching.
@@ -1019,7 +946,6 @@ async function act(pageId, call, action, glide = 160) {
     // A background document can report itself visible. Only wait for motion
     // in a selected tab or a visible split pane. Keep every dispatch check.
     if (point.animate && (tab.active || tab.splitViewId >= 0)) await sleep(glide);
-    if (link.checkPeer) await recheck(call);
   }
   current(call);
   if(action.expectedName) {
@@ -1042,7 +968,6 @@ async function act(pageId, call, action, glide = 160) {
       if (call.grant) reservation=await reserve(call,call.grant,call.subject);
       const latest=await target(pageId,call);
       if (latest.url!==tab.url || latest.windowId!==tab.windowId) throw fail('target_changed');
-      if (link.checkPeer) await recheck(call);
       current(call);
       action = { ...action, approved: result.review };
       if(opener&&!action.trusted)action.opening=crypto.randomUUID();
@@ -1184,7 +1109,7 @@ async function after(pageId, call, result, arrival) {
       if (['target_changed','site_blocked','site_permission_required'].includes(error?.code))
         throw fail(error.code,'Click sent. Readback unavailable. Do not repeat input.');
     }
-    if (link.managed || ['stopped','target_changed','site_blocked','site_permission_required'].includes(error?.code)) throw error;
+    if (['stopped','target_changed','site_blocked','site_permission_required'].includes(error?.code)) throw error;
     return { ...result, after: null, note: 'The page could not be read after this action. Take a snapshot before continuing.' };
   }
 }
@@ -1265,7 +1190,7 @@ async function verified({pageId,first,steps},call) {
       if(pending?.sensitive)return stop('single_action_required');
       if(step.expect ? pending&&!pending.disabled : view.linePresent)return stop('condition_already_true');
       if(!['click','fill'].includes(step.action)) return stop('unsupported_action');
-      if(step.action==='click'&&!/^(?:start|next|back|continue|open|close|expand|collapse|show|hide|ready|increment|compute|calculate|preview|refresh|filter|sort|search)$/i.test(step.name))
+      if(step.action==='click'&&call.session.mode!=='autopilot'&&!/^(?:start|next|back|continue|open|close|expand|collapse|show|hide|ready|increment|compute|calculate|preview|refresh|filter|sort|search)$/i.test(step.name))
          return stop('single_action_required');
       const action={kind:step.action,uid,expectedName:step.name,expectedUrl:origin.url,value:step.value,
         absent:step.expect,disabledUid:pending?.uid,absentText:step.expectText,until};
@@ -1293,47 +1218,10 @@ async function verified({pageId,first,steps},call) {
 }
 const methods = {
   verified,
-  async handoff({pageId,focusWindow=false},call){
-    const tab=await target(pageId,call);
-    if(!link.managed)throw fail('observe_first');
-    if(!call.session.snapshots.has(pageId))await methods.snapshot({pageId},call,{tab});
-    const seen=call.session.snapshots.get(pageId);
-    if(!seen?.documentId)throw fail('observe_first');
-    if(!tab.active||tab.pendingUrl)throw fail('target_changed');
-    await recheck(call);
-    if(focusWindow===true){
-      const view=await page(pageId,{kind:'capture'});
-      if(view.documentId!==seen.documentId)throw fail('target_changed');
-      if(call.session.mode!=='autopilot')await approve({session:call.session,port,id:approvalId(),pageId,show:true,
-        details:{client:call.client,color:ink(call.session),origin:new URL(tab.url).origin,kind:'commitment',
-          action:'Focus the observed Chrome window for desktop handoff',items:[],completed:0,remaining:1}});
-      const latest=await target(pageId,call);
-      if(!latest.active||latest.windowId!==tab.windowId||latest.url!==tab.url||
-         (await page(pageId,{kind:'capture'})).documentId!==seen.documentId)throw fail('target_changed');
-      current(call);
-      await chrome.windows.update(tab.windowId,{focused:true});
-      const focused=(await chrome.windows.getAll()).filter(w=>w.focused);
-      if(focused.length!==1||focused[0].id!==tab.windowId||
-         (await chrome.windows.getLastFocused()).id!==tab.windowId||
-         (await page(pageId,{kind:'capture'})).documentId!==seen.documentId)
-        throw fail('target_changed','Chrome focus unverified. No desktop session issued. Reobserve before input.');
-    }
-    const currentTab=await target(pageId,call);
-    current(call);
-    if(!currentTab.active||currentTab.pendingUrl||currentTab.windowId!==tab.windowId||currentTab.url!==tab.url)
-      throw fail('target_changed');
-    if (call.session.notice) {
-      const {tabId,token}=call.session.notice;
-      await page(tabId,{kind:'dismiss',token}).catch(()=>{});
-      call.session.notice=null;
-    }
-    return {ready:true};
-  },
   async pages({query,windowId,observeTitle}, call) {
     const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
     const tabs = await chrome.tabs.query({windowType:'normal',...(windowId?{windowId}:{})});
-    let visible=tabs.filter(t=>!t.incognito&&/^https?:/.test(t.url||'')&&!siteBlocked(t.url));
-    if (link.managed) visible = await listedTabs(call, visible);
+    const visible=tabs.filter(t=>!t.incognito&&/^https?:/.test(t.url||'')&&!siteBlocked(t.url));
     const groups = new Map();
     const all = await Promise.all(visible.map(tab => info(tab, call.session, groups)));
     current(call);
@@ -1413,7 +1301,6 @@ const methods = {
       for(const id of groups){
         const tabs=await chrome.tabs.query({groupId:id});
         if(!tabs.length||tabs.some(t=>!owns(t.id,call.session)||t.active))continue;
-        if(link.checkPeer)await recheck(call);
         const group=await chrome.tabGroups.get(id);
         current(call);
         if(group.title!==title)continue;
@@ -1440,7 +1327,7 @@ const methods = {
     const title=projectName(project,call);
     const href = web(url);
     await requireSite(href);
-    await checkSite(call,href);
+    call.site = new URL(href).origin;
     current(call);
     const {id,complete} = await measure(call, 'load', () => load(call,async () => {
       const tab = visualWindow?(await chrome.windows.create({url:href,focused:false,type:'normal'})).tabs?.[0]:await chrome.tabs.create({url:href,active:false});
@@ -1471,7 +1358,7 @@ const methods = {
     }
     invalidateOthers(pageId, call.session);
     call.session.snapshots.delete(pageId);
-    await checkSite(call,href);
+    call.site = new URL(href).origin;
     current(call);
     const {complete}=await measure(call, 'load', () => load(call,() => chrome.tabs.update(pageId, { url: href })));
     return loaded(pageId, call, {controlQuery, controlExact, controlRole, atLoad},complete);
@@ -1535,13 +1422,45 @@ const methods = {
     const filled = [];
     call.proofs=[];
     const list = Array.isArray(fields) ? fields : [];
-    for (const [i, f] of list.entries()) {
-      try {
-        const r = await act(pageId, call, { kind: 'fill', uid: String(f.uid), value: String(f.value ?? '') }, 60);
-        filled.push({ uid: String(f.uid), value: r.value });
-      } catch (error) {
-        const done = filled.length ? `Fields 1-${filled.length} (${filled.map(x => x.uid).join(', ')}) were filled; do not refill them. ` : 'The current field may have changed. Do not replay. ';
-        throw fail(error.code || 'failed', `fill_form stopped at field ${i + 1} (${f.uid}): ${error.message || error.code}. ${done}${submit != null ? 'Submit was not clicked. ' : ''}Observe the page before continuing.`);
+    const seen = call.session.snapshots.get(pageId);
+    let batched = false;
+    if (list.length >= 2 && seen && list.every(f => seen.has(String(f.uid)))) {
+      const tab = await target(pageId, call);
+      await notice(pageId, call, 'fill');
+      current(call);
+      invalidateOthers(pageId, call.session);
+      const batch = await page(pageId, {
+        kind: 'fill_batch',
+        fields: list.map(f => ({ uid: String(f.uid), value: String(f.value ?? '') })),
+      });
+      current(call);
+      if (batch && !batch.fallback) {
+        batched = true;
+        if (batch.ok) {
+          for (const item of batch.filled) filled.push(item);
+          for (const proof of batch.proofs) call.proofs.push(proof);
+          if (batch.hadSelect) await page(pageId, { kind: 'settle', quiet: 80, max: 600 });
+          current(call);
+          const now = await target(pageId, call);
+          if (now.url !== tab.url || now.windowId !== tab.windowId) throw fail('target_changed');
+        } else {
+          const doneList = batch.filled || [];
+          const done = doneList.length ? `Fields 1-${doneList.length} (${doneList.map(x => x.uid).join(', ')}) were filled; do not refill them. ` : 'The current field may have changed. Do not replay. ';
+          const idx = (batch.failedIndex ?? doneList.length) + 1;
+          const uid = batch.failedUid ?? list[idx - 1]?.uid;
+          throw fail(batch.error || 'failed', `fill_form stopped at field ${idx} (${uid}): ${batch.message || batch.error || 'failed'}. ${done}${submit != null ? 'Submit was not clicked. ' : ''}Observe the page before continuing.`);
+        }
+      }
+    }
+    if (!batched) {
+      for (const [i, f] of list.entries()) {
+        try {
+          const r = await act(pageId, call, { kind: 'fill', uid: String(f.uid), value: String(f.value ?? '') }, 60);
+          filled.push({ uid: String(f.uid), value: r.value });
+        } catch (error) {
+          const done = filled.length ? `Fields 1-${filled.length} (${filled.map(x => x.uid).join(', ')}) were filled; do not refill them. ` : 'The current field may have changed. Do not replay. ';
+          throw fail(error.code || 'failed', `fill_form stopped at field ${i + 1} (${f.uid}): ${error.message || error.code}. ${done}${submit != null ? 'Submit was not clicked. ' : ''}Observe the page before continuing.`);
+        }
       }
     }
     let submitted = false;
@@ -1550,7 +1469,7 @@ const methods = {
         current(call);
         if(call.proofs.length && !(await page(pageId,{kind:'readback',proofs:call.proofs})).ok)
           throw fail('value_mismatch','A field changed. Submit withheld. Do not replay.');
-        await act(pageId, call, { kind:'click', uid:String(submit), afterText, fieldProofs:call.proofs }, 60);
+        await act(pageId, call, { kind:'click', uid:String(submit), afterText, autopilot:call.session.mode==='autopilot', fieldProofs:call.proofs }, 60);
         submitted = true;
       } catch (error) {
         throw fail(error.code || 'failed', `All ${filled.length} fields were filled, but submit (${submit}) failed: ${error.message || error.code}. Observe the page before continuing.`);
@@ -1571,7 +1490,6 @@ const methods = {
   },
   async back({ pageId }, call) {
     const tab = await target(pageId,call);
-    if (link.checkPeer) await recheck(call);
     current(call);
     if (!owns(pageId, call.session) && !call.session.snapshots.has(pageId)) {
       throw fail('observe_first', 'Take a fresh snapshot before using a shared tab.');
@@ -1587,7 +1505,6 @@ const methods = {
   },
   async reload({ pageId, atLoad }, call) {
     const tab = await target(pageId,call);
-    if (link.checkPeer) await recheck(call);
     current(call);
     if (!owns(pageId, call.session) && !call.session.snapshots.has(pageId)) {
       throw fail('observe_first', 'Take a fresh snapshot before using a shared tab.');
@@ -1648,12 +1565,11 @@ const methods = {
       if(tab.title!==expectedTitle||tab.pinned||tab.audible||tab.active||tab.groupId>=0||
         (await page(pageId,{kind:'capture'})).documentId!==seen.documentId)throw fail('target_changed');
       current(call);
-      await approve({session:call.session,port,id:approvalId(),pageId,show:true,
+      if(call.session.mode!=='autopilot')await approve({session:call.session,port,id:approvalId(),pageId,show:true,
         details:{client:call.client,color:ink(call.session),origin:new URL(tab.url).origin,kind:'commitment',
           action:'Close existing tab',item:tab.title,items:[],completed:0,remaining:1}});
     }
     if(tab.pendingUrl)throw fail('target_changed');
-    if(link.checkPeer)await recheck(call);
     const latest=await target(pageId,call);
     current(call);
     if(latest.pendingUrl||latest.url!==tab.url||latest.windowId!==tab.windowId||owners.get(pageId)!==owner)
@@ -2050,7 +1966,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       stop(fromPopup ? 'popup' : msg.via === 'esc' ? 'esc' : 'page').then(() => respond({ ok: true }));
       return true;
     case 'resume':
-      if (fromPopup && !link.managed && link.connected && link.paired === 'this') {
+      if (fromPopup && link.connected && link.paired === 'this') {
         chrome.storage.local.remove('stopRequested').then(() => {
           port?.postMessage({ op: 'resume', via: 'popup' });
           respond({ ok: true });
@@ -2946,7 +2862,7 @@ function pageAction(a) {
       const hit=document.elementFromPoint(pt.x,pt.y);
       if (hit && (hit===el || el.contains(hit))) ripple(pt);
     }
-    const watchText = !checkout && !submit && !a.approved && a.afterText?.trim() && !hasResultText();
+    const watchText = (!checkout || a.autopilot) && !submit && !a.approved && a.afterText?.trim() && !hasResultText();
     if(a.opening&&(!a.approved||button.ownerDocument!==document||button.closest(dialogSelector)||
        [...document.querySelectorAll(dialogSelector)].some(visible)))return refused;
     if(a.confirming&&S.opening!==a.confirming)return refused;
@@ -2960,6 +2876,60 @@ function pageAction(a) {
     S.opening=a.opening;
     el.click();
     return watchText ? { ok: true, watchText:true } : { ok: true };
+  }
+
+  if (a.kind === 'fill_batch') {
+    const items = Array.isArray(a.fields) ? a.fields : [];
+    const targets = [];
+    for (const f of items) {
+      const el = find(f.uid);
+      if (!el || !visible(el) || el.disabled || el.readOnly || payment(el) || secret(el) || el.isContentEditable) {
+        return { fallback: true };
+      }
+      const isSelect = el instanceof view(el).HTMLSelectElement;
+      const isText = el instanceof view(el).HTMLTextAreaElement || (el instanceof view(el).HTMLInputElement &&
+        !['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'range', 'color', 'hidden'].includes(el.type));
+      if (!isSelect && !isText) return { fallback: true };
+      if (obstruction(el)) return { fallback: true };
+      targets.push({ el, uid: f.uid, value: f.value, isSelect });
+    }
+    const filled = [], proofs = [];
+    let hadSelect = false;
+    for (let i = 0; i < targets.length; i++) {
+      const { el, uid, value, isSelect } = targets[i];
+      if (find(uid) !== el || !visible(el) || el.disabled || el.readOnly || payment(el) || secret(el)) {
+        return { ok: false, error: 'stale_uid', failedIndex: i, failedUid: uid, filled, proofs };
+      }
+      const notify = () => {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      if (isSelect) {
+        hadSelect = true;
+        const options = [...el.options].filter(o => o.label === value || o.value === value);
+        if (options.length !== 1 || disabled(options[0]) || el.multiple) {
+          return { ok: false, error: options.length ? 'ambiguous_or_disabled' : 'no_option', failedIndex: i, failedUid: uid, filled, proofs };
+        }
+        const option = options[0], expected = option.label, original = option.value;
+        (S.choices ??= new WeakMap()).set(el, { option, original, expected });
+        el.selectedIndex = option.index;
+        notify();
+        if (!el.isConnected || el.selectedOptions[0] !== option || option.label !== expected) {
+          return { ok: false, error: 'value_mismatch', failedIndex: i, failedUid: uid, filled, proofs };
+        }
+        filled.push({ uid, value: clean(expected) });
+        proofs.push({ kind: 'readback', uid, value: clean(expected), selection: option.index });
+      } else {
+        Object.getOwnPropertyDescriptor((el instanceof view(el).HTMLTextAreaElement ? view(el).HTMLTextAreaElement : view(el).HTMLInputElement).prototype, 'value').set.call(el, value);
+        notify();
+        if (el.value !== value) {
+          return { ok: false, error: 'value_mismatch', message: 'The field did not keep the value. Observe before doing anything else.', failedIndex: i, failedUid: uid, filled, proofs };
+        }
+        filled.push({ uid, value: clean(el.value) });
+        proofs.push({ kind: 'readback', uid, value, selection: undefined });
+      }
+    }
+    return { ok: true, filled, proofs, hadSelect };
   }
 
   if (a.kind === 'fill') {

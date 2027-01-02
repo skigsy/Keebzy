@@ -18,7 +18,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { museFixture } from './muse.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
@@ -30,12 +29,11 @@ await guardFixture(work);
 assert.equal(readdirSync(work).length, 0, 'The work folder must be empty.');
 
 const ID = 'igjgglpigbclamfdcgbncbjiifojkbho';
-const TOOLS = ['wait_for','type_text','presence_finish','list_pages', 'new_page', 'navigate_page', 'take_snapshot', 'click', 'fill', 'fill_form', 'close_page', 'hover', 'scroll', 'go_back', 'reload_page', 'take_screenshot', 'screenshot', 'press_key', 'resume_control'];
+const TOOLS = ['wait_for','type_text','presence_finish','list_pages', 'new_page', 'navigate_page', 'take_snapshot', 'click', 'fill', 'fill_form', 'close_page', 'hover', 'scroll', 'go_back', 'reload_page', 'screenshot', 'press_key', 'resume_control'];
 TOOLS.push('run_verified');
 const both = mode === 'both';
 assert.ok(both || mode === 'browser');
-if(process.argv[5])TOOLS.push('desktop_handoff');
-if (both) TOOLS.splice(TOOLS.indexOf('run_verified'), 0, 'list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'clipboard_write', 'focus_window', 'desktop_handoff');
+if (both) TOOLS.splice(TOOLS.indexOf('run_verified'), 0, 'list_windows', 'get_window_state', 'desktop_action', 'desktop_fill', 'clipboard_write', 'focus_window');
 const host = 'keebzy_e2e_' + randomBytes(4).toString('hex');
 const root = join(work, 'install');
 const label = 'Keebzy e2e';
@@ -46,7 +44,6 @@ const agents = new Set();
 
 const run = (file, args) => spawnSync(file, args, { encoding: 'utf8' });
 function cli(args) {
-  // Managed verification asks the controller directly. Use its enrolled image.
   const r = run(args[0]==='verify' && existsSync(join(root,'keebzy.exe')) ? join(root,'keebzy.exe') : exe, args);
   assert.equal(r.status, 0, `keebzy ${args.join(' ')} failed: ${r.stderr}`);
   return JSON.parse(r.stdout);
@@ -97,7 +94,7 @@ class Agent {
     this.name = name;
     // Hermetic labels: a host app's environment (T3 Code, KEEBZY_CLIENT) would rename the agent.
     const env = { ...process.env };
-    if(controller)env.T3CODE_THREAD_ID=`thread:project:mcp%3A${crypto.randomUUID()}:${crypto.randomUUID()}`;else delete env.T3CODE_THREAD_ID;
+    delete env.T3CODE_THREAD_ID;
     delete env.KEEBZY_CLIENT;
     if (taskTitle) env.KEEBZY_TASK_TITLE = taskTitle;
     else delete env.KEEBZY_TASK_TITLE;
@@ -184,21 +181,15 @@ async function launch(profile) {
 const tap = (page, selector) => page.click(selector).catch((e) => { if (!/closed/i.test(e.message)) throw e; });
 const linkText = (popup, pattern) => until('popup ' + pattern, async () => pattern.test(await popup.locator('#link').textContent()));
 
-let failure,desk,deskLog='';
-const controller=process.argv[5]&&join(work,'managed');
-if(controller)assert.equal(mode,'browser');
-const muse = museFixture(work);
+let failure;
 try {
-  await step('plan supports the requested mode and invalid scope writes nothing', () => {
-    assert.equal(cli(['plan', mode, '--json']).installable, true);
+  await step('invalid scope writes nothing', () => {
     assert.notEqual(run(exe, ['install', 'invalid', '--root', root]).status, 0);
     assert.equal(existsSync(root), false);
   });
 
   await step('install registers one uniquely named host', () => {
-    const done = cli(['install', mode, ...(controller?['--profile','managed']:[]), '--root', root, '--host-name', host, '--label', label,
-      '--json']);
-    assert.equal(done.yield_to, 'auto');
+    const done = cli(['install', mode, '--root', root, '--host-name', host, '--label', label, '--json']);
     assert.equal(done.extension_id, ID);
     assert.match(registration().stdout, /host\.json/);
   });
@@ -213,7 +204,7 @@ try {
     const report = cli(['verify', '--root', root, '--json']);
     assert.equal(report.ok, true, JSON.stringify(report.checks));
     assert.deepEqual(report.checks.map((c) => c.name),
-      [...(!controller ? ['desktop_adapter'] : []), 'extension_files', 'host_manifest', 'browser_registration', 'state_private', 'extension_version', 'client_tools', both ? 'desktop_tools' : 'desktop_tools_absent', 'peer_detection']);
+      ['desktop_adapter', 'extension_files', 'host_manifest', 'browser_registration', 'state_private', 'extension_version', 'client_tools', both ? 'desktop_tools' : 'desktop_tools_absent']);
     assert.equal(report.status.paired, false);
     assert.ok(existsSync(join(root, 'extension', 'keebzy-wordmark.svg')), 'wordmark SVG packaged');
     assert.ok(existsSync(join(root, 'extension', 'keebzy-wordmark.png')), 'wordmark PNG packaged');
@@ -240,19 +231,6 @@ try {
     }
   });
 
-  if(controller){
-    mkdirSync(controller);
-    const catalog=JSON.parse(readFileSync(new URL('../../integrations/controller/defaults.json',import.meta.url)));
-    catalog.sources.push({id:'t3',name:'Browser',accent:'#6da8ff',match:{kind:'image',image:join(root,'keebzy.exe')}});
-    writeFileSync(join(controller,'sources.json'),JSON.stringify(catalog));
-    const file=join(controller,'checks.exe');
-    copyFileSync(resolve(process.argv[5]),file);
-    desk=spawn(file,['browser'],{env:{...process.env,KEEBZY_TEST_DENIED:deniedSite},windowsHide:true,stdio:['ignore','pipe','inherit']});
-    desk.stdout.on('data',chunk=>deskLog+=chunk);
-    await until('controller ready',()=>existsSync(join(controller,'desk','pipe')));
-    const enroll=run(join(root,'keebzy.exe'),['config','set','controller',controller,'--root',root,'--json']);
-    assert.equal(enroll.status,0,enroll.stderr);
-  }
   let a = await launch('profile-a');
   // Explicitly open the toolbar. The worker never creates a second modal.
   const showReview=async (expected=1)=>{
@@ -298,7 +276,6 @@ try {
 
   await step('site access is opt-in and rejected opens leave no background tab',async()=>{
     const before=a.context.pages().length;
-    if(controller)await agent.ok('list_pages');
     await agent.refused('new_page',{url:site+'/form?denied'},/site_permission_required|No site access/);
     await agent.refused('new_page',{url:site+'/form?denied',controlQuery:'Name'},/site_permission_required|No site access/);
     assert.equal(a.context.pages().length,before);
@@ -312,7 +289,7 @@ try {
     agent.stop();
     await a.close();
     await until('ungranted test host retired',()=>!state('bridge.json'));
-    if(!controller)cli(['config','set','blocked-sites','localhost','--root',root,'--json']);
+    cli(['config','set','blocked-sites','localhost','--root',root,'--json']);
     granted=true;
     a=await launch('profile-a');
     await until('granted fixture connected',()=>state('bridge.json'));
@@ -321,34 +298,6 @@ try {
     // Reconnecting the paired profile invalidates this client's observations.
     await agent.ok('list_pages');
     console.log('remaining cases use a pre-granted, disposable fixture manifest');
-  });
-
-  if (!controller) await step('a terminal agent can keep its tab across separate shell commands', async () => {
-    const script = fileURLToPath(new URL('../../scripts/terminal.ps1', import.meta.url));
-    // The fixture HTTP server must keep serving pages while the shell waits.
-    async function terminal(...args) {
-      const pending = promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File', script, ...args],
-        { encoding: 'utf8', windowsHide: true, timeout: 30000 });
-      pending.child.stdin.end();
-      const result = await pending;
-      return JSON.parse(result.stdout);
-    }
-    const { session } = await terminal('start', '-Root', root, '-Client', 'Terminal test');
-    async function call(tool, args = {}) {
-      const result = await terminal('call', '-Session', session, '-Tool', tool, '-Arguments', JSON.stringify(args));
-      assert.ok(!result.isError, tool);
-      return JSON.parse(result.content[0].text);
-    }
-    try {
-      assert.ok(Array.isArray((await call('list_pages')).pages));
-      const { pageId } = await call('new_page', { url: site + '/form?terminal' });
-      if (both) assert.ok(Array.isArray((await call('list_windows')).windows));
-      assert.ok((await call('list_pages')).pages.some(page => page.pageId === pageId));
-      assert.ok((await call('take_snapshot', { pageId })).controls.length);
-      await call('close_page', { pageId });
-    } finally {
-      assert.equal((await terminal('stop', '-Session', session)).closed, true);
-    }
   });
 
   await step('page reads expose bounded phase timings and issue one notice per load',async()=>{
@@ -672,118 +621,11 @@ try {
       assert.ok(!hidden.pages.some(p=>p.url.includes(destination)));
   }
   if(process.env.KEEBZY_OVERLAY_STRESS==='1'){
-    assert.ok(!controller && !both,'use a standalone browser fixture');
+    assert.ok(!both,'use a standalone browser fixture');
     const {checkContention}=await import('./overlay-contention.mjs');
     await step('ten clients retain a visible controller under contention',()=>
       checkContention({Agent,agent,root,work,state,site,browser:a,control,until}));
     await a.close();
-  }else if(controller){
-    await step('managed host restarts under the same attributed MCP client',async()=>{
-      await agent.ok('list_pages');
-      const before=state('bridge.json');
-      await a.close();
-      await until('managed host exit',()=>!state('bridge.json'));
-      a=await launch('profile-a');
-      await until('new managed host',()=>state('bridge.json')&&state('bridge.json')!==before);
-      const status=cli(['verify','--root',root,'--json']).status;
-      assert.equal(status.browser_connected,true);
-      assert.equal(status.control,'running');
-      await agent.ok('list_pages');
-    });
-    await step('managed native host checks the same lease as the controller and honors Stop',async()=>{
-      await agent.ok('list_pages');
-      await agent.refused('new_page',{url:'http://127.0.0.1:9/blocked'},/blocked_target/);
-      assert.equal(a.context.pages().some(p=>p.url().includes(':9/blocked')),false);
-      await redirectGuard(deniedSite);
-      await redirectGuard(deniedSite,'Name');
-      const {pageId}=await agent.ok('new_page',{url:site+'/form?controller'});
-      const listing = await agent.ok('list_pages');
-      assert.ok(listing.pages.some(p=>p.pageId===pageId));
-      assert.ok(!listing.pages.some(p=>p.url.startsWith(deniedSite+'/')));
-      await agent.refused('navigate_page',{pageId,url:'http://127.0.0.1:9/blocked'},/blocked_target/);
-      const snap=await agent.ok('take_snapshot',{pageId});
-      const active=await a.tab('/form?controller');
-      await active.bringToFront();
-      const miss=await agent.ok('take_snapshot',{pageId,controlQuery:'unavailable-fixture-control'});
-      assert.equal(miss.match,'missing');
-      const link=await agent.ok('desktop_handoff',{pageId});
-      assert(link.operations.includes('click')&&!link.operations.includes('bring_to_front'));
-      assert.equal(link.validForMs,120000);
-      assert.match(link.session,/^tc-[0-9a-f]{32}$/);
-      const fresh=await agent.ok('take_snapshot',{pageId});
-      await until('offer withdrawn',()=>deskLog.includes('withdraw ok'));
-      const uid=fresh.controls.find(v=>v.name==='Name').uid;
-      await agent.ok('fill',{pageId,uid,value:'managed'});
-      const tab=await a.tab('/form?controller');
-      assert.equal(await tab.locator('#who').inputValue(),'managed');
-      await until('per-step lease',()=>deskLog.includes('witness ok'));
-      const existingPanel=await a.popup();
-      await active.bringToFront();
-      await agent.ok('take_snapshot',{pageId});
-      const focusOne=agent.call('desktop_handoff',{pageId,reason:'native_dialog',focusWindow:true});
-      const button=existingPanel.locator('.request [data-choice=once]').first();
-      await Promise.race([button.waitFor({timeout:7000}),focusOne.then(r=>{throw Error('Expected focus decision, got '+r.text)})]);
-      await chooseReview(existingPanel,'once');
-      const single=await focusOne;
-      assert.equal(single.error,false,single.text);
-      assert.equal(single.data.pageId,pageId);
-      await agent.ok('take_snapshot',{pageId});
-      const separate=await agent.ok('new_page',{url:site+'/form?focus-target',visualWindow:true});
-      const second=await a.tab('/form?focus-target');
-      const windowFor=id=>a.worker.evaluate(async id=>(await chrome.tabs.get(id)).windowId,id);
-      const before=await windowFor(pageId),target=await windowFor(separate.pageId);
-      assert.notEqual(before,target);
-      await a.worker.evaluate(id=>chrome.windows.update(id,{focused:true}),before);
-      const isFocused=id=>a.worker.evaluate(async id=>(await chrome.windows.get(id)).focused,id);
-      assert.equal(await isFocused(target),false);
-      const pending=agent.call('desktop_handoff',{pageId:separate.pageId,reason:'native_dialog',focusWindow:true});
-      const review=await Promise.race([showReview(),pending.then(r=>{throw Error('Expected focus decision, got '+r.text)})]);
-      await chooseReview(review,'once');
-      const offer=await pending;
-      const focused=await a.worker.evaluate(async()=> (await chrome.windows.getAll()).filter(w=>w.focused).map(w=>w.id));
-      if(focused.length===1&&focused[0]===target){
-        assert.equal(offer.error,false,offer.text);
-        assert.equal(offer.data.pageId,separate.pageId);
-        assert.equal(await isFocused(before),false);
-        console.log('ok  unique Chrome focus and handoff');
-      }else{
-        assert.equal(offer.error,true);
-        assert.match(offer.text,/Chrome focus unverified/);
-        assert(!offer.data?.session);
-        console.log('ok  ambiguous Chrome focus withheld the handoff');
-      }
-      assert.equal(await second.evaluate(()=>location.search),'?focus-target');
-      await agent.ok('close_page',{pageId:separate.pageId});
-      const popup=await a.popup();
-      await tap(popup,'#stop');
-      await until('shared Stop file',()=>existsSync(join(controller,'desk','hold')));
-      const inventory=cli(['holds','--root',root,'--json']);
-      assert.equal(inventory.globalStop,true);
-      assert.equal(inventory.globalOrigin.app,'Chrome');
-      assert.equal(inventory.globalOrigin.control,'Popup Stop');
-      assert.ok(Date.parse(inventory.globalOrigin.utc));
-      await agent.refused('list_pages',{},/stopped/i);
-      await agent.refused('take_snapshot',{pageId,controlQuery:'Name'},/stopped/i);
-      await agent.refused('reload_page',{pageId,atLoad:true},/stopped/i);
-      // A stale first frame can still show Stop before the popup has ever
-      // rendered the fixture hold. Observe both edges, not the initial state.
-      await until('extension observes managed Stop',async()=>await popup.locator('#stop').isHidden());
-      assert.ok(await popup.locator('#resume').isHidden());
-      await agent.ok('resume_control');
-      await until('resumed from chat',()=>!existsSync(join(controller,'desk','hold')));
-      await until('extension observes resume',async()=>await popup.locator('#stop').isVisible());
-      await agent.refused('fill',{pageId,uid,value:'forbidden'},/observe/i);
-      await agent.ok('list_pages');
-      desk.kill();
-      await until('controller exited',()=>desk.exitCode!==null||desk.signalCode);
-      await agent.refused('take_snapshot',{pageId},/control_offline/i);
-      await until('offline controller is distinct from Stop', async () =>
-        /controller unavailable/i.test(await popup.locator('#control').textContent()));
-      assert.ok(await popup.locator('#resume').isHidden());
-      assert(!existsSync(join(controller,'desk','hold')));
-      assert.equal(await tab.locator('#who').inputValue(),'managed');
-      await a.close();
-    });
   }else{
   await step('public origin binding refuses a late redirect to a blocked site',async()=>{
     const blocked=deniedSite.replace('127.0.0.1','localhost');
@@ -793,56 +635,21 @@ try {
     assert.equal(await late.locator('body').textContent(),'BLOCKED_SENTINEL');
     await late.close();
   });
-  if (muse) await step('Muse cancels a pending payment review, preserves reads and requires fresh observations', async () => {
-    const {pageId} = await agent.ok('new_page', {url:site+'/pay?peer'});
-    const snap = await agent.ok('take_snapshot', {pageId});
-    const prompt = showReview();
-    const pending = agent.call('fill',{pageId,uid:snap.controls.find(c=>c.sensitive).uid,value:'123'});
-    const approval = await prompt;
-    await approval.locator('.request [data-choice=once]').first().waitFor();
-    muse.start();
-    assert.match((await pending).text,/peer_control/);
-    await dismissReview(approval);
-    await agent.ok('list_pages',{});
-    await agent.refused('close_page',{pageId},/peer_control/);
-    const other = new Agent('Second client');
-    await other.start();
-    await other.ok('list_pages',{});
-    await other.refused('new_page',{url:site+'/form?blocked'},/peer_control/);
-    other.stop();
-    const popup = await a.popup();
-    await popup.locator('#control', {hasText:/Another app is controlling/}).waitFor({timeout:4000});
-    await popup.close();
-    muse.end();
-    await agent.refused('close_page',{pageId},/Observe/);
-    await agent.ok('list_pages',{});
-    await agent.ok('close_page',{pageId});
-  });
 
-  if (both) await step('reading the other route switches to it and invalidates observations without losing the tab', async () => {
+  if (both) await step('combined mode uses browser and desktop seamlessly without handoff friction', async () => {
     const { pageId } = await agent.ok('new_page', { url: site + '/form?switch' });
     const { controls } = await agent.ok('take_snapshot', { pageId });
-    // list_windows switches to the desktop; browser writes then need a switch back.
+    // Calling list_windows works directly without losing browser observations or tabs.
     assert.ok(Array.isArray((await agent.ok('list_windows')).windows));
-    await agent.refused('close_page', { pageId }, /handoff_required/);
-    await agent.refused('click', { pageId, uid: controls[0].uid }, /handoff_required/);
     const window='0'.repeat(32); // No matching token, so no real desktop input.
     await agent.refused('screenshot',{window,allowDebugger:false},/observe_windows_first/i);
     await agent.refused('press_key',{window,key:'Escape',trusted:false},/observe_windows_first/i);
     await agent.refused('screenshot',{window,allowDebugger:true},/debugger fallback is browser-only/);
     await agent.refused('press_key',{window,key:'Escape',trusted:true},/debugger fallback is browser-only/);
-    // list_pages switches back, but old page observations stay invalid.
-    await agent.ok('list_pages', {});
-    await agent.refused('click', { pageId, uid: controls.find(t => t.name === 'Save').uid }, /stale_uid/);
-    await agent.ok('desktop_handoff', { to: 'desktop' });
-    await agent.refused('close_page', { pageId }, /handoff_required/);
-    await agent.ok('desktop_handoff', { to: 'browser' });
-    await agent.refused('close_page', { pageId }, /Observe/);
-    // A browser wait is itself a fresh observation, even from the desktop route.
-    await agent.ok('list_windows');
-    const ready = await agent.ok('wait_for', { pageId, control: 'Save', role: 'button' });
-    assert.equal(ready.pageId, pageId);
-    const save = ready.controls.find(c => c.name === 'Save');
+    await agent.refused('screenshot',{},/pass either pageId or window/);
+    await agent.refused('screenshot',{pageId,window},/pass either pageId or window/);
+    // The earlier browser snapshot stays usable right after reading Windows!
+    const save = controls.find(c => c.name === 'Save');
     await agent.ok('click', { pageId, uid: save.uid });
     await agent.ok('close_page', { pageId });
   });
@@ -1122,7 +929,7 @@ try {
     async function point(){
       const view=await agent.ok('take_snapshot',{pageId});
       const c=view.controls.find(c=>c.role==='canvas');
-      const shot=await agent.ok('take_screenshot',{pageId,allowDebugger:true});
+      const shot=await agent.ok('screenshot',{pageId,allowDebugger:true});
       assert(shot.captureId);
       const [x,y]=c.bounds;
       return {pageId,uid:c.uid,trusted:true,visual:{captureId:shot.captureId,x:Math.round(x)+30,y:Math.round(y)+40}};
@@ -1192,7 +999,7 @@ try {
         };
       },allowDebugger);
       const start=Date.now();
-      await agent.refused('take_screenshot',{pageId,allowDebugger},/capture_timeout/);
+      await agent.refused('screenshot',{pageId,allowDebugger},/capture_timeout/);
       assert.ok(Date.now()-start<10000,'capture must finish before the native read deadline');
       await agent.ok('take_snapshot',{pageId});
       await a.worker.evaluate(()=>{globalThis.deliverLateFrame();delete globalThis.deliverLateFrame});
@@ -1209,11 +1016,11 @@ try {
       ctx.putImageData(pixels,0,0);
       document.body.append(canvas);
     });
-    const shot=await agent.call('take_screenshot',{pageId,allowDebugger:true});
+    const shot=await agent.call('screenshot',{pageId,allowDebugger:true});
     assert.equal(shot.error,false,shot.text);
     assert.ok(shot.content[1].data.length>256*1024,'large image reaches the agent');
     await agent.ok('take_snapshot',{pageId});
-    const visible=await agent.call('take_screenshot',{pageId});
+    const visible=await agent.call('screenshot',{pageId});
     assert.equal(visible.error,false,visible.text);
     assert.ok(visible.content[1].data.length>256*1024);
     await agent.ok('take_snapshot',{pageId});
@@ -1772,8 +1579,6 @@ try {
   failure = error;
   console.error('FAIL', error);
 } finally {
-  if(desk){desk.kill();writeFileSync(join(work,'controller-log.txt'),deskLog)}
-  muse?.close();
   for (const client of agents) client.stop();
   for (const context of open) await context.close().catch(() => {});
   if (failure && existsSync(join(root, 'keebzy.json'))) {

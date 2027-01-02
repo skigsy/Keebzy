@@ -58,6 +58,18 @@ pub fn random_hex(len: usize) -> String {
     hex(&bytes)
 }
 
+pub fn uuid() -> String {
+    let s = random_hex(16);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &s[..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..]
+    )
+}
+
 pub fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

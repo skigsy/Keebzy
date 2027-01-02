@@ -25,7 +25,7 @@ fn failure_category(outcome: &Result<Value, String>, cancelled: bool) -> &'stati
         | "load_timeout"
         | "reload_timeout"
         | "timeout" => "timeout",
-        "busy" | "tab_busy" | "item_busy" | "input_busy" | "peer_control" => "busy",
+        "busy" | "tab_busy" | "item_busy" | "input_busy" => "busy",
         "observe_first"
         | "observe_windows_first"
         | "stale_uid"
@@ -65,11 +65,9 @@ fn failure_category(outcome: &Result<Value, String>, cancelled: bool) -> &'stati
         | "approval_required"
         | "approval_unavailable"
         | "owner_declined" => "approval",
-        "read_interrupted"
-        | "control_offline"
-        | "controller_unavailable"
-        | "peer_unavailable"
-        | "not_paired" => "connection",
+        "read_interrupted" | "control_offline" | "controller_unavailable" | "not_paired" => {
+            "connection"
+        }
         "invalid_arguments" | "bad_url" | "invalid_key" | "invalid_project" | "duplicate_page"
         | "unsupported_action" | "unsupported_page" => "invalid_request",
         "uncertain_input"

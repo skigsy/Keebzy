@@ -17,7 +17,7 @@ try {
   for (const scale of [1,1.25,1.5,2]) {
     const context = await browser.newContext({viewport:{width:382,height:600}, deviceScaleFactor:scale});
     await context.addInitScript(({font,version})=>{
-      const status = window.testStatus = {version, managed:true, connected:true, paired:'this',control:'running',defaultMode:'copilot',reviews:[],active:[
+      const status = window.testStatus = {version, connected:true, paired:'this',control:'running',defaultMode:'copilot',reviews:[],active:[
         {client:'Claude', peer:'a', mode:'copilot',modeSource:'default', modeIntegration:'Example',method:'fill_form', taskTitle:'Prepare the project brief', activity:'Filling', pending:true, color:'purple', custom:true},
         {client:'Codex', peer:'b', mode:'passenger',modeSource:'session', method:'snapshot', taskTitle:'Review the budget', activity:'Reading', pending:true, color:'green'},
         {client:'Orca', peer:'c', mode:'copilot',modeSource:'default', method:'snapshot', activity:'Reading', pending:true, color:'cyan'}
@@ -79,14 +79,9 @@ try {
     assert.equal(await row.locator('.swatch').count(),8);
     await p.evaluate(active=>{testStatus.active=active;return refresh()},original);
     await p.locator('.dot').first().click();
-    await p.evaluate(()=>{testStatus.scopedPause=true;return refresh()});
-    assert.ok(await p.locator('#stop').isVisible());
-    await save('mixed');
     await p.evaluate(()=>{testStatus.control='stopped';return refresh()});
-    assert.ok(await p.locator('#stop').isHidden() && await p.locator('#resume').isHidden());
+    assert.ok(await p.locator('#stop').isHidden() && await p.locator('#resume').isVisible());
     await save('stopped');
-    await p.evaluate(()=>{testStatus.managed=false;return refresh()});
-    assert.ok(await p.locator('#resume').isVisible());
     await p.locator('#access summary').click();
     await save('access');
     await p.evaluate(()=>{

@@ -6,7 +6,7 @@ Keebzy has a Windows x64 release and [macOS and Linux source previews](unix.md).
 
 ## Adapter boundaries
 
-Run `keebzy plan browser --json`, `desktop` or `both` to inspect the target. Installation eligibility is separate from runtime consent and a live connection.
+Run `keebzy doctor --json` after installing to inspect the target. Installation eligibility is separate from runtime consent and a live connection.
 
 - [Setup](../src/setup.rs) owns the receipt, payload verification, rollback and removal. Windows registers the Chrome native host under HKCU. [Unix](../src/unix.rs) uses per-user Chrome directories, private paths and a link to the installed manifest.
 - [State](../src/state.rs) guards live installs with sharing modes on Windows and shared or exclusive file locks on Unix.

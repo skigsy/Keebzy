@@ -10,7 +10,6 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
-import { museFixture } from './muse.mjs';
 
 const exe = resolve(process.argv[2]), work = resolve(process.argv[3]);
 mkdirSync(work, { recursive: true });
@@ -181,10 +180,8 @@ async function closeFixture() {
     await finished;
   }
 }
-const muse = museFixture(work);
 desktopSuite: try {
   const info = cli('install', 'desktop');
-  assert.equal(info.yield_to, 'auto');
   assert.equal(info.host, null);
   assert.equal(info.extension_dir, null);
   assert.ok(cli('verify').ok);
@@ -310,25 +307,9 @@ desktopSuite: try {
   assert.ok(!JSON.stringify(clip).includes('synthetic'));
   console.log('ok  isolated clipboard sink, no review, no readback, no approval of mixed types');
   await call('a', 'desktop_action', old, /stale_element/);
-  await call('b', 'desktop_action', other, /stale_element/);
   console.log('ok  desktop only, isolated window and element tokens, password exclusion, stale snapshots');
-  if (muse) {
-    const pendingReview = call('a', 'desktop_action', await button('a', a), /peer_control/);
-    pendingReview.catch(() => {});
-    await sleep(750);
-    muse.start();
-    await pendingReview;
-    assert.equal(cli('verify').status.peer, 'peer_control');
-    muse.end('other');
-    await call('b', 'desktop_action', await button('b', b), /peer_control/);
-    const observed = await button('a', await find('a'));
-    muse.end();
-    await call('a','desktop_action', observed, /observe_windows_first/);
-    assert.ok(!existsSync(join(work,'acted')));
-    console.log('ok  peer cancels review, permits reads and invalidates earlier observations');
-  }
-  const first = await button('a', muse ? await find('a') : a);
-  const second = await button('b', muse ? await find('b') : b);
+  const first = await button('a', a);
+  const second = other;
   await button('c',await find('c'));
   const wait = call('a', 'desktop_action', first, /stopped/i);
   // Surface the original frame assertion even if cleanup disconnects this pending review.
@@ -730,7 +711,6 @@ desktopSuite: try {
   await call('c', 'list_windows', {}, /desktop_unavailable/);
   console.log('ok  replaced adapter refused');
 } finally {
-  muse?.close();
   if (fixture) await closeFixture();
   if (mcp && mcp.exitCode === null) {
     const finished = once(mcp, 'exit');

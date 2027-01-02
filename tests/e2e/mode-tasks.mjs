@@ -302,7 +302,7 @@ async function run(mode,operation,condition){
  agent.stop();await page.close();await until(()=>!cards().length,'stale review');
 }
 try{
- cli('install','browser','--host-name',host,'--yield-to','off');
+ cli('install','browser','--host-name',host);
  const ext=grantedFixture(work,root);
  browser=await chromium.launchPersistentContext(join(work,'profile'),{headless:true,executablePath:chromium.executablePath(),ignoreDefaultArgs:['--disable-extensions'],args:['--disable-extensions-except='+ext,'--load-extension='+ext]});
  await browser.route('**/*',r=>r.request().url().startsWith(origin+'/')?r.continue():r.abort());

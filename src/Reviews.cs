@@ -10,7 +10,6 @@ using System.Web.Script.Serialization;
 // A view of outstanding, single-use challenges. The worker owns authorization,
 // expiry and binding to the actual target. The UI never creates a grant.
 internal sealed class Review {
-    public string managedClient,authorizationEpoch;
     public string id,modeKey,modeIntegration,client,origin,destination,kind,action,operation,item,collection,profile;
     public string[] items;
     public int? completed,remaining;

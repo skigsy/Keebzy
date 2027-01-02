@@ -25,7 +25,7 @@ fn cli_mode_and_settings_commands_work_end_to_end() {
     fs::create_dir_all(root.join("state/colors")).unwrap();
     fs::write(
         root.join("keebzy.json"),
-        r#"{"schema":1,"mode":"desktop","profile":"custom","routes":["desktop"],"yield_to":"off"}"#,
+        r#"{"schema":1,"mode":"desktop","routes":["desktop"]}"#,
     )
     .unwrap();
 

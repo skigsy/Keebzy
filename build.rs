@@ -10,7 +10,6 @@ fn main() {
     for file in [
         "src/Desktop.cs",
         "src/Overlay.cs",
-        "src/SetupWizard.cs",
         "src/Fonts.cs",
         "src/Protection.cs",
         "src/Drift.cs",
@@ -76,7 +75,6 @@ fn main() {
         .arg(root.join("src").join("Protection.cs"))
         .arg(root.join("src").join("Desktop.cs"))
         .arg(root.join("src").join("Overlay.cs"))
-        .arg(root.join("src").join("SetupWizard.cs"))
         .arg(root.join("src").join("Fonts.cs"))
         .status()
         .expect("Windows .NET Framework 4 compiler");

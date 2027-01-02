@@ -93,7 +93,7 @@ impl Queue {
             }
             let details = &msg["details"];
             let mut model = json!({"id":id,"modeKey":subject["modeKey"],"modeIntegration":subject["modeIntegration"],
-                "client":subject["client"],"managedClient":subject["managedClient"],"authorizationEpoch":subject["authorizationEpoch"],"granted":false,"task":details["items"].as_array().is_some_and(|v|!v.is_empty())});
+                "client":subject["client"],"granted":false,"task":details["items"].as_array().is_some_and(|v|!v.is_empty())});
             for field in [
                 "origin",
                 "destination",
