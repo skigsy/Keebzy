@@ -40,7 +40,9 @@ async function until(check) {
   throw Error("Timed out waiting for native messaging");
 }
 async function launch(ext) {
-  const extra=mac&&process.arch==="arm64"?["--disable-gpu"]:[];
+  const extra=mac&&process.arch==="arm64"
+    ? ["--disable-backgrounding-occluded-windows","--disable-renderer-backgrounding","--disable-background-timer-throttling"]
+    : [];
   const ctx=await chromium.launchPersistentContext(profile,{
     executablePath:chromium.executablePath(),headless:false,ignoreDefaultArgs:["--disable-extensions"],
     args:["--disable-extensions-except="+ext,"--load-extension="+ext,...extra]});
@@ -74,6 +76,9 @@ async function call(name,args={},denial=null){
   const r=await request("tools/call",{name,arguments:args});
   console.log("MCP", name, Date.now()-start, "ms");
   const text=r.content[0].text;
+  if (r.isError !== !!denial) {
+    console.error("DIAG pages:", ctx?.pages?.().map(p => p.url()), "status:", JSON.stringify(cli("verify").status));
+  }
   assert.equal(r.isError,!!denial,text);
   if (denial) return assert.match(text,denial);
   return JSON.parse(text);

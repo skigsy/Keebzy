@@ -63,6 +63,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a dbus-run-session -- sh tests/e2e/unix.sh
           else
+            defaults write NSGlobalDomain NSAppSleepDisabled -bool YES || true
             sh tests/e2e/unix.sh
           fi
       - name: Rust lifecycle, policy and MCP tests
