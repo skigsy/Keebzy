@@ -40,9 +40,10 @@ async function until(check) {
   throw Error("Timed out waiting for native messaging");
 }
 async function launch(ext) {
+  const extra=mac&&process.arch==="arm64"?["--disable-gpu"]:[];
   const ctx=await chromium.launchPersistentContext(profile,{
     executablePath:chromium.executablePath(),headless:false,ignoreDefaultArgs:["--disable-extensions"],
-    args:["--disable-extensions-except="+ext,"--load-extension="+ext]});
+    args:["--disable-extensions-except="+ext,"--load-extension="+ext,...extra]});
   console.log("Browser",ctx.browser()?.version(),"headed");
   const worker=ctx.serviceWorkers()[0]||await ctx.waitForEvent("serviceworker");
   assert.equal(new URL(worker.url()).host,"igjgglpigbclamfdcgbncbjiifojkbho");
